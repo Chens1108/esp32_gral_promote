@@ -405,7 +405,7 @@
       /* 缩放容器：固定在布局内，放大后的纸面只在此容器内滚动平移，
          不撑破页面、不产生整页横向滚动 */
       .preview-scroll {
-        flex: 1; min-height: 0; min-width: 0; max-width: 100%;
+        flex: 1; min-height: min(320px, 55dvh); min-width: 0; max-width: 100%;
         overflow: auto; padding: 22px 20px 26px; scrollbar-gutter: stable;
         overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
       }
@@ -413,8 +413,10 @@
         --zoom: 1;
         position: relative;
         overflow: hidden;
-        /* 宽度由脚本按预览区可用宽高适配整页（fitPaper），此处为兜底 */
+        /* 宽度由脚本按预览区可用宽高适配整页（fitPaper），此处为兜底；
+           aspect-ratio 给默认 A4 比例，脚本未跑/容器尺寸异常时纸面也不塌成 0 高 */
         width: calc(min(640px, 100%) * var(--zoom));
+        aspect-ratio: 210 / 297;
         margin: 0 auto;
         background: var(--paper);
         color: var(--paper-ink);
@@ -470,6 +472,19 @@
         font-size: 10px;
         color: #9aa3b0;
       }
+      /* 笔画数据加载/失败提示：浮在纸面上方，不挡打字（pointer-events none），
+         加载完成隐藏、失败常驻红字，避免预览空白却无任何说明 */
+      .font-status {
+        position: absolute; z-index: 3; pointer-events: none;
+        left: 50%; top: 14px; transform: translateX(-50%);
+        max-width: calc(100% - 24px); text-align: center;
+        padding: 7px 14px; border-radius: 999px;
+        background: var(--panel); color: var(--ink-2);
+        border: 1px solid var(--line-strong);
+        font-size: 13px; box-shadow: var(--shadow);
+      }
+      .font-status[hidden] { display: none; }
+      .font-status.error { color: var(--danger); border-color: var(--danger); }
       .stats-bar {
         flex: none;
         display: flex;
@@ -733,7 +748,7 @@
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机端点下载会弹出系统分享，请选「保存到文件」等位置保存 .gcode；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
+            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机 Edge/Chrome 等浏览器点下载会直接下载 .gcode（看浏览器下载提示）；在微信等 App 内打开时则弹出系统分享，请选「保存到文件」等位置保存；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -823,6 +838,7 @@
               placeholder="">老老鼠大将军
 春眠不觉晓
 处处闻啼鸟</textarea>
+            <div class="font-status" id="fontStatus" role="status">正在加载笔画数据…</div>
             <span class="paper-corner" id="paperCorner" style="right: 8px; bottom: 6px">210 × 297 mm</span>
           </div>
         </div>
@@ -869,6 +885,40 @@
       </footer>
     </div>
 
+    <script>
+      // 全局错误兜底：任何脚本异常都写进日志区并显示在纸面上，
+      // 不让页面静默空白（手机浏览器无控制台时也能看到原因）
+      (function () {
+        function showErr(msg) {
+          try {
+            var body = document.getElementById("logBody");
+            if (body) {
+              var line = document.createElement("div");
+              var span = document.createElement("span");
+              span.className = "lv-err";
+              span.textContent = "页面脚本出错：" + msg
+                + "（请刷新页面重试；仍出现请截图日志反馈）";
+              line.appendChild(span);
+              body.appendChild(line);
+              body.scrollTop = body.scrollHeight;
+            }
+            var st = document.getElementById("fontStatus");
+            if (st) {
+              st.hidden = false;
+              st.classList.add("error");
+              st.textContent = "页面脚本出错：" + msg;
+            }
+          } catch (e) { /* 兜底本身不再抛错 */ }
+        }
+        window.addEventListener("error", function (e) {
+          showErr(e && e.message ? e.message : "未知错误");
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          var r = e && e.reason;
+          showErr(r && r.message ? r.message : String(r));
+        });
+      })();
+    </script>
     <script>
       "use strict";
 
@@ -2679,12 +2729,9 @@
               const comp = bytes.subarray(dataStart, dataStart + compSize);
               if (method === 0) return comp.slice();
               if (method === 8) {
-                if (!("DecompressionStream" in window)) {
-                  throw new Error("当前浏览器不支持 DecompressionStream，无法解压 .docx");
-                }
-                const stream = new Blob([comp]).stream()
-                  .pipeThrough(new DecompressionStream("deflate-raw"));
-                return new Uint8Array(await new Response(stream).arrayBuffer());
+                // 原生 DecompressionStream 优先，不可用/失败自动纯 JS 兜底
+                const { data } = await decompressBytes(comp, "deflate-raw");
+                return data;
               }
               throw new Error("不支持的 zip 压缩方式（method=" + method + "）");
             }
@@ -3499,29 +3546,198 @@
       let fontData = null;             // 解压后的 {字: medians}
       let fontDataPromise = null;
 
-      // 解压内嵌字体库（只做一次）；失败在日志里明确报错
+      /* ---------------- 解压（原生优先，纯 JS 兜底） ----------------
+         内嵌字体库是 gzip、.docx 条目是 deflate-raw。优先用浏览器原生
+         DecompressionStream；手机 Edge 旧版本等环境可能没有该 API，或
+         Blob.stream()/Response 流读取实现有差异导致抛错——此时自动退回
+         下方纯 JS inflate（RFC 1951）解压，不再静默空白。 */
+      function inflateRawBytes(input, startOffset) {
+        let pos = startOffset || 0;
+        let bitBuf = 0, bitCnt = 0;
+        const nextBit = () => {
+          if (bitCnt === 0) {
+            if (pos >= input.length) throw new Error("deflate 数据不完整");
+            bitBuf = input[pos++]; bitCnt = 8;
+          }
+          const b = bitBuf & 1; bitBuf >>= 1; bitCnt--; return b;
+        };
+        const bits = (n) => { let v = 0; for (let i = 0; i < n; i++) v |= nextBit() << i; return v; };
+        const buildHuffman = (lengths) => {
+          const counts = new Array(16).fill(0);
+          for (const l of lengths) counts[l]++;
+          if (counts[0] === lengths.length) return null;
+          const offs = new Array(16).fill(0);
+          for (let i = 1; i < 15; i++) offs[i + 1] = offs[i] + counts[i];
+          const symbols = new Array(lengths.length - counts[0]);
+          for (let s = 0; s < lengths.length; s++) {
+            if (lengths[s]) symbols[offs[lengths[s]]++] = s;
+          }
+          return { counts, symbols };
+        };
+        const decode = (h) => {
+          let code = 0, first = 0, index = 0;
+          for (let len = 1; len <= 15; len++) {
+            code |= nextBit();
+            const count = h.counts[len];
+            if (code - first < count) return h.symbols[index + code - first];
+            index += count; first = (first + count) << 1; code <<= 1;
+          }
+          throw new Error("deflate 霍夫曼编码损坏");
+        };
+        let out = new Uint8Array(1 << 16), outLen = 0;
+        const push = (b) => {
+          if (outLen === out.length) { const n = new Uint8Array(out.length * 2); n.set(out); out = n; }
+          out[outLen++] = b;
+        };
+        const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+        const LEN_EXT = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+        const DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+        const DIST_EXT = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+        let finalBlock = false;
+        while (!finalBlock) {
+          finalBlock = bits(1) === 1;
+          const type = bits(2);
+          if (type === 0) {
+            bitCnt = 0; bitBuf = 0;
+            if (pos + 4 > input.length) throw new Error("deflate 存储块不完整");
+            const len = input[pos] | (input[pos + 1] << 8);
+            pos += 4;
+            for (let i = 0; i < len; i++) push(input[pos++]);
+            continue;
+          }
+          if (type === 3) throw new Error("deflate 块类型损坏");
+          let litH, distH;
+          if (type === 1) {
+            const litLen = new Array(288);
+            for (let i = 0; i < 288; i++) litLen[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+            litH = buildHuffman(litLen);
+            distH = buildHuffman(new Array(32).fill(5));
+          } else {
+            const hlit = bits(5) + 257, hdist = bits(5) + 1, hclen = bits(4) + 4;
+            const order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+            const codeLen = new Array(19).fill(0);
+            for (let i = 0; i < hclen; i++) codeLen[order[i]] = bits(3);
+            const codeH = buildHuffman(codeLen);
+            if (!codeH) throw new Error("deflate 动态表损坏");
+            const lengths = new Array(hlit + hdist).fill(0);
+            let i = 0;
+            while (i < lengths.length) {
+              const sym = decode(codeH);
+              if (sym < 16) { lengths[i++] = sym; }
+              else if (sym === 16) {
+                if (i === 0) throw new Error("deflate 动态表损坏");
+                const prev = lengths[i - 1], rep = 3 + bits(2);
+                for (let k = 0; k < rep; k++) lengths[i++] = prev;
+              } else if (sym === 17) { i += 3 + bits(3); }
+              else { i += 11 + bits(7); }
+            }
+            if (i > lengths.length) throw new Error("deflate 动态表损坏");
+            litH = buildHuffman(lengths.slice(0, hlit));
+            distH = buildHuffman(lengths.slice(hlit));
+            if (!litH) throw new Error("deflate 动态表损坏");
+          }
+          for (;;) {
+            const sym = decode(litH);
+            if (sym < 256) { push(sym); continue; }
+            if (sym === 256) break;
+            const li = sym - 257;
+            if (li >= 29) throw new Error("deflate 长度编码损坏");
+            const length = LEN_BASE[li] + bits(LEN_EXT[li]);
+            if (!distH) throw new Error("deflate 距离表缺失");
+            const dsym = decode(distH);
+            if (dsym >= 30) throw new Error("deflate 距离编码损坏");
+            const dist = DIST_BASE[dsym] + bits(DIST_EXT[dsym]);
+            if (dist > outLen) throw new Error("deflate 距离超出已解压数据");
+            let from = outLen - dist;
+            for (let k = 0; k < length; k++) push(out[from++]);
+          }
+        }
+        return out.slice(0, outLen);
+      }
+      function gunzipBytes(input) {
+        if (input.length < 18 || input[0] !== 0x1f || input[1] !== 0x8b || input[2] !== 8) {
+          throw new Error("gzip 数据头损坏");
+        }
+        const flags = input[3];
+        let pos = 10;
+        if (flags & 4) { // FEXTRA
+          if (pos + 2 > input.length) throw new Error("gzip 数据不完整");
+          pos += 2 + (input[pos] | (input[pos + 1] << 8));
+        }
+        if (flags & 8) { while (pos < input.length && input[pos++] !== 0) {} } // FNAME
+        if (flags & 16) { while (pos < input.length && input[pos++] !== 0) {} } // FCOMMENT
+        if (flags & 2) pos += 2; // FHCRC
+        if (pos > input.length) throw new Error("gzip 数据不完整");
+        return inflateRawBytes(input, pos);
+      }
+
+      let decompressFallbackLogged = false;
+      // 返回 { data: Uint8Array, via: "native" | "js" }
+      async function decompressBytes(bytes, format) {
+        if ("DecompressionStream" in window
+            && typeof Blob !== "undefined" && Blob.prototype.stream) {
+          try {
+            const stream = new Blob([bytes]).stream()
+              .pipeThrough(new DecompressionStream(format));
+            const buf = await new Response(stream).arrayBuffer();
+            return { data: new Uint8Array(buf), via: "native" };
+          } catch (err) {
+            if (!decompressFallbackLogged) {
+              decompressFallbackLogged = true;
+              log("warn", "浏览器原生解压失败（" + err.message
+                + "），已自动切换纯 JS 解压兜底");
+            }
+          }
+        } else if (!decompressFallbackLogged) {
+          decompressFallbackLogged = true;
+          log("warn", "当前浏览器不支持 DecompressionStream，已自动使用纯 JS 解压兜底");
+        }
+        const data = format === "gzip"
+          ? gunzipBytes(bytes)
+          : inflateRawBytes(bytes, 0);
+        return { data, via: "js" };
+      }
+
+      // 纸面上的笔画数据状态提示：加载中显示、就绪隐藏、失败常驻红字
+      function setFontStatus(text, isError) {
+        const el = $("fontStatus");
+        if (!el) return;
+        if (!text) { el.hidden = true; return; }
+        el.hidden = false;
+        el.classList.toggle("error", !!isError);
+        el.textContent = text;
+      }
+
+      // 解压内嵌字体库（只做一次）；失败在日志与纸面明确报错
       function loadFontData() {
         if (fontData) return Promise.resolve(fontData);
         if (fontDataPromise) return fontDataPromise;
         fontDataPromise = (async () => {
           try {
-            if (!("DecompressionStream" in window)) {
-              throw new Error("当前浏览器不支持 DecompressionStream，无法解压内嵌笔画数据");
-            }
+            setFontStatus("正在加载笔画数据…");
             const bin = atob(FONT_DATA_B64);
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            const stream = new Blob([bytes]).stream()
-              .pipeThrough(new DecompressionStream("gzip"));
-            const data = JSON.parse(await new Response(stream).text());
+            const { data: raw, via } = await decompressBytes(bytes, "gzip");
+            const data = JSON.parse(new TextDecoder("utf-8").decode(raw));
             if (!data || typeof data !== "object" || Array.isArray(data)) {
               throw new Error("内嵌笔画数据格式不对（应为 {字: medians} 对象）");
             }
             fontData = data;
+            setFontStatus(null);
+            if (via === "js") {
+              log("ok", "笔画数据已用纯 JS 解压兜底加载完成（"
+                + Object.keys(data).length + " 字）");
+            }
+            // 字体就绪后强制重排重绘：加载期间纸面只有灰字占位，
+            // 就绪后立即换成真实笔画轨迹并刷新统计
+            drawPreview();
             return data;
           } catch (err) {
             log("err", "内嵌笔画数据解压失败：" + err.message
               + "，无法预览轨迹与生成 G-code");
+            setFontStatus("笔画数据加载失败：" + err.message
+              + "，请刷新页面重试", true);
             return null;
           }
         })();
@@ -4303,7 +4519,25 @@
         const s = layout.settings;
         fitPaper(s);
         const rect = paper.getBoundingClientRect();
-        if (rect.width < 10 || rect.height < 10) return;
+        if (rect.width < 10 || rect.height < 10) {
+          // 容器尺寸暂为 0（手机浏览器地址栏/布局未定型等）：稍后重试
+          // 重绘，不静默留空白；统计也给出明确状态而不是「—」
+          $("statWrite").textContent = "预览加载中…";
+          if (!drawPreview._retryTimer) {
+            drawPreview._retryCount = (drawPreview._retryCount || 0) + 1;
+            if (drawPreview._retryCount <= 20) {
+              drawPreview._retryTimer = setTimeout(() => {
+                drawPreview._retryTimer = null;
+                drawPreview();
+              }, 300);
+            } else {
+              log("err", "预览区尺寸异常（宽高为 0），纸面无法显示；请刷新页面或旋转屏幕后重试");
+              setFontStatus("预览区尺寸异常，请刷新页面重试", true);
+            }
+          }
+          return;
+        }
+        drawPreview._retryCount = 0;
         // 同步透明输入层的字号/边距，让输入法候选窗大致跟随纸面光标；
         // 字号不小于 16px，避免移动端聚焦时页面自动缩放
         const cssScale = rect.width / s.paperWidthMm;
@@ -4495,14 +4729,23 @@
           || /FBAN|FBAV|MicroMessenger|QQ\/|Weibo/i.test(ua);
       }
 
+      // App 内 WebView（微信/QQ/社交 App 内置浏览器）：blob + a[download]
+      // 在这类环境常被静默拦截，必须走系统分享。手机 Edge/Chrome/Safari
+      // 等真浏览器支持 a[download] 直接下载，优先走它（分享面板反而
+      // 让用户找不到文件存哪了）。
+      function isInAppWebView() {
+        const ua = navigator.userAgent || "";
+        return /; wv\)/.test(ua)
+          || /FBAN|FBAV|MicroMessenger|QQ\/|Weibo|Bytedance|Aweme/i.test(ua);
+      }
+
       // 保存 G-code，多级兜底，每条路径都在日志说明结果，不静默失败：
-      // 桌面：a[download] 直接下载；
-      // 移动端/WebView：优先 navigator.share 分享文件（选「保存到
-      // 文件」/文件管理器等），不可用或失败再 window.open 新页打开
-      // （长按保存），还不行退回 a[download]；查看区始终保留，
-      // 可「复制」全文兜底。share/open 需用户手势，本函数在点击
-      // 处理中同步调用到它们（不先 await）；生成流程里若手势已
-      // 过期被拒，日志会提示点查看区「下载 / 保存」重试（新手势）。
+      // 真浏览器（含手机 Edge）：a[download] 直接下载优先，抛错再
+      // navigator.share 分享保存，再 window.open 新页打开（长按保存）；
+      // App 内 WebView：share 优先，其次新页打开，最后 a[download]。
+      // 查看区始终保留，可「复制」全文兜底。share/open 需用户手势，
+      // 本函数在点击处理中同步调用到它们（不先 await）；生成流程里
+      // 若手势已过期被拒，日志会提示点查看区「下载 / 保存」重试。
       // 返回 Promise，resolve 实际走的路径：
       // "download" / "share" / "open" / "cancelled"
       function downloadGcode(gcode, filename) {
@@ -4541,14 +4784,22 @@
           return "download";
         };
 
-        if (!isMobileOrWebView()) {
-          anchorDownload();
-          log("ok", "已触发下载 " + filename
-            + "（浏览器下载方式）；如未开始，可在查看区点「下载 / 保存」或「复制」");
-          return Promise.resolve("download");
+        if (!isInAppWebView()) {
+          // 真浏览器（含手机 Edge）：a[download] 直接下载优先
+          try {
+            anchorDownload();
+            log("ok", "已触发下载 " + filename
+              + "（浏览器下载方式，请看浏览器下载提示/下载列表）；"
+              + "如未开始，可在查看区点「下载 / 保存」重试或点「复制」复制全文");
+            return Promise.resolve("download");
+          } catch (err) {
+            log("warn", "浏览器下载触发失败（" + err.message
+              + "），改用系统分享保存…");
+            // 落到下方 share → open 兜底
+          }
         }
 
-        // 移动端/WebView：先试系统分享保存文件
+        // App 内 WebView（或下载触发抛错）：试系统分享保存文件
         let file = null;
         try {
           file = new File([blob], filename, { type: "text/plain" });
@@ -4561,7 +4812,7 @@
           } catch (e) { canShareFile = false; }
         }
         if (canShareFile) {
-          log("info", "移动端保存 " + filename
+          log("info", "保存 " + filename
             + "：正在打开系统分享，请选择「保存到文件」/文件管理器等保存位置");
           // 同步调用 share，保留用户手势有效性
           return navigator.share({ files: [file], title: filename }).then(
@@ -4582,7 +4833,7 @@
               return lastResort();
             });
         }
-        log("info", "移动端保存 " + filename
+        log("info", "保存 " + filename
           + "：当前环境不支持分享文件，改用新页面打开…");
         if (openInNewPage()) return Promise.resolve("open");
         return Promise.resolve(lastResort());
@@ -4617,6 +4868,9 @@
         const busyBtns = [$("btnGeneratePage"), $("btnGenerateAll"), $("btnStart")];
         const originalText = btn.textContent;
         for (const b of busyBtns) b.disabled = true;
+        btn.textContent = "正在生成…";
+        log("info", "已点击" + (scopePage ? "「下载当前页」" : "「下载整个文档」")
+          + "，正在排版并生成 G-code…");
         // 本次要写的字：当前页模式只取该页，整文档取全部
         const pickPlacements = (lay) => scopePage
           ? lay.placements.filter((p) => p.page === targetPage)
@@ -4891,6 +5145,10 @@
               + "并抬笔回原点，书写时换好下一张纸后点「继续」写下一页");
           }
           return gcode;
+        } catch (err) {
+          log("err", "生成 G-code 失败：" + (err && err.message ? err.message : err)
+            + "，未下载文件；请刷新页面后重试");
+          return undefined;
         } finally {
           for (const b of busyBtns) b.disabled = false;
           btn.textContent = originalText;
@@ -4919,11 +5177,26 @@
       });
       $("btnRedownload").addEventListener("click", () => {
         const text = $("gcodeText").value;
-        if (!text) return;
+        if (!text) {
+          log("warn", "查看区暂无 G-code，请先点「下载当前页」或「下载整个文档」生成");
+          return;
+        }
         // 按查看区这份内容生成时的文件名保存（当前页/整文档不混）；
-        // 这是新的用户手势，手机端系统分享在此最可靠；
+        // 按钮文字立即变化 + 日志反馈，点击绝不静默无反应；
         // 实际走的路径与结果由 downloadGcode 在日志说明
-        downloadGcode(text, state.viewerGcodeFilename);
+        const btn = $("btnRedownload");
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "保存中…";
+        log("info", "已点击「下载 / 保存」，正在保存 " + state.viewerGcodeFilename + "…");
+        Promise.resolve(downloadGcode(text, state.viewerGcodeFilename))
+          .catch((err) => log("err", "保存失败："
+            + (err && err.message ? err.message : err)
+            + "，可点「复制」复制全文保存"))
+          .finally(() => {
+            btn.disabled = false;
+            btn.textContent = originalText;
+          });
       });
       $("btnCollapseGcode").addEventListener("click", () => {
         $("gcodeViewer").hidden = true;
@@ -5363,7 +5636,16 @@
               log("info", "文档无分页符，未自动适配；如需把全部内容"
                 + "缩放装进一页，点排版设置里的「适配到一页」");
             }
+          } else if (!result || (result.reason !== "pdf-not-implemented"
+              && result.reason !== "unsupported")) {
+            // pdf/不支持类型 parseDocument 内已明确日志，这里补其余失败
+            log("err", "文档解析失败，纸面内容未改动"
+              + (result && result.reason ? "（" + result.reason + "）" : ""));
           }
+        }).catch((err) => {
+          log("err", "文档解析失败："
+            + (err && err.message ? err.message : err)
+            + "，纸面内容未改动");
         });
       }
 
@@ -5500,14 +5782,29 @@
       $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.emergencyStop(); });
 
       /* ---------------- 初始化 ---------------- */
-      updatePreview();
-      setZoom(1);
+      try {
+        updatePreview();
+        setZoom(1);
+      } catch (err) {
+        log("err", "预览初始化失败：" + err.message + "，请刷新页面重试");
+        setFontStatus("预览初始化失败：" + err.message, true);
+      }
+      // 手机浏览器地址栏收起/页面恢复/旋转后容器尺寸才定型：
+      // 这些时机强制重排重绘，避免预览停在空白或旧尺寸
+      window.addEventListener("load", () => updatePreview());
+      window.addEventListener("pageshow", () => updatePreview());
+      window.addEventListener("orientationchange", () => {
+        setTimeout(() => updatePreview(), 250);
+      });
       Backend.connectStatus();
       log("info", "写字机排版已加载：汉字为标准楷体笔画，英文/数字/ASCII 标点为 Hershey Simplex 单线字体（公开领域，比例宽），中文标点/数学符号为内置单线字形");
       log("info", "点击中间纸面即可直接打字，拖拽框选文字可只改选中部分的字号/字间距/行距");
       log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页；上传 .doc/.docx 按文档每字字号、加粗、下划线与每段对齐/段距/行距/缩进排版，滑杆为正文值、调整时整体等比缩放；带分页符的文档导入时自动开启整页适配（等比缩放装进原页数不溢出），无分页符可用「适配到一页」");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
-      refreshStrokes().then(() => {
+      refreshStrokes().catch((err) => {
+        log("err", "笔画数据加载失败：" + (err && err.message ? err.message : err));
+        setFontStatus("笔画数据加载失败，请刷新页面重试", true);
+      }).then(() => {
         const chars = uniqueTextChars($("writeText").value);
         const loaded = chars.filter((c) => strokeCache.get(c)).length;
         if (!loaded) {
