@@ -250,6 +250,23 @@
       .stack { display: flex; flex-direction: column; gap: 12px; }
       [hidden] { display: none !important; }
 
+      /* G-code 查看区 */
+      .gcode-viewer { display: flex; flex-direction: column; gap: 8px; }
+      .gcode-viewer[hidden] { display: none; }
+      .gcode-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+      .gcode-head .gcode-title { font-weight: 650; font-size: 13px; }
+      .gcode-head .gcode-meta { font-size: 12px; color: var(--ink-2); font-family: var(--mono); }
+      .gcode-text {
+        width: 100%; height: 260px; min-height: 140px;
+        font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
+        white-space: pre; overflow: auto; resize: vertical;
+        background: var(--log-bg); color: var(--log-ink);
+        border: 1px solid var(--line-strong); border-radius: 8px;
+        padding: 9px 11px;
+      }
+      .gcode-actions { display: flex; gap: 8px; }
+      .gcode-actions .btn { flex: 1; padding: 6px 8px; }
+
       /* status dot */
       .status-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
       .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink-3); flex: none; }
@@ -558,7 +575,20 @@
           <div class="stack">
             <button type="button" class="btn primary block" id="btnGenerate">生成 G-code</button>
             <button type="button" class="btn block" id="btnStart">开始书写</button>
-            <div class="hint">生成后自动下载 writing.nc；「开始书写」待固件下发接口接入。</div>
+            <div class="hint">生成后自动下载 writing.nc，并可在下方查看、复制或再次下载；「开始书写」待固件下发接口接入。</div>
+            <div class="gcode-viewer" id="gcodeViewer" hidden>
+              <div class="gcode-head">
+                <span class="gcode-title">G-code 查看</span>
+                <span class="gcode-meta" id="gcodeMeta"></span>
+              </div>
+              <textarea class="gcode-text" id="gcodeText" readonly spellcheck="false"
+                aria-label="生成的 G-code 全文"></textarea>
+              <div class="gcode-actions">
+                <button type="button" class="btn" id="btnCopyGcode">复制</button>
+                <button type="button" class="btn" id="btnRedownload">再次下载</button>
+                <button type="button" class="btn" id="btnCollapseGcode">收起</button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -835,6 +865,9 @@
         const layout = computeLayout();
         $("statOverflow").hidden = !(valid && layout.totalLines > layout.linesPerPage);
         state.lastGcode = null; // 设置变更后旧 G-code 不再对应当前版面
+        if (!$("gcodeViewer").hidden) {
+          $("gcodeMeta").textContent = "文字/设置已变更，以下为上次生成结果，请重新生成";
+        }
         drawPreview(layout);
       }
 
@@ -1161,78 +1194,163 @@
       const TRAVEL_FEED = 3000;
       const WRITE_FEED = 1200;
 
+      function downloadGcode(gcode) {
+        const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "writing.nc";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      function showGcodeViewer(gcode, meta) {
+        const viewer = $("gcodeViewer");
+        const text = $("gcodeText");
+        text.value = gcode;
+        text.scrollTop = 0;
+        $("gcodeMeta").textContent = meta;
+        viewer.hidden = false;
+        viewer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+
       async function generateGcode() {
         const btn = $("btnGenerate");
         const originalText = btn.textContent;
         btn.disabled = true;
-        btn.textContent = "正在生成…";
         try {
-          await ensureStrokes($("writeText").value);
-          const layout = computeLayout();
+          // 先按当前纸面文字与排版设置排版，并等所需笔画数据全部加载完；
+          // 等待期间若文字/设置被改动，重新排版再等新字的数据
+          let layout = null;
+          let pagePlacements = [];
+          for (let attempt = 0; attempt < 3; attempt++) {
+            layout = computeLayout();
+            if (layout.usableW <= 5 || layout.usableH <= 5) {
+              log("err", "边距过大，版心无可用空间，无法生成 G-code");
+              return;
+            }
+            pagePlacements = layout.placements.filter((p) => p.page === 0);
+            if (!pagePlacements.length) {
+              log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
+              return;
+            }
+            const snapshot = $("writeText").value + JSON.stringify(layout.settings);
+            btn.textContent = "正在加载笔画数据…";
+            await ensureStrokes(pagePlacements.map((p) => p.ch).join(""));
+            if (snapshot === $("writeText").value + JSON.stringify(getSettings())) break;
+            if (attempt === 2) {
+              layout = computeLayout();
+              pagePlacements = layout.placements.filter((p) => p.page === 0);
+              if (!pagePlacements.length) {
+                log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
+                return;
+              }
+              await ensureStrokes(pagePlacements.map((p) => p.ch).join(""));
+            }
+          }
           const s = layout.settings;
-          if (layout.usableW <= 5 || layout.usableH <= 5) {
-            log("err", "边距过大，版心无可用空间，无法生成 G-code");
-            return;
-          }
-          const pagePlacements = layout.placements.filter((p) => p.page === 0);
-          if (!pagePlacements.length) {
-            log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
-            return;
-          }
+          btn.textContent = "正在生成…";
+
+          // 逐字逐笔生成主体，同时统计字数/笔画数/书写范围/缺字
+          // 坐标原点为纸面左下角，单位 mm（strokePointsMm 已换算）
           const f = (v) => v.toFixed(2);
-          const lines = [
-            "; Writing machine G-code",
-            "; Stroke data: Make Me a Hanzi medians (Arphic Public License)",
-            "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm, font "
-              + s.fontSizePt + "pt, line height " + s.lineHeight,
-            "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
-              + "); replace with servo command if hardware uses a servo",
-            "G21 ; mm",
-            "G90 ; absolute",
-            "G0 Z" + PEN_UP_Z,
-          ];
+          const body = [];
           let writtenChars = 0;
           let strokeCount = 0;
-          const missing = [];
+          const missing = []; // 无笔画数据（含加载失败）被跳过的字符
+          const failed = [];  // 其中因加载失败被跳过的字符
+          let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
           for (const p of pagePlacements) {
             const medians = strokeCache.get(p.ch);
-            if (!medians) { missing.push(p.ch); continue; }
+            if (!medians) {
+              missing.push(p.ch);
+              if (medians === false) failed.push(p.ch);
+              continue;
+            }
             writtenChars += 1;
             for (const stroke of medians) {
               const pts = strokePointsMm(p, stroke, s.paperHeightMm);
               if (!pts.length) continue;
               strokeCount += 1;
-              lines.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + TRAVEL_FEED);
-              lines.push("G1 Z" + PEN_DOWN_Z + " F600");
-              for (let i = 1; i < pts.length; i++) {
-                lines.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
+              for (const pt of pts) {
+                if (pt.x < minX) minX = pt.x;
+                if (pt.x > maxX) maxX = pt.x;
+                if (pt.y < minY) minY = pt.y;
+                if (pt.y > maxY) maxY = pt.y;
               }
-              lines.push("G0 Z" + PEN_UP_Z);
+              body.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + TRAVEL_FEED);
+              body.push("G1 Z" + PEN_DOWN_Z + " F600");
+              for (let i = 1; i < pts.length; i++) {
+                body.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
+              }
+              body.push("G0 Z" + PEN_UP_Z);
             }
           }
+          const skippedUnique = [...new Set(missing)];
+          const failedUnique = [...new Set(failed)];
           if (!strokeCount) {
-            log("err", "没有可书写的笔画（文字均无笔画数据），未生成 G-code");
+            log("err", "没有可书写的笔画（文字均无笔画数据），未生成 G-code 文件");
+            if (skippedUnique.length) {
+              log("warn", "以下字符无笔画数据，已跳过：" + skippedUnique.join(" "));
+            }
+            if (failedUnique.length) {
+              log("warn", "其中笔画数据加载失败、按缺字处理：" + failedUnique.join(" ")
+                + "（恢复网络后再次生成会自动重试）");
+            }
             return;
           }
-          lines.push("G0 X0 Y0", "M2");
+
+          const now = new Date();
+          const pad = (n) => String(n).padStart(2, "0");
+          const generatedAt = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-"
+            + pad(now.getDate()) + " " + pad(now.getHours()) + ":"
+            + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+          const m = s.marginsMm;
+          const lines = [
+            "; Writing machine G-code",
+            "; Generated: " + generatedAt,
+            "; Characters written: " + writtenChars + " of " + pagePlacements.length
+              + "; Strokes: " + strokeCount,
+            skippedUnique.length
+              ? "; Skipped characters (no stroke data): " + skippedUnique.join(" ")
+              : "; Skipped characters: none",
+            "; Stroke data: Make Me a Hanzi medians (Arphic Public License)",
+            "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm, margins "
+              + m.top + "/" + m.right + "/" + m.bottom + "/" + m.left
+              + "mm (top/right/bottom/left), font " + s.fontSizePt
+              + "pt, line height " + s.lineHeight,
+            "; Origin: bottom-left corner of paper; unit: mm",
+            "; Writing range: X " + f(minX) + ".." + f(maxX)
+              + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
+            "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
+              + "); replace with servo command if hardware uses a servo",
+            "G21 ; mm",
+            "G90 ; absolute",
+            "G0 Z" + PEN_UP_Z + " ; pen up",
+            ...body,
+            "G0 X0 Y0 ; return to origin",
+            "M2",
+          ];
           const gcode = lines.join("\n") + "\n";
           state.lastGcode = gcode;
 
-          const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "writing.nc";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-
+          downloadGcode(gcode);
+          showGcodeViewer(gcode, writtenChars + " 字 · " + strokeCount
+            + " 笔 · " + lines.length + " 行");
           drawPreview(layout);
           log("ok", "G-code 已生成并下载 writing.nc：" + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
-          if (missing.length) {
-            log("warn", "以下字符无笔画数据，已跳过占位：" + [...new Set(missing)].join(" "));
+          log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
+            + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
+            + f(maxY) + "，原点为纸面左下角）");
+          if (skippedUnique.length) {
+            log("warn", "以下字符无笔画数据，已跳过占位：" + skippedUnique.join(" "));
+          }
+          if (failedUnique.length) {
+            log("warn", "其中笔画数据加载失败、按缺字处理：" + failedUnique.join(" ")
+              + "（恢复网络后再次生成会自动重试）");
           }
           if (layout.totalLines > layout.linesPerPage) {
             log("warn", "文字超过一页（共 " + layout.totalLines + " 行，每页 "
@@ -1243,6 +1361,36 @@
           btn.textContent = originalText;
         }
       }
+
+      $("btnCopyGcode").addEventListener("click", async () => {
+        const text = $("gcodeText").value;
+        if (!text) return;
+        const lineCount = text.split("\n").length - 1;
+        try {
+          await navigator.clipboard.writeText(text);
+          log("ok", "G-code 已复制到剪贴板（" + lineCount + " 行）");
+        } catch (err) {
+          const area = $("gcodeText");
+          area.focus();
+          area.select();
+          let copied = false;
+          try { copied = document.execCommand("copy"); } catch (e) { copied = false; }
+          if (copied) {
+            log("ok", "G-code 已复制到剪贴板（" + lineCount + " 行）");
+          } else {
+            log("warn", "自动复制失败，已选中全部 G-code，请手动复制");
+          }
+        }
+      });
+      $("btnRedownload").addEventListener("click", () => {
+        const text = $("gcodeText").value;
+        if (!text) return;
+        downloadGcode(text);
+        log("info", "已再次下载 writing.nc（" + (text.split("\n").length - 1) + " 行）");
+      });
+      $("btnCollapseGcode").addEventListener("click", () => {
+        $("gcodeViewer").hidden = true;
+      });
 
       /* ---------------- 预览缩放 ---------------- */
       function setZoom(z) {
