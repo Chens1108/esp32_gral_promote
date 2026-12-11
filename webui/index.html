@@ -375,6 +375,22 @@
       .paper-editor::selection { background: transparent; }
       .paper:focus-within { box-shadow: var(--shadow), 0 0 0 2px var(--accent); }
       .preview-bar .paper-hint { font-size: 12.5px; color: var(--ink-2); }
+      .page-ctl { display: flex; align-items: center; gap: 2px; }
+      .page-ctl button {
+        height: 36px; padding: 0 11px;
+        border: 1px solid var(--line);
+        background: var(--panel-2);
+        font-size: 12.5px; font-weight: 550;
+        display: grid; place-items: center;
+      }
+      .page-ctl button:first-child { border-radius: 7px 0 0 7px; }
+      .page-ctl button:last-child { border-radius: 0 7px 7px 0; }
+      .page-ctl .page-val {
+        min-width: 96px; text-align: center; font-family: var(--mono); font-size: 12.5px;
+        border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+        height: 36px; display: grid; place-items: center; background: var(--panel);
+        white-space: nowrap; padding: 0 6px;
+      }
       .paper-corner {
         position: absolute;
         pointer-events: none;
@@ -600,7 +616,7 @@
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「生成 G-code」下载 writing.gcode 到本地，并可在下方查看、复制；「开始书写」把 G-code 上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
+            <div class="hint">「生成 G-code」下载 writing.gcode 到本地，并可在下方查看、复制；「开始书写」把 G-code 上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。文字超过一页自动分页，多页 G-code 页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -668,8 +684,13 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点击纸面直接打字，回车换行</span>
+          <span class="paper-hint">点击纸面直接打字，回车换行，写满自动进下一页</span>
           <span class="spacer"></span>
+          <div class="page-ctl" role="group" aria-label="分页">
+            <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
+            <span class="page-val" id="pageIndicator">第 1 / 共 1 页</span>
+            <button type="button" id="btnNextPage" aria-label="下一页">下一页</button>
+          </div>
           <div class="zoom-ctl" role="group" aria-label="预览缩放">
             <button type="button" id="zoomOut" aria-label="缩小预览">−</button>
             <span class="zoom-val" id="zoomVal">100%</span>
@@ -695,7 +716,7 @@
           <span>每行约 <b id="statChars">—</b> 字</span>
           <span>每页约 <b id="statLines">—</b> 行</span>
           <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
-          <span class="warn-text" id="statOverflow" hidden>文字超过一页，仅预览与生成第一页</span>
+          <span>共 <b id="statPages">1</b> 页</span>
         </div>
       </main>
 
@@ -1513,6 +1534,7 @@
         step: 1,
         file: null,
         zoom: 1,
+        currentPage: 0, // 预览当前页（0 起），一次只显示一页
         lastGcode: null, // 最近一次前端生成的 G-code，设置或文字变更后失效
       };
 
@@ -1549,7 +1571,9 @@
         };
       }
 
-      function updatePreview() {
+      // opts.followCursor=true 时预览切到光标所在页（打字/删字跨页）；
+      // 改排版设置时不传，当前页尽量保持、超界由 drawPreview 钳制
+      function updatePreview(opts) {
         const s = getSettings();
         const W = s.paperWidthMm, H = s.paperHeightMm, m = s.marginsMm;
         const paper = $("paper");
@@ -1590,7 +1614,7 @@
         $("lineHeightVal").textContent = s.lineHeight.toFixed(2);
 
         const layout = computeLayout();
-        $("statOverflow").hidden = !(valid && layout.totalLines > layout.linesPerPage);
+        if (opts && opts.followCursor) followCursorPage(layout);
         state.lastGcode = null; // 设置变更后旧 G-code 不再对应当前版面
         if (!$("gcodeViewer").hidden) {
           $("gcodeMeta").textContent = "文字/设置已变更，以下为上次生成结果，请重新生成";
@@ -1842,10 +1866,17 @@
           markPos(i + 1);
         }
         if (!posByIndex.length) markPos(0);
+        // totalPages 含文末换行撑出的空白页（光标可停在那一页继续打字）；
+        // contentPages 只数到最后一个字所在页，G-code 按它组织，
+        // 文末空白页不生成、中间空白页保留以对齐纸张顺序
+        const totalLines = line + 1;
+        const totalPages = linesPerPage
+          ? Math.floor((totalLines - 1) / linesPerPage) + 1 : 1;
+        const contentPages = placements.length
+          ? placements[placements.length - 1].page + 1 : 0;
         return {
           settings: s, fontMm, lineMm, usableW, usableH, linesPerPage,
-          placements, posByIndex,
-          totalLines: placements.length ? line + 1 : 0,
+          placements, posByIndex, totalLines, totalPages, contentPages,
         };
       }
 
@@ -1868,6 +1899,32 @@
       let blinkOn = true;
       let lastLayout = null;
 
+      /* ---------------- 分页 ---------------- */
+      // 同步分页控件（第 X / 共 Y 页、按钮可用状态），并钳制当前页
+      function updatePageControls(layout) {
+        layout = layout || lastLayout || computeLayout();
+        state.currentPage = clamp(state.currentPage, 0,
+          Math.max(0, layout.totalPages - 1));
+        $("pageIndicator").textContent = "第 " + (state.currentPage + 1)
+          + " / 共 " + layout.totalPages + " 页";
+        $("btnPrevPage").disabled = state.currentPage <= 0;
+        $("btnNextPage").disabled = state.currentPage >= layout.totalPages - 1;
+        $("statPages").textContent = String(layout.totalPages);
+      }
+      // 预览切到光标所在页（打字、退格、方向键跨页时）
+      function followCursorPage(layout) {
+        const pos = layout.posByIndex[
+          clamp(cursorIndex, 0, layout.posByIndex.length - 1)];
+        if (pos) {
+          state.currentPage = clamp(pos.page, 0, layout.totalPages - 1);
+        }
+      }
+      function goToPage(page) {
+        const layout = lastLayout || computeLayout();
+        state.currentPage = clamp(page, 0, layout.totalPages - 1);
+        drawPreview(layout);
+      }
+
       /* ---------------- 轨迹预览（canvas） ---------------- */
       function drawPreview(layout) {
         const canvas = $("strokeCanvas");
@@ -1875,6 +1932,7 @@
         if (!canvas || !paper) return;
         layout = layout || computeLayout();
         lastLayout = layout;
+        updatePageControls(layout);
         const s = layout.settings;
         const rect = paper.getBoundingClientRect();
         if (rect.width < 10 || rect.height < 10) return;
@@ -1917,7 +1975,7 @@
         const drawCursor = () => {
           if (!editorFocused || !blinkOn) return;
           const pos = layout.posByIndex[clamp(cursorIndex, 0, layout.posByIndex.length - 1)];
-          if (!pos || pos.page !== 0) return;
+          if (!pos || pos.page !== state.currentPage) return;
           ctx.strokeStyle = "#1d5fd6";
           ctx.lineWidth = Math.max(1.6 * dpr, 0.35 * scale);
           ctx.beginPath();
@@ -1926,9 +1984,22 @@
           ctx.stroke();
         };
 
-        const pagePlacements = layout.placements.filter((p) => p.page === 0);
+        const pagePlacements = layout.placements
+          .filter((p) => p.page === state.currentPage);
+        // 书写统计按全文算（不只当前页）
+        let writtenChars = 0;
+        let strokeCount = 0;
+        let loading = 0;
+        for (const p of layout.placements) {
+          const medians = strokeCache.get(p.ch);
+          if (medians) { writtenChars += 1; strokeCount += medians.length; }
+          else if (medians === undefined) loading += 1;
+        }
+        const statText = () => loading && !isComposing
+          ? "笔画数据加载中…"
+          : writtenChars + " 字 · " + strokeCount + " 笔";
         if (!pagePlacements.length) {
-          if (!$("writeText").value) {
+          if (!$("writeText").value && state.currentPage === 0) {
             ctx.fillStyle = "#9aa3b0";
             ctx.font = Math.max(12 * dpr, layout.fontMm * 0.8 * scale) + "px "
               + getComputedStyle(document.body).fontFamily;
@@ -1939,13 +2010,10 @@
               (s.marginsMm.top + layout.lineMm / 2) * scale);
           }
           drawCursor();
-          $("statWrite").textContent = "0 字 · 0 笔";
+          $("statWrite").textContent = statText();
           return;
         }
 
-        let writtenChars = 0;
-        let strokeCount = 0;
-        let loading = 0;
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
         for (const p of pagePlacements) {
@@ -1953,7 +2021,6 @@
           if (!medians) {
             // 无笔画数据（或尚在加载/输入法组合中）：直接以灰色普通文字
             // 显示在对应位置，不加任何边框；生成时该位置跳过
-            if (medians === undefined) loading += 1;
             ctx.save();
             ctx.fillStyle = "rgba(120, 128, 140, 0.85)";
             ctx.font = (p.fontMm * 0.72 * scale) + "px sans-serif";
@@ -1964,11 +2031,9 @@
             ctx.restore();
             continue;
           }
-          writtenChars += 1;
           for (const stroke of medians) {
             const pts = strokePointsMm(p, stroke, s.paperHeightMm);
             if (!pts.length) continue;
-            strokeCount += 1;
             ctx.strokeStyle = "#232a35";
             ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
             ctx.beginPath();
@@ -1981,9 +2046,7 @@
           }
         }
         drawCursor();
-        $("statWrite").textContent = loading && !isComposing
-          ? "笔画数据加载中…"
-          : writtenChars + " 字 · " + strokeCount + " 笔";
+        $("statWrite").textContent = statText();
       }
 
       let strokeRefreshToken = 0;
@@ -2038,37 +2101,39 @@
           // 先按当前纸面文字与排版设置排版，并等所需笔画数据全部加载完；
           // 等待期间若文字/设置被改动，重新排版再等新字的数据
           let layout = null;
-          let pagePlacements = [];
+          let allPlacements = [];
           for (let attempt = 0; attempt < 3; attempt++) {
             layout = computeLayout();
             if (layout.usableW <= 5 || layout.usableH <= 5) {
               log("err", "边距过大，版心无可用空间，无法生成 G-code");
               return;
             }
-            pagePlacements = layout.placements.filter((p) => p.page === 0);
-            if (!pagePlacements.length) {
+            allPlacements = layout.placements;
+            if (!allPlacements.length) {
               log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
               return;
             }
             const snapshot = $("writeText").value + JSON.stringify(layout.settings);
             btn.textContent = "正在加载笔画数据…";
-            await ensureStrokes(pagePlacements.map((p) => p.ch).join(""));
+            await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
             if (snapshot === $("writeText").value + JSON.stringify(getSettings())) break;
             if (attempt === 2) {
               layout = computeLayout();
-              pagePlacements = layout.placements.filter((p) => p.page === 0);
-              if (!pagePlacements.length) {
+              allPlacements = layout.placements;
+              if (!allPlacements.length) {
                 log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
                 return;
               }
-              await ensureStrokes(pagePlacements.map((p) => p.ch).join(""));
+              await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
             }
           }
           const s = layout.settings;
           btn.textContent = "正在生成…";
 
-          // 逐字逐笔生成主体，同时统计字数/笔画数/书写范围/缺字
-          // 坐标原点为纸面左下角，单位 mm（strokePointsMm 已换算）
+          // 按页逐字逐笔生成主体，同时统计字数/笔画数/书写范围/缺字；
+          // 每页坐标都以该页纸面左下角为原点（strokePointsMm 已换算），
+          // 页与页之间抬笔回原点并 M0 暂停，换纸后继续写下一页
+          const contentPages = layout.contentPages;
           const f = (v) => v.toFixed(2);
           const body = [];
           let writtenChars = 0;
@@ -2076,7 +2141,15 @@
           const missing = []; // 无笔画数据（含加载失败）被跳过的字符
           const failed = [];  // 其中因加载失败被跳过的字符
           let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
-          for (const p of pagePlacements) {
+          for (let page = 0; page < contentPages; page++) {
+            if (page > 0) {
+              body.push("G0 Z" + PEN_UP_Z + " ; pen up");
+              body.push("G0 X0 Y0 ; return to origin for paper change");
+              body.push("M0 ; pause: change paper, then resume");
+            }
+            body.push("; ===== 第 " + (page + 1) + " 页 / 共 "
+              + contentPages + " 页 =====");
+            for (const p of allPlacements.filter((q) => q.page === page)) {
             const medians = strokeCache.get(p.ch);
             if (!medians) {
               missing.push(p.ch);
@@ -2100,6 +2173,7 @@
                 body.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
               }
               body.push("G0 Z" + PEN_UP_Z);
+            }
             }
           }
           const skippedUnique = [...new Set(missing)];
@@ -2125,7 +2199,10 @@
           const lines = [
             "; Writing machine G-code",
             "; Generated: " + generatedAt,
-            "; Characters written: " + writtenChars + " of " + pagePlacements.length
+            "; Pages: " + contentPages
+              + (contentPages > 1
+                ? " (M0 pause between pages: change paper, then resume)" : ""),
+            "; Characters written: " + writtenChars + " of " + allPlacements.length
               + "; Strokes: " + strokeCount,
             skippedUnique.length
               ? "; Skipped characters (no stroke data): " + skippedUnique.join(" ")
@@ -2153,14 +2230,15 @@
 
           if (opts.download !== false) downloadGcode(gcode);
           if (opts.showViewer !== false) {
-            showGcodeViewer(gcode, writtenChars + " 字 · " + strokeCount
+            showGcodeViewer(gcode, "共 " + contentPages + " 页 · "
+              + writtenChars + " 字 · " + strokeCount
               + " 笔 · " + lines.length + " 行");
           }
           drawPreview(layout);
           log("ok", (opts.download !== false
               ? "G-code 已生成并下载 writing.gcode："
               : "G-code 已生成：")
-            + writtenChars + " 字，"
+            + "共 " + contentPages + " 页，" + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
@@ -2172,9 +2250,9 @@
             log("warn", "其中笔画数据未能就绪、按缺字处理：" + failedUnique.join(" ")
               + "（内嵌笔画数据解压失败，见上方日志）");
           }
-          if (layout.totalLines > layout.linesPerPage) {
-            log("warn", "文字超过一页（共 " + layout.totalLines + " 行，每页 "
-              + layout.linesPerPage + " 行），本次仅生成第一页");
+          if (contentPages > 1) {
+            log("info", "共 " + contentPages + " 页：页与页之间已插入 M0 暂停"
+              + "并抬笔回原点，书写时换好下一张纸后点「继续」写下一页");
           }
           return gcode;
         } finally {
@@ -2220,6 +2298,8 @@
         $("zoomVal").textContent = Math.round(state.zoom * 100) + "%";
         requestAnimationFrame(() => drawPreview());
       }
+      $("btnPrevPage").addEventListener("click", () => goToPage(state.currentPage - 1));
+      $("btnNextPage").addEventListener("click", () => goToPage(state.currentPage + 1));
       $("zoomIn").addEventListener("click", () => setZoom(state.zoom + 0.25));
       $("zoomOut").addEventListener("click", () => setZoom(state.zoom - 0.25));
 
@@ -2251,6 +2331,7 @@
       function setPaperText(text) {
         editorEl.value = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
         cursorIndex = Array.from(editorEl.value).length;
+        state.currentPage = 0; // 导入后先看第一页
         updatePreview();
         scheduleStrokeRefresh();
       }
@@ -2258,7 +2339,7 @@
       editorEl.addEventListener("input", (e) => {
         syncCursorFromEditor();
         restartBlink();
-        updatePreview();
+        updatePreview({ followCursor: true });
         // 输入法组合中的拼音字母只作灰字反馈，不去加载笔画数据
         if (!isComposing && !e.isComposing) scheduleStrokeRefresh();
       });
@@ -2267,7 +2348,7 @@
         isComposing = false;
         syncCursorFromEditor();
         restartBlink();
-        updatePreview();
+        updatePreview({ followCursor: true });
         scheduleStrokeRefresh();
       });
       editorEl.addEventListener("focus", () => {
@@ -2285,7 +2366,10 @@
         if (document.activeElement !== editorEl) return;
         syncCursorFromEditor();
         restartBlink();
-        drawPreview();
+        // 方向键/Home/End/PageUp/PageDown 把光标移过页界时跟随切页
+        const layout = computeLayout();
+        followCursorPage(layout);
+        drawPreview(layout);
       });
       // 点击纸面定位光标：按排版位置找最近的光标点；
       // 点在文字下方空白处时最近点即文末。Shift+点击扩展选区
@@ -2309,10 +2393,12 @@
         const rect = $("paper").getBoundingClientRect();
         const xMm = (e.clientX - rect.left) / rect.width * layout.settings.paperWidthMm;
         const yMm = (e.clientY - rect.top) / rect.height * layout.settings.paperHeightMm;
-        let best = layout.posByIndex.length - 1;
+        let best = layout.posByIndex
+          .findIndex((pos) => pos && pos.page === state.currentPage);
+        if (best < 0) best = layout.posByIndex.length - 1;
         let bestScore = Infinity;
         layout.posByIndex.forEach((pos, i) => {
-          if (!pos || pos.page !== 0) return;
+          if (!pos || pos.page !== state.currentPage) return;
           const dy = Math.abs(yMm - (pos.top + layout.fontMm / 2));
           const score = dy * 3 + Math.abs(xMm - pos.x);
           if (score < bestScore) { bestScore = score; best = i; }
@@ -2373,7 +2459,10 @@
             }
             setPaperText(result.text);
             const count = Array.from(result.text.replace(/\s/g, "")).length;
-            log("ok", "文档文字已填入纸面（" + count + " 字），可直接在纸面上修改");
+            const pages = computeLayout().totalPages;
+            log("ok", "文档文字已填入纸面（" + count + " 字，共 " + pages
+              + " 页），可直接在纸面上修改"
+              + (pages > 1 ? "，用预览区上方按钮翻页" : ""));
           }
         });
       }
@@ -2493,6 +2582,7 @@
       Backend.connectStatus();
       log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
       log("info", "点击右侧纸面即可直接打字，输入的文字实时按笔画轨迹预览");
+      log("info", "文字写满一页自动分页：预览一次显示一页，上方按钮翻页，光标跨页自动跟随");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
