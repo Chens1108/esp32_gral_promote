@@ -187,6 +187,7 @@
 
       /* upload */
       .dropzone {
+        position: relative;
         border: 1.5px dashed var(--line-strong);
         border-radius: var(--radius);
         padding: 20px 14px;
@@ -199,6 +200,33 @@
         min-height: 96px;
       }
       .dropzone:hover, .dropzone.dragging { border-color: var(--accent); background: var(--accent-soft); }
+      .dropzone:focus-within { border-color: var(--accent); }
+      /* file input 直接覆盖整个上传区：点按直接命中 input 本身唤起
+         文件选择，不靠隐藏 input + JS 转发 click（部分 App 内
+         WebView 对 display:none 的 input 程序化 click 不响应）。
+         视觉上靠文字/原生按钮透明融入上传区，不用 opacity: 0——
+         全透明控件会被部分 WebView 与无障碍工具当作不可达而忽略 */
+      .dropzone input[type="file"] {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: transparent;
+        cursor: pointer;
+        font-size: 0;
+      }
+      .dropzone input[type="file"]::file-selector-button {
+        background: transparent;
+        border: 0;
+        color: transparent;
+        font-size: 0;
+        padding: 0;
+        margin: 0;
+      }
       .dropzone svg { width: 26px; height: 26px; color: var(--ink-3); margin-bottom: 6px; }
       .dropzone .dz-main { font-weight: 600; color: var(--ink); }
       .dropzone .dz-sub { font-size: 12px; margin-top: 2px; }
@@ -591,12 +619,13 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
             文档（可选）
           </h2>
-          <button type="button" class="dropzone" id="dropzone">
+          <div class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
             <div class="dz-sub">支持 .txt / .doc / .docx / .pdf，导入后按文档字号/对齐/行距/下划线排版，填入纸面可继续编辑</div>
-          </button>
-          <input type="file" id="fileInput" accept=".txt,.doc,.docx,.pdf" hidden />
+            <input type="file" id="fileInput" aria-label="选择要导入的文档（.txt / .doc / .docx / .pdf）"
+              accept=".txt,.doc,.docx,.pdf,text/plain,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+          </div>
           <div class="file-chip" id="fileChip">
             <span class="file-ext" id="fileExt">PDF</span>
             <div class="file-meta">
@@ -704,7 +733,7 @@
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
+            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机端点下载会弹出系统分享，请选「保存到文件」等位置保存 .gcode；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -714,7 +743,7 @@
                 aria-label="生成的 G-code 全文"></textarea>
               <div class="gcode-actions">
                 <button type="button" class="btn" id="btnCopyGcode">复制</button>
-                <button type="button" class="btn" id="btnRedownload">再次下载</button>
+                <button type="button" class="btn" id="btnRedownload">下载 / 保存</button>
                 <button type="button" class="btn" id="btnCollapseGcode">收起</button>
               </div>
             </div>
@@ -4457,16 +4486,106 @@
       const TRAVEL_FEED = 3000;
       const WRITE_FEED = 1200;
 
+      // 移动端 / App 内 WebView 检测：这类环境里 blob + a[download]
+      // 常被拦截且静默无反应，需改走系统分享 / 新页打开兜底
+      function isMobileOrWebView() {
+        const ua = navigator.userAgent || "";
+        return /Android|iPhone|iPad|iPod|Mobile/i.test(ua)
+          || /; wv\)/.test(ua) // Android WebView
+          || /FBAN|FBAV|MicroMessenger|QQ\/|Weibo/i.test(ua);
+      }
+
+      // 保存 G-code，多级兜底，每条路径都在日志说明结果，不静默失败：
+      // 桌面：a[download] 直接下载；
+      // 移动端/WebView：优先 navigator.share 分享文件（选「保存到
+      // 文件」/文件管理器等），不可用或失败再 window.open 新页打开
+      // （长按保存），还不行退回 a[download]；查看区始终保留，
+      // 可「复制」全文兜底。share/open 需用户手势，本函数在点击
+      // 处理中同步调用到它们（不先 await）；生成流程里若手势已
+      // 过期被拒，日志会提示点查看区「下载 / 保存」重试（新手势）。
+      // 返回 Promise，resolve 实际走的路径：
+      // "download" / "share" / "open" / "cancelled"
       function downloadGcode(gcode, filename) {
+        filename = filename || "writing.gcode";
         const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename || "writing.gcode";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        const anchorDownload = () => {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          a.rel = "noopener";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        };
+        const openInNewPage = () => {
+          const url = URL.createObjectURL(blob);
+          const win = window.open(url, "_blank");
+          if (win) {
+            // 新页需要时间加载，晚点再回收 blob 地址
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+            log("warn", "已在新页面打开 " + filename
+              + "：请长按页面内容保存，或用浏览器菜单保存；"
+              + "也可回到查看区点「复制」复制全文");
+            return true;
+          }
+          URL.revokeObjectURL(url);
+          return false;
+        };
+        const lastResort = () => {
+          anchorDownload();
+          log("warn", "已退回浏览器下载方式触发 " + filename
+            + "；若仍无反应，请点查看区「复制」复制全文保存");
+          return "download";
+        };
+
+        if (!isMobileOrWebView()) {
+          anchorDownload();
+          log("ok", "已触发下载 " + filename
+            + "（浏览器下载方式）；如未开始，可在查看区点「下载 / 保存」或「复制」");
+          return Promise.resolve("download");
+        }
+
+        // 移动端/WebView：先试系统分享保存文件
+        let file = null;
+        try {
+          file = new File([blob], filename, { type: "text/plain" });
+        } catch (e) { file = null; }
+        let canShareFile = false;
+        if (file && navigator.share) {
+          try {
+            canShareFile = !navigator.canShare
+              || navigator.canShare({ files: [file] });
+          } catch (e) { canShareFile = false; }
+        }
+        if (canShareFile) {
+          log("info", "移动端保存 " + filename
+            + "：正在打开系统分享，请选择「保存到文件」/文件管理器等保存位置");
+          // 同步调用 share，保留用户手势有效性
+          return navigator.share({ files: [file], title: filename }).then(
+            () => {
+              log("ok", "已通过系统分享保存 " + filename);
+              return "share";
+            },
+            (err) => {
+              if (err && err.name === "AbortError") {
+                log("warn", "已取消分享保存 " + filename
+                  + "；需要时点查看区「下载 / 保存」重新保存，或点「复制」复制全文");
+                return "cancelled";
+              }
+              log("warn", "系统分享保存失败（"
+                + (err && err.name ? err.name : String(err))
+                + "），改用新页面打开方式…");
+              if (openInNewPage()) return "open";
+              return lastResort();
+            });
+        }
+        log("info", "移动端保存 " + filename
+          + "：当前环境不支持分享文件，改用新页面打开…");
+        if (openInNewPage()) return Promise.resolve("open");
+        return Promise.resolve(lastResort());
       }
 
       // 查看区与复制跟随最近一次生成的内容；filename 记下这份内容
@@ -4711,7 +4830,8 @@
           state.lastGcode = gcode;
           state.lastGcodeFilename = filename;
 
-          if (opts.download !== false) downloadGcode(gcode, filename);
+          // 先展开查看区再保存：手机端分享/下载即使失败，
+          // 查看区也在眼前，可点「下载 / 保存」重试或「复制」全文
           if (opts.showViewer !== false) {
             showGcodeViewer(gcode, (scopePage
                 ? "第 " + (targetPage + 1) + " 页 / 共 " + contentPages + " 页"
@@ -4719,10 +4839,23 @@
               + " · " + writtenChars + " 字 · " + strokeCount
               + " 笔 · " + lines.length + " 行", filename);
           }
+          let savePath = null;
+          if (opts.download !== false) {
+            btn.textContent = "等待保存…";
+            savePath = await downloadGcode(gcode, filename);
+          }
           drawPreview(layout);
-          log("ok", (opts.download !== false
-              ? "G-code 已生成并下载 " + filename + "："
-              : "G-code 已生成：")
+          log("ok", (opts.download === false
+              ? "G-code 已生成："
+              : savePath === "share"
+                ? "G-code 已生成并通过系统分享保存 " + filename + "："
+                : savePath === "open"
+                  ? "G-code 已生成并在新页面打开 " + filename
+                    + "（请在新页面长按保存）："
+                  : savePath === "cancelled"
+                    ? "G-code 已生成（本次未保存，可点查看区「下载 / 保存」重试）"
+                      + filename + "："
+                    : "G-code 已生成并触发下载 " + filename + "：")
             + (scopePage
               ? "第 " + (targetPage + 1) + " 页 / 共 " + contentPages + " 页，"
               : "共 " + contentPages + " 页，")
@@ -4787,10 +4920,10 @@
       $("btnRedownload").addEventListener("click", () => {
         const text = $("gcodeText").value;
         if (!text) return;
-        // 按查看区这份内容生成时的文件名再次下载（当前页/整文档不混）
+        // 按查看区这份内容生成时的文件名保存（当前页/整文档不混）；
+        // 这是新的用户手势，手机端系统分享在此最可靠；
+        // 实际走的路径与结果由 downloadGcode 在日志说明
         downloadGcode(text, state.viewerGcodeFilename);
-        log("info", "已再次下载 " + state.viewerGcodeFilename
-          + "（" + (text.split("\n").length - 1) + " 行）");
       });
       $("btnCollapseGcode").addEventListener("click", () => {
         $("gcodeViewer").hidden = true;
@@ -5142,10 +5275,26 @@
 
       function acceptFile(file) {
         if (!file) return;
-        const ext = (file.name.split(".").pop() || "").toLowerCase();
+        let ext = (file.name.split(".").pop() || "").toLowerCase();
         if (!["txt", "doc", "docx", "pdf"].includes(ext)) {
-          log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf）");
-          return;
+          // Android 文件选择器有时给的文件名不带扩展名，按 MIME 推断；
+          // 推断成功则补上扩展名，后续解析仍按扩展名分发
+          const byType = {
+            "text/plain": "txt",
+            "application/pdf": "pdf",
+            "application/msword": "doc",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+          }[file.type];
+          if (byType) {
+            ext = byType;
+            try {
+              file = new File([file], file.name + "." + ext,
+                { type: file.type });
+            } catch (e) { /* 保持原文件，下方按 ext 继续 */ }
+          } else {
+            log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf）");
+            return;
+          }
         }
         state.file = file;
         $("fileExt").textContent = ext;
@@ -5218,9 +5367,24 @@
         });
       }
 
-      dropzone.addEventListener("click", () => fileInput.click());
+      // 上传区由透明 input 直接覆盖（见 HTML/CSS），点按直接命中
+      // input 本身唤起文件选择，不依赖 JS 转发 click——隐藏 input
+      // + 程序化 click() 在部分 App 内 WebView 里点了没反应。
+      // 移动端再放宽 accept：Android 文件选择器对扩展名过滤支持
+      // 差，.doc/.docx 等常被滤到无可选文件；放宽后选错类型由
+      // acceptFile 按扩展名拦截并在日志说明。桌面保持原过滤。
+      if (isMobileOrWebView()) {
+        fileInput.accept = ".txt,.doc,.docx,.pdf,text/plain,application/pdf,"
+          + "application/msword,"
+          + "application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*";
+      }
+      fileInput.addEventListener("click", () => {
+        log("info", "正在打开文件选择…（支持 .txt / .doc / .docx / .pdf）");
+      });
       fileInput.addEventListener("change", () => {
-        acceptFile(fileInput.files[0]);
+        const file = fileInput.files && fileInput.files[0];
+        if (file) acceptFile(file);
+        else log("warn", "未选择文件（或文件选择被取消）");
         fileInput.value = "";
       });
       ["dragenter", "dragover"].forEach((ev) =>
@@ -5283,9 +5447,9 @@
             setMachineStatus("书写中");
             setProgress(0, "书写中：writing.gcode");
           } else {
-            downloadGcode(gcode, "writing.gcode");
-            showGcodeViewer(gcode, "上传/启动失败，已本地下载兜底", "writing.gcode");
-            log("warn", "已将 writing.gcode 下载到本地，可手动拷入 SD 卡后运行");
+            showGcodeViewer(gcode, "上传/启动失败，本地保存兜底", "writing.gcode");
+            await downloadGcode(gcode, "writing.gcode");
+            log("warn", "writing.gcode 已生成：按上方提示保存后可手动拷入 SD 卡运行，查看区也可复制全文");
           }
         } finally {
           btn.disabled = false;
