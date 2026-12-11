@@ -340,8 +340,25 @@
       }
       .margin-box.invalid { border-color: var(--danger); }
       .stroke-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+      /* 纸面打字层：透明 textarea 叠在 canvas 上捕获键盘/输入法，
+         文字本身由 canvas 按笔画轨迹绘制，光标也由 canvas 自绘；
+         字号/边距由脚本按当前排版同步，使输入法候选窗位置大致对齐 */
+      .paper-editor {
+        position: absolute; inset: 0; z-index: 2;
+        width: 100%; height: 100%; min-height: 0;
+        margin: 0; padding: 0; border: 0; border-radius: 0;
+        background: transparent; resize: none; overflow: hidden;
+        color: transparent; caret-color: transparent; outline: none;
+        white-space: pre-wrap; word-break: break-all;
+        cursor: text; -webkit-tap-highlight-color: transparent;
+      }
+      .paper-editor:focus { border: 0; outline: none; }
+      .paper-editor::selection { background: transparent; }
+      .paper:focus-within { box-shadow: var(--shadow), 0 0 0 2px var(--accent); }
+      .preview-bar .paper-hint { font-size: 12.5px; color: var(--ink-2); }
       .paper-corner {
         position: absolute;
+        pointer-events: none;
         font-family: var(--mono);
         font-size: 10px;
         color: #9aa3b0;
@@ -446,19 +463,6 @@
     <div class="app">
       <!-- ================= 左侧控制面板 ================= -->
       <aside class="side">
-        <!-- 书写文字 -->
-        <section class="section" aria-labelledby="h-text">
-          <h2 id="h-text">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-            书写文字
-          </h2>
-          <label class="field-label" for="writeText">要书写的内容（回车换行，超出自动折行）</label>
-          <textarea id="writeText" rows="5" spellcheck="false">老老鼠大将军
-春眠不觉晓
-处处闻啼鸟</textarea>
-          <div class="hint">直接打字即可书写，无需上传文档；输入后右侧纸面实时按笔画中线轨迹预览，红点为每笔落笔点。</div>
-        </section>
-
         <!-- 文件上传 -->
         <section class="section" aria-labelledby="h-upload">
           <h2 id="h-upload">
@@ -609,6 +613,7 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
+          <span class="paper-hint">点击纸面直接打字，回车换行</span>
           <span class="spacer"></span>
           <div class="zoom-ctl" role="group" aria-label="预览缩放">
             <button type="button" id="zoomOut" aria-label="缩小预览">−</button>
@@ -620,6 +625,11 @@
           <div class="paper" id="paper">
             <canvas class="stroke-canvas" id="strokeCanvas" aria-label="笔画轨迹预览"></canvas>
             <div class="margin-box" id="marginBox"></div>
+            <textarea class="paper-editor" id="writeText" spellcheck="false"
+              aria-label="书写文字：点击纸面直接打字"
+              placeholder="">老老鼠大将军
+春眠不觉晓
+处处闻啼鸟</textarea>
             <span class="paper-corner" id="paperCorner" style="right: 8px; bottom: 6px">210 × 297 mm</span>
           </div>
         </div>
@@ -672,7 +682,7 @@
          G-code 已由前端按笔画中线数据本地生成（见 generateGcode）；
          需要写字机配合的操作集中在这里，目前只往日志区打印
          「后端未实现」，不发任何网络请求。接固件时逐个替换函数体：
-           - uploadFile → 文档解析（提取文本填入「书写文字」）
+           - uploadFile → 文档解析（提取文本填入纸面，见 setPaperText）
            - sendJob / jog / penUp … → 对接本机 ESP32 固件
              （页面嵌入 ESP32，由写字机自己提供，无需填写 IP 连接）
          每个函数约定返回 Promise<{ ok: boolean, ... }>。
@@ -899,7 +909,11 @@
             strokeCache.set(ch, err.status === 404 ? null : false);
             if (!reportedMissing.has(ch)) {
               reportedMissing.add(ch);
-              log("warn", "笔画数据加载失败，跳过占位：「" + ch + "」（" + err.message + "）");
+              if (err.status === 404) {
+                log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
+              } else {
+                log("warn", "笔画数据加载失败：「" + ch + "」（" + err.message + "），预览以灰字显示");
+              }
             }
             return null;
           })
@@ -930,34 +944,58 @@
         const linesPerPage = usableH > 5 && lineMm > 0
           ? Math.max(1, Math.floor(usableH / lineMm)) : 0;
         const placements = [];
+        // posByIndex[i] = 光标位于第 i 个字符之前时的纸面位置（mm），
+        // 供纸面自绘光标与点击定位使用；下标按码点计
+        const posByIndex = [];
+        const topForLine = (ln) => s.marginsMm.top
+          + (ln % Math.max(1, linesPerPage)) * lineMm + (lineMm - fontMm) / 2;
+        const pageForLine = (ln) => linesPerPage ? Math.floor(ln / linesPerPage) : 0;
+        const chars = Array.from($("writeText").value);
         let line = 0;
         let x = 0;
-        for (const ch of Array.from($("writeText").value)) {
-          if (ch === "\r") continue;
-          if (ch === "\n") { line += 1; x = 0; continue; }
+        const markPos = (i) => {
+          posByIndex[i] = {
+            x: s.marginsMm.left + x, top: topForLine(line),
+            line, page: pageForLine(line),
+          };
+        };
+        for (let i = 0; i < chars.length; i++) {
+          const ch = chars[i];
+          if (ch === "\r") { markPos(i); posByIndex[i + 1] = posByIndex[i]; continue; }
+          if (ch === "\n") {
+            markPos(i);
+            line += 1; x = 0;
+            markPos(i + 1);
+            continue;
+          }
           if (ch === " " || ch === "\t" || ch === "　") {
+            markPos(i);
             x += ch === " " ? fontMm * 0.5 : fontMm;
             if (usableW > 0 && x > usableW) { line += 1; x = 0; }
+            markPos(i + 1);
             continue;
           }
           const w = fontMm * charAdvanceFactor(ch);
           if (usableW > 0 && x > 0 && x + w > usableW + 0.001) { line += 1; x = 0; }
+          markPos(i);
           placements.push({
             ch,
+            index: i,
             line,
-            page: linesPerPage ? Math.floor(line / linesPerPage) : 0,
+            page: pageForLine(line),
             cellLeft: s.marginsMm.left + x, // mm，距纸张左边缘
             // 字形在行高内垂直居中；cellTop 为距纸张上边缘的 mm
-            cellTop: s.marginsMm.top + (line % Math.max(1, linesPerPage)) * lineMm
-              + (lineMm - fontMm) / 2,
+            cellTop: topForLine(line),
             cellW: w,
             fontMm,
           });
           x += w;
+          markPos(i + 1);
         }
+        if (!posByIndex.length) markPos(0);
         return {
           settings: s, fontMm, lineMm, usableW, usableH, linesPerPage,
-          placements,
+          placements, posByIndex,
           totalLines: placements.length ? line + 1 : 0,
         };
       }
@@ -973,15 +1011,35 @@
         });
       }
 
+      /* ---------------- 纸面打字状态 ---------------- */
+      // 光标下标按码点计，与 computeLayout 的 posByIndex 对应
+      let cursorIndex = Array.from($("writeText").value).length;
+      let editorFocused = false;
+      let isComposing = false;
+      let blinkOn = true;
+      let lastLayout = null;
+
       /* ---------------- 轨迹预览（canvas） ---------------- */
       function drawPreview(layout) {
         const canvas = $("strokeCanvas");
         const paper = $("paper");
         if (!canvas || !paper) return;
         layout = layout || computeLayout();
+        lastLayout = layout;
         const s = layout.settings;
         const rect = paper.getBoundingClientRect();
         if (rect.width < 10 || rect.height < 10) return;
+        // 同步透明输入层的字号/边距，让输入法候选窗大致跟随纸面光标；
+        // 字号不小于 16px，避免移动端聚焦时页面自动缩放
+        const cssScale = rect.width / s.paperWidthMm;
+        const editor = $("writeText");
+        const editorFontPx = Math.max(16, layout.fontMm * cssScale);
+        editor.style.fontSize = editorFontPx + "px";
+        editor.style.lineHeight = Math.max(layout.lineMm * cssScale, editorFontPx * 1.2) + "px";
+        editor.style.paddingLeft = s.marginsMm.left * cssScale + "px";
+        editor.style.paddingRight = s.marginsMm.right * cssScale + "px";
+        editor.style.paddingTop = (s.marginsMm.top
+          + (layout.lineMm - layout.fontMm) / 2) * cssScale + "px";
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const wPx = Math.round(rect.width * dpr);
         const hPx = Math.round(rect.height * dpr);
@@ -1006,13 +1064,32 @@
           ctx.stroke();
         }
 
+        // 自绘光标：聚焦且闪烁相位为亮时，在光标位置画竖线
+        const drawCursor = () => {
+          if (!editorFocused || !blinkOn) return;
+          const pos = layout.posByIndex[clamp(cursorIndex, 0, layout.posByIndex.length - 1)];
+          if (!pos || pos.page !== 0) return;
+          ctx.strokeStyle = "#1d5fd6";
+          ctx.lineWidth = Math.max(1.6 * dpr, 0.35 * scale);
+          ctx.beginPath();
+          ctx.moveTo(pos.x * scale, pos.top * scale);
+          ctx.lineTo(pos.x * scale, (pos.top + layout.fontMm) * scale);
+          ctx.stroke();
+        };
+
         const pagePlacements = layout.placements.filter((p) => p.page === 0);
         if (!pagePlacements.length) {
-          ctx.fillStyle = "#9aa3b0";
-          ctx.font = Math.max(12, 4.2 * scale) + "px " + getComputedStyle(document.body).fontFamily;
-          ctx.textAlign = "center";
-          ctx.fillText("在左侧「书写文字」中输入要写的内容",
-            wPx / 2, (s.marginsMm.top + layout.lineMm) * scale);
+          if (!$("writeText").value) {
+            ctx.fillStyle = "#9aa3b0";
+            ctx.font = Math.max(12 * dpr, layout.fontMm * 0.8 * scale) + "px "
+              + getComputedStyle(document.body).fontFamily;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText("点击纸面，直接打字",
+              (s.marginsMm.left + layout.fontMm * 0.4) * scale,
+              (s.marginsMm.top + layout.lineMm / 2) * scale);
+          }
+          drawCursor();
           $("statWrite").textContent = "0 字 · 0 笔";
           return;
         }
@@ -1024,17 +1101,12 @@
         ctx.lineJoin = "round";
         for (const p of pagePlacements) {
           const medians = strokeCache.get(p.ch);
-          if (medians === undefined) { loading += 1; continue; }
           if (!medians) {
-            // 无笔画数据：虚线占位框 + 灰字，位置与生成时跳过的位置一致
+            // 无笔画数据（或尚在加载/输入法组合中）：直接以灰色普通文字
+            // 显示在对应位置，不加任何边框；生成时该位置跳过
+            if (medians === undefined) loading += 1;
             ctx.save();
-            ctx.strokeStyle = "rgba(198, 47, 47, 0.45)";
-            ctx.setLineDash([4 * dpr, 3 * dpr]);
-            ctx.lineWidth = Math.max(1, dpr * 0.7);
-            ctx.strokeRect(p.cellLeft * scale, p.cellTop * scale,
-              p.cellW * scale, p.fontMm * scale);
-            ctx.setLineDash([]);
-            ctx.fillStyle = "rgba(120, 128, 140, 0.8)";
+            ctx.fillStyle = "rgba(120, 128, 140, 0.85)";
             ctx.font = (p.fontMm * 0.72 * scale) + "px sans-serif";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
@@ -1065,7 +1137,8 @@
             ctx.fill();
           }
         }
-        $("statWrite").textContent = loading
+        drawCursor();
+        $("statWrite").textContent = loading && !isComposing
           ? "笔画数据加载中…"
           : writtenChars + " 字 · " + strokeCount + " 笔";
       }
@@ -1103,7 +1176,7 @@
           }
           const pagePlacements = layout.placements.filter((p) => p.page === 0);
           if (!pagePlacements.length) {
-            log("warn", "「书写文字」为空，没有可生成的内容");
+            log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
             return;
           }
           const f = (v) => v.toFixed(2);
@@ -1181,12 +1254,115 @@
       $("zoomIn").addEventListener("click", () => setZoom(state.zoom + 0.25));
       $("zoomOut").addEventListener("click", () => setZoom(state.zoom - 0.25));
 
-      /* ---------------- 书写文字输入 ---------------- */
+      /* ---------------- 纸面打字 ---------------- */
+      // 透明 textarea 叠在纸面上：回车、退格、方向键、选区、粘贴、
+      // 中文输入法组合都由浏览器原生处理；canvas 按其内容绘制轨迹与光标
+      const editorEl = $("writeText");
       let writeTextTimer = null;
-      $("writeText").addEventListener("input", () => {
-        updatePreview();
+      let blinkTimer = null;
+
+      function syncCursorFromEditor() {
+        const sel = editorEl.selectionStart;
+        if (sel == null) return;
+        cursorIndex = Array.from(editorEl.value.slice(0, sel)).length;
+      }
+      function restartBlink() {
+        blinkOn = true;
+        clearInterval(blinkTimer);
+        blinkTimer = setInterval(() => {
+          blinkOn = !blinkOn;
+          if (editorFocused) drawPreview();
+        }, 530);
+      }
+      function scheduleStrokeRefresh() {
         clearTimeout(writeTextTimer);
         writeTextTimer = setTimeout(refreshStrokes, 200);
+      }
+      // 文档解析等外部来源把文字填入纸面（同样可继续编辑）
+      function setPaperText(text) {
+        editorEl.value = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+        cursorIndex = Array.from(editorEl.value).length;
+        updatePreview();
+        scheduleStrokeRefresh();
+      }
+
+      editorEl.addEventListener("input", (e) => {
+        syncCursorFromEditor();
+        restartBlink();
+        updatePreview();
+        // 输入法组合中的拼音字母只作灰字反馈，不去加载笔画数据
+        if (!isComposing && !e.isComposing) scheduleStrokeRefresh();
+      });
+      editorEl.addEventListener("compositionstart", () => { isComposing = true; });
+      editorEl.addEventListener("compositionend", () => {
+        isComposing = false;
+        syncCursorFromEditor();
+        restartBlink();
+        updatePreview();
+        scheduleStrokeRefresh();
+      });
+      editorEl.addEventListener("focus", () => {
+        editorFocused = true;
+        syncCursorFromEditor();
+        restartBlink();
+        drawPreview();
+      });
+      editorEl.addEventListener("blur", () => {
+        editorFocused = false;
+        clearInterval(blinkTimer);
+        drawPreview();
+      });
+      document.addEventListener("selectionchange", () => {
+        if (document.activeElement !== editorEl) return;
+        syncCursorFromEditor();
+        restartBlink();
+        drawPreview();
+      });
+      // 点击纸面定位光标：按排版位置找最近的光标点；
+      // 点在文字下方空白处时最近点即文末。Shift+点击扩展选区
+      let pendingTap = null;
+      function applyPaperCursor(best, shiftKey, anchorCp) {
+        editorEl.focus();
+        const utf16 = (cpIndex) =>
+          Array.from(editorEl.value).slice(0, cpIndex).join("").length;
+        if (shiftKey && anchorCp != null) {
+          editorEl.setSelectionRange(utf16(Math.min(anchorCp, best)),
+            utf16(Math.max(anchorCp, best)));
+        } else {
+          editorEl.setSelectionRange(utf16(best), utf16(best));
+        }
+        cursorIndex = best;
+        restartBlink();
+        drawPreview();
+      }
+      editorEl.addEventListener("pointerdown", (e) => {
+        const layout = lastLayout || computeLayout();
+        const rect = $("paper").getBoundingClientRect();
+        const xMm = (e.clientX - rect.left) / rect.width * layout.settings.paperWidthMm;
+        const yMm = (e.clientY - rect.top) / rect.height * layout.settings.paperHeightMm;
+        let best = layout.posByIndex.length - 1;
+        let bestScore = Infinity;
+        layout.posByIndex.forEach((pos, i) => {
+          if (!pos || pos.page !== 0) return;
+          const dy = Math.abs(yMm - (pos.top + layout.fontMm / 2));
+          const score = dy * 3 + Math.abs(xMm - pos.x);
+          if (score < bestScore) { bestScore = score; best = i; }
+        });
+        const anchorCp = editorEl.selectionStart == null ? null
+          : Array.from(editorEl.value.slice(0, editorEl.selectionStart)).length;
+        if (e.pointerType === "touch") {
+          // 触摸不拦截默认行为，保证点按能唤起软键盘，定位在 click 时补上
+          pendingTap = { best, shiftKey: e.shiftKey, anchorCp };
+        } else {
+          e.preventDefault();
+          applyPaperCursor(best, e.shiftKey, anchorCp);
+        }
+      });
+      editorEl.addEventListener("click", () => {
+        if (!pendingTap) return;
+        const tap = pendingTap;
+        pendingTap = null;
+        applyPaperCursor(tap.best, tap.shiftKey, tap.anchorCp);
       });
       if ("ResizeObserver" in window) {
         new ResizeObserver(() => drawPreview()).observe($("paper"));
@@ -1219,7 +1395,13 @@
         $("fileChip").classList.add("show");
         dropzone.hidden = true;
         log("info", "已选择文件：" + file.name + "（" + formatSize(file.size) + "）");
-        Backend.uploadFile(file);
+        // 后端解析出文本后填入纸面，可继续在纸面上编辑
+        Promise.resolve(Backend.uploadFile(file)).then((result) => {
+          if (result && result.ok && typeof result.text === "string") {
+            setPaperText(result.text);
+            log("ok", "文档文字已填入纸面，可直接在纸面上修改");
+          }
+        });
       }
 
       dropzone.addEventListener("click", () => fileInput.click());
@@ -1283,6 +1465,7 @@
       setZoom(1);
       setMachineStatus("空闲");
       log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
+      log("info", "点击右侧纸面即可直接打字，输入的文字实时按笔画轨迹预览");
       log("info", "正在按字加载笔画数据，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
