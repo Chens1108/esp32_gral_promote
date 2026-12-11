@@ -503,7 +503,7 @@
           <button type="button" class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
-            <div class="dz-sub">支持 .txt / .docx / .pdf，导入后文字填入纸面可继续编辑</div>
+            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf，导入后文字填入纸面可继续编辑</div>
           </button>
           <input type="file" id="fileInput" accept=".txt,.doc,.docx,.pdf" hidden />
           <div class="file-chip" id="fileChip">
@@ -1000,20 +1000,18 @@
         /* ---- 文档导入（浏览器本地解析，不经固件） ---- */
         // ESP32 无文档解析能力，导入在页面内完成：提取纯文本填入
         // 纸面，之后照常排版/生成 G-code。.txt 直接读文本；.docx
-        // 是 zip 包，解 word/document.xml 取段落文字；.pdf 暂未接入。
+        // 是 zip 包，解 word/document.xml 取段落文字；.doc 是 OLE2
+        // 复合文档，解析 piece table 取正文；.pdf 暂未接入。
         async parseDocument(file) {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           try {
             if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
             if (ext === "docx") return { ok: true, text: await this._readDocx(file) };
+            if (ext === "doc") return { ok: true, text: await this._readDoc(file) };
             if (ext === "pdf") {
               log("warn", "PDF 解析待接入：暂无法提取「" + file.name
                 + "」的文字，请先转成 .docx / .txt，或直接在纸面打字");
               return { ok: false, reason: "pdf-not-implemented" };
-            }
-            if (ext === "doc") {
-              log("warn", "旧版 .doc 为二进制格式，暂不支持解析：请用 Word/WPS 另存为 .docx 后再导入");
-              return { ok: false, reason: "doc-unsupported" };
             }
             log("err", "不支持的文件类型：" + file.name);
             return { ok: false, reason: "unsupported" };
@@ -1057,6 +1055,375 @@
             paragraphs.push(line);
           }
           return paragraphs.join("\n").replace(/\n+$/, "");
+        },
+        // 旧版 .doc：OLE2/CFB 复合文档，正文在 WordDocument 流中
+        // 按 piece table 分段存放（MS-DOC 规范）。纯前端解析、不依赖
+        // 外部库，嵌入 ESP32 离线也能用。结构解析失败时降级为启发式
+        // 扫描 UTF-16LE 可读文本段，仍失败才提示另存为 .docx。
+        async _readDoc(file) {
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          // 个别软件把 .docx/RTF/HTML 改个扩展名就叫 .doc，按内容识别
+          if (bytes[0] === 0x50 && bytes[1] === 0x4b) return this._readDocx(file);
+          const head = new TextDecoder("latin1").decode(bytes.subarray(0, 512));
+          if (/^\s*\{\\rtf/.test(head)) return this._readRtf(bytes);
+          if (/^\s*</.test(head)) return this._readHtmlDoc(bytes);
+          const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+          if (!OLE2.every((b, i) => bytes[i] === b)) {
+            throw new Error("不是有效的 .doc 文件（无 OLE2 文件头），请确认文件未损坏");
+          }
+          const streams = this._cfbStreams(bytes);
+          const word = streams.get("WordDocument");
+          if (!word) throw new Error(".doc 内无 WordDocument 流，文件可能已损坏");
+          try {
+            const text = this._docPieceText(word, streams);
+            if (text.trim()) return text;
+            throw new Error("piece table 未提取到正文");
+          } catch (err) {
+            if (err.noFallback) throw err;
+            const text = this._docHeuristicText(word);
+            if (text.trim()) {
+              log("warn", ".doc 结构解析失败（" + err.message
+                + "），已降级为文本段扫描提取，请核对纸面内容");
+              return text;
+            }
+            throw new Error("无法解析该 .doc（" + err.message
+              + "），请用 Word/WPS 另存为 .docx 后再导入");
+          }
+        },
+        // OLE2/CFB 容器解析：读文件头与 FAT（经 DIFAT 收集 FAT 扇区），
+        // 沿扇区链拼出各命名流；小流（< 4096 字节）存放在 root 的
+        // mini stream 里，走 MiniFAT。
+        _cfbStreams(bytes) {
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          const u16 = (o) => view.getUint16(o, true);
+          const u32 = (o) => view.getUint32(o, true);
+          const sectorSize = 1 << u16(30);
+          const miniSectorSize = 1 << u16(32);
+          const miniCutoff = u32(56);
+          const sectorOff = (sid) => (sid + 1) * sectorSize;
+          const concat = (chunks, size) => {
+            const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+            let pos = 0;
+            for (const c of chunks) { out.set(c, pos); pos += c.length; }
+            return size == null ? out : out.subarray(0, size);
+          };
+          // DIFAT：文件头内 109 个条目 + 链式 DIFAT 扇区
+          const fatSectors = [];
+          for (let i = 0; i < 109; i++) {
+            const sid = u32(76 + i * 4);
+            if (sid < 0xfffffffa) fatSectors.push(sid);
+          }
+          let difatSid = u32(68);
+          const seenDifat = new Set();
+          while (difatSid < 0xfffffffa && !seenDifat.has(difatSid)) {
+            seenDifat.add(difatSid);
+            const base = sectorOff(difatSid);
+            const per = sectorSize / 4 - 1;
+            for (let i = 0; i < per; i++) {
+              const sid = u32(base + i * 4);
+              if (sid < 0xfffffffa) fatSectors.push(sid);
+            }
+            difatSid = u32(base + per * 4);
+          }
+          const fat = [];
+          for (const sid of fatSectors) {
+            const base = sectorOff(sid);
+            for (let i = 0; i < sectorSize / 4; i++) fat.push(u32(base + i * 4));
+          }
+          const readSectors = (startSid, size) => {
+            const chunks = [];
+            const seen = new Set();
+            let sid = startSid;
+            while (sid < 0xfffffffa && sid < fat.length && !seen.has(sid)) {
+              seen.add(sid);
+              const off = sectorOff(sid);
+              if (off >= bytes.length) break;
+              chunks.push(bytes.subarray(off, Math.min(off + sectorSize, bytes.length)));
+              sid = fat[sid];
+            }
+            return concat(chunks, size);
+          };
+          const miniFatBytes = readSectors(u32(60));
+          const miniFat = [];
+          const mfv = new DataView(miniFatBytes.buffer,
+            miniFatBytes.byteOffset, miniFatBytes.byteLength);
+          for (let i = 0; i + 4 <= miniFatBytes.length; i += 4) {
+            miniFat.push(mfv.getUint32(i, true));
+          }
+          // 目录流：每条 128 字节，名称 UTF-16LE，116 起始扇区，120 大小
+          const dirBytes = readSectors(u32(48));
+          const dv = new DataView(dirBytes.buffer, dirBytes.byteOffset, dirBytes.byteLength);
+          const entries = [];
+          for (let off = 0; off + 128 <= dirBytes.length; off += 128) {
+            const nameLen = dv.getUint16(off + 64, true);
+            if (nameLen < 2) continue;
+            entries.push({
+              name: new TextDecoder("utf-16le").decode(
+                dirBytes.subarray(off, off + nameLen - 2)),
+              type: dirBytes[off + 66],
+              start: dv.getUint32(off + 116, true),
+              size: dv.getUint32(off + 120, true),
+            });
+          }
+          const root = entries.find((e) => e.type === 5);
+          const miniStream = root ? readSectors(root.start, root.size) : new Uint8Array(0);
+          const readMini = (startSid, size) => {
+            const chunks = [];
+            const seen = new Set();
+            let sid = startSid;
+            while (sid < 0xfffffffa && sid < miniFat.length && !seen.has(sid)) {
+              seen.add(sid);
+              const off = sid * miniSectorSize;
+              if (off >= miniStream.length) break;
+              chunks.push(miniStream.subarray(
+                off, Math.min(off + miniSectorSize, miniStream.length)));
+              sid = miniFat[sid];
+            }
+            return concat(chunks, size);
+          };
+          const streams = new Map();
+          for (const e of entries) {
+            if (e.type !== 2) continue;
+            streams.set(e.name, e.size < miniCutoff
+              ? readMini(e.start, e.size)
+              : readSectors(e.start, e.size));
+          }
+          return streams;
+        },
+        // FIB + piece table（Clx）定位正文每段在 WordDocument 流中的
+        // 位置与编码，逐段解码拼接。只取主文档正文（ccpText 范围），
+        // 页眉页脚/脚注不导入，与 .docx 导入行为一致。
+        _docPieceText(word, streams) {
+          const view = new DataView(word.buffer, word.byteOffset, word.byteLength);
+          if (word.length < 426 || view.getUint16(0, true) !== 0xa5ec) {
+            throw new Error("WordDocument 流头（FIB）无效");
+          }
+          if (view.getUint16(2, true) < 0x00c1) {
+            throw new Error("Word 95 以前的旧格式，无 piece table");
+          }
+          const flags = view.getUint16(10, true);
+          if (flags & 0x0100) {
+            const err = new Error("该 .doc 已加密，无法提取文字，请先在 Word/WPS 中取消密码保护");
+            err.noFallback = true;
+            throw err;
+          }
+          // fWhichTblStm 位决定 piece table 在 0Table 还是 1Table
+          const tableName = (flags & 0x0200) ? "1Table" : "0Table";
+          const table = streams.get(tableName)
+            || streams.get("0Table") || streams.get("1Table");
+          if (!table) throw new Error(".doc 内无 " + tableName + " 流");
+          const ccpText = view.getUint32(76, true);
+          const fcClx = view.getUint32(418, true);
+          const lcbClx = view.getUint32(422, true);
+          if (!lcbClx || fcClx + lcbClx > table.length) {
+            throw new Error("piece table 定位无效（fcClx/lcbClx 越界）");
+          }
+          const tv = new DataView(table.buffer, table.byteOffset, table.byteLength);
+          // Clx = 若干 Prc（0x01）+ 一个 Pcdt（0x02，内含 PlcPcd）
+          let pos = fcClx;
+          const end = fcClx + lcbClx;
+          let plc = -1, plcLen = 0;
+          while (pos < end) {
+            const clxt = table[pos];
+            if (clxt === 0x01) {
+              pos += 3 + tv.getUint16(pos + 1, true);
+            } else if (clxt === 0x02) {
+              plcLen = tv.getUint32(pos + 1, true);
+              plc = pos + 5;
+              break;
+            } else break;
+          }
+          if (plc < 0 || plcLen < 16 || plc + plcLen > table.length) {
+            throw new Error("piece table（Clx/Pcdt）结构无效");
+          }
+          // PlcPcd = (n+1) 个 CP + n 个 Pcd（8 字节：标志/fc/prm）
+          const pieceCount = (plcLen - 4) / 12;
+          if (!Number.isInteger(pieceCount) || pieceCount <= 0) {
+            throw new Error("piece table 段数无效");
+          }
+          const cpAt = (i) => tv.getUint32(plc + i * 4, true);
+          const pcdBase = plc + (pieceCount + 1) * 4;
+          let text = "";
+          for (let i = 0; i < pieceCount; i++) {
+            const cpStart = cpAt(i);
+            let cpEnd = cpAt(i + 1);
+            if (ccpText > 0) { // 截掉脚注/页眉等正文之后的部分
+              if (cpStart >= ccpText) break;
+              cpEnd = Math.min(cpEnd, ccpText);
+            }
+            const chars = cpEnd - cpStart;
+            if (chars <= 0) continue;
+            const fcRaw = tv.getUint32(pcdBase + i * 8 + 2, true);
+            if (fcRaw & 0x40000000) {
+              // fCompressed：单字节 ANSI，fc 为实际偏移的 2 倍
+              const off = Math.floor((fcRaw & 0x3fffffff) / 2);
+              text += this._decodeAnsi(word.subarray(off, off + chars));
+            } else {
+              text += new TextDecoder("utf-16le").decode(
+                word.subarray(fcRaw, fcRaw + chars * 2));
+            }
+          }
+          return this._cleanDocText(text);
+        },
+        // 单字节段：中文文档多为 GBK、西方文档为 CP1252。含高位字节时
+        // 先按 GB18030 严格解码，失败再退回 windows-1252。
+        _decodeAnsi(bytes) {
+          if (!bytes.some((b) => b >= 0x80)) {
+            return new TextDecoder("windows-1252").decode(bytes);
+          }
+          try {
+            return new TextDecoder("gb18030", { fatal: true }).decode(bytes);
+          } catch (e) {
+            return new TextDecoder("windows-1252").decode(bytes);
+          }
+        },
+        // 清洗正文控制字符：段落标记转换行、去域代码与图片占位、
+        // 表格单元格标记转制表符、合并多余空行。
+        _cleanDocText(text) {
+          let out = "";
+          const fieldStack = []; // 每层域是否处于指令部分（0x13..0x14）
+          for (const ch of text) {
+            const c = ch.codePointAt(0);
+            if (c === 0x13) { fieldStack.push(true); continue; }
+            if (c === 0x14) {
+              if (fieldStack.length) fieldStack[fieldStack.length - 1] = false;
+              continue;
+            }
+            if (c === 0x15) { fieldStack.pop(); continue; }
+            if (fieldStack.some(Boolean)) continue; // 域指令不显示
+            if (c === 0x0d || c === 0x0b || c === 0x0c) { out += "\n"; continue; }
+            if (c === 0x07) { out += "\t"; continue; } // 表格单元格标记
+            if (c === 0x1e) { out += "-"; continue; }
+            if (c === 0xa0) { out += " "; continue; }
+            if (c < 0x20 && c !== 0x09 && c !== 0x0a) continue; // 图片占位 0x01 等
+            out += ch;
+          }
+          return out
+            .replace(/\t\t/g, "\n") // 表格行尾是双单元格标记，转换行
+            .replace(/\n\t+/g, "\n")
+            .replace(/\t+\n/g, "\n") // 表格行尾的单元格标记
+            .replace(/[ \t]+$/gm, "")
+            .replace(/\n{3,}/g, "\n\n")
+            .replace(/^\n+|\n+$/g, "");
+        },
+        // 降级提取：扫描 WordDocument 流中的 UTF-16LE 可读文本段
+        // （两种字节对齐都试，取可读字数多的一组）。
+        _docHeuristicText(word) {
+          const readable = (c) =>
+            (c >= 0x20 && c <= 0x7e) || c === 0x09 || c === 0x0d
+            || (c >= 0xc0 && c <= 0x24f)
+            || (c >= 0x2000 && c <= 0x206f)
+            || (c >= 0x3000 && c <= 0x30ff)
+            || (c >= 0x3400 && c <= 0x9fff)
+            || (c >= 0xf900 && c <= 0xfaff)
+            || (c >= 0xff00 && c <= 0xffef);
+          const scan = (parity) => {
+            const runs = [];
+            let run = "";
+            const flush = () => {
+              const t = run.trim();
+              // 至少 3 个字且含汉字/字母，滤掉二进制噪声段
+              if (t.length >= 3 && /[A-Za-z\u3400-\u9fff]/.test(t)) runs.push(t);
+              run = "";
+            };
+            for (let i = parity; i + 1 < word.length; i += 2) {
+              const c = word[i] | (word[i + 1] << 8);
+              if (readable(c)) run += String.fromCharCode(c);
+              else flush();
+            }
+            flush();
+            return runs;
+          };
+          const a = scan(0), b = scan(1);
+          const score = (runs) => runs.reduce((n, r) => n + r.length, 0);
+          return this._cleanDocText((score(a) >= score(b) ? a : b).join("\n"));
+        },
+        // 极少数 .doc 实为 RTF 改名：提取 \par 分段与正文文字，
+        // 跳过字体表/样式表等元数据组，\'hh 按 GBK/CP1252 字节解码。
+        _readRtf(bytes) {
+          const s = new TextDecoder("latin1").decode(bytes);
+          const skipGroups = /^(fonttbl|colortbl|stylesheet|info|pict|object|themedata|colorschememapping|latentstyles|datastore)/;
+          let out = "";
+          let gbkBytes = [];
+          let ucSkip = 1; // \uN 后要跳过的后备字符数（\ucN 设定）
+          const stack = []; // 每层组是否跳过
+          const skipping = () => stack[stack.length - 1];
+          const flushGbk = () => {
+            if (gbkBytes.length) {
+              out += this._decodeAnsi(new Uint8Array(gbkBytes));
+              gbkBytes = [];
+            }
+          };
+          let i = 0;
+          while (i < s.length) {
+            const ch = s[i];
+            if (ch === "{") {
+              flushGbk();
+              stack.push(stack.length ? skipping() : false);
+              i++; continue;
+            }
+            if (ch === "}") { flushGbk(); stack.pop(); i++; continue; }
+            if (ch === "\\") {
+              const rest = s.slice(i + 1, i + 40);
+              let m;
+              if ((m = rest.match(/^'([0-9a-fA-F]{2})/))) {
+                if (!skipping()) gbkBytes.push(parseInt(m[1], 16));
+                i += 4; continue;
+              }
+              if ((m = rest.match(/^u(-?\d+) ?/))) {
+                flushGbk();
+                if (!skipping()) {
+                  let code = parseInt(m[1], 10);
+                  if (code < 0) code += 65536;
+                  out += String.fromCharCode(code);
+                }
+                i += 1 + m[0].length;
+                // 跳过 \uN 的后备字符（\'hh 或单个字面字符）
+                for (let k = 0; k < ucSkip; k++) {
+                  if (s.startsWith("\\'", i)) i += 4;
+                  else if (i < s.length && !"\\{}".includes(s[i])) i += 1;
+                  else break;
+                }
+                continue;
+              }
+              if ((m = rest.match(/^([a-zA-Z]+)(-?\d+)? ?/))) {
+                flushGbk();
+                if (m[1] === "uc" && m[2] != null) ucSkip = parseInt(m[2], 10);
+                if (skipGroups.test(m[1]) && stack.length) {
+                  stack[stack.length - 1] = true;
+                }
+                if (!skipping()) {
+                  if (m[1] === "par" || m[1] === "line") out += "\n";
+                  else if (m[1] === "tab") out += "\t";
+                }
+                i += 1 + m[0].length; continue;
+              }
+              flushGbk();
+              const sym = s[i + 1];
+              if (sym === "*" && stack.length) stack[stack.length - 1] = true;
+              else if (!skipping() && (sym === "{" || sym === "}" || sym === "\\")) out += sym;
+              i += 2; continue;
+            }
+            if (ch !== "\r" && ch !== "\n" && !skipping()) { flushGbk(); out += ch; }
+            i++;
+          }
+          flushGbk();
+          return this._cleanDocText(out);
+        },
+        // 极少数 .doc 实为 HTML 改名（Word 另存网页）：取 body 文字
+        _readHtmlDoc(bytes) {
+          let html;
+          try {
+            html = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          } catch (e) {
+            html = new TextDecoder("gb18030").decode(bytes);
+          }
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          doc.querySelectorAll("style,script").forEach((n) => n.remove());
+          doc.querySelectorAll("p,div,tr,h1,h2,h3,h4,h5,h6,li")
+            .forEach((n) => n.append("\n"));
+          return this._cleanDocText(doc.body ? doc.body.textContent : "");
         },
         // 最小 zip 读取：定位中央目录找目标条目，支持 store(0) 与
         // deflate(8，用 DecompressionStream 'deflate-raw') 两种压缩
@@ -1992,7 +2359,7 @@
         if (!file) return;
         const ext = (file.name.split(".").pop() || "").toLowerCase();
         if (!["txt", "doc", "docx", "pdf"].includes(ext)) {
-          log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .docx / .pdf）");
+          log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf）");
           return;
         }
         state.file = file;
