@@ -544,7 +544,7 @@
           <button type="button" class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
-            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf，导入后文字填入纸面可继续编辑</div>
+            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf，导入后按文档字号/对齐/行距/下划线排版，填入纸面可继续编辑</div>
           </button>
           <input type="file" id="fileInput" accept=".txt,.doc,.docx,.pdf" hidden />
           <div class="file-chip" id="fileChip">
@@ -607,21 +607,21 @@
             <div>
               <label class="field-label" for="fontSize">字号</label>
               <div class="slider-row">
-                <input type="range" id="fontSize" min="9" max="36" step="0.5" value="16" />
+                <input type="range" id="fontSize" min="6" max="60" step="0.5" value="16" />
                 <span class="slider-val" id="fontSizeVal">16 pt</span>
               </div>
             </div>
             <div>
               <label class="field-label" for="letterSpacing">字间距</label>
               <div class="slider-row">
-                <input type="range" id="letterSpacing" min="0" max="20" step="0.5" value="2" />
+                <input type="range" id="letterSpacing" min="-2" max="20" step="0.5" value="2" />
                 <span class="slider-val" id="letterSpacingVal">2.0 mm</span>
               </div>
             </div>
             <div>
               <label class="field-label" for="lineHeight">行距（倍）</label>
               <div class="slider-row">
-                <input type="range" id="lineHeight" min="1" max="2.5" step="0.05" value="1.6" />
+                <input type="range" id="lineHeight" min="0.8" max="3" step="0.05" value="1.6" />
                 <span class="slider-val" id="lineHeightVal">1.60</span>
               </div>
             </div>
@@ -1053,23 +1053,27 @@
         },
 
         /* ---- 文档导入（浏览器本地解析，不经固件） ---- */
-        // ESP32 无文档解析能力，导入在页面内完成：提取纯文本填入
-        // 纸面，之后照常排版/生成 G-code。.txt 直接读文本；.docx
-        // 是 zip 包，解 word/document.xml 取段落文字；.doc 是 OLE2
-        // 复合文档，解析 piece table 取正文；.pdf 暂未接入。
-        // 返回 {ok, text, layout?}：layout 为文档自带的页面设置
-        // （纸宽高/方向/边距/主要字号/行距），导入时自动匹配到排版设置
+        // ESP32 无文档解析能力，导入在页面内完成。.txt 直接读
+        // 文本；.docx 是 zip 包，解 word/document.xml 逐段逐 run
+        // 取文字与格式；.doc 是 OLE2 复合文档，piece table 取
+        // 正文、CHPX/PAPX 取格式；.pdf 暂未接入。
+        // 返回 {ok, text, layout?, rich?, notes?}：layout 为文档
+        // 自带的页面设置（纸宽高/方向/边距/正文字号/字间距/行距），
+        // rich 为富文本格式（每字字号/加粗/下划线、每段对齐/段距/
+        // 行距/缩进），导入后按文档原样排版，不压成统一字号
         async parseDocument(file) {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           try {
             if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
             if (ext === "docx") {
               const r = await this._readDocx(file);
-              return { ok: true, text: r.text, layout: r.layout || null };
+              return { ok: true, text: r.text, layout: r.layout || null,
+                rich: r.rich || null, notes: r.notes || [] };
             }
             if (ext === "doc") {
               const r = await this._readDoc(file);
-              return { ok: true, text: r.text, layout: r.layout || null };
+              return { ok: true, text: r.text, layout: r.layout || null,
+                rich: r.rich || null, notes: r.notes || [] };
             }
             if (ext === "pdf") {
               log("warn", "PDF 解析待接入：暂无法提取「" + file.name
@@ -1094,56 +1098,204 @@
           }
           return text.replace(/^\uFEFF/, "");
         },
-        async _readDocx(file) {
-          const buf = await file.arrayBuffer();
-          const xmlBytes = await this._unzipEntry(buf, "word/document.xml");
-          if (!xmlBytes) {
-            throw new Error("不是有效的 .docx（包内无 word/document.xml）");
-          }
-          const xml = new TextDecoder("utf-8").decode(xmlBytes);
-          const doc = new DOMParser().parseFromString(xml, "text/xml");
-          if (doc.getElementsByTagName("parsererror").length) {
-            throw new Error("document.xml 解析失败");
-          }
-          const paragraphs = [];
-          // w:p 为段落，段内 w:t 为文字、w:tab 制表、w:br/w:cr 换行；
-          // 分页符（w:br w:type="page"、w:lastRenderedPageBreak、
-          // 段落 w:pageBreakBefore）转成 \f，排版时强制分页，
-          // 这一页不出现下一页的文字。页眉页脚不导入。
-          const attr = (node, name) =>
-            node.getAttribute("w:" + name) || node.getAttribute(name);
-          for (const p of doc.getElementsByTagNameNS("*", "p")) {
-            let line = "";
-            if (paragraphs.length
-              && p.getElementsByTagNameNS("*", "pageBreakBefore").length) {
-              line += "\f";
-            }
-            for (const node of p.getElementsByTagNameNS("*", "*")) {
-              if (node.localName === "t") line += node.textContent;
-              else if (node.localName === "tab") line += "\t";
-              else if (node.localName === "lastRenderedPageBreak") line += "\f";
-              else if (node.localName === "br" || node.localName === "cr") {
-                line += attr(node, "type") === "page" ? "\f" : "\n";
-              }
-            }
-            paragraphs.push(line);
-          }
-          const text = paragraphs.join("\n").replace(/\n+$/, "");
-          let stylesXml = null;
-          try {
-            const stylesBytes = await this._unzipEntry(buf, "word/styles.xml");
-            if (stylesBytes) stylesXml = new TextDecoder("utf-8").decode(stylesBytes);
-          } catch (e) { /* styles.xml 缺失不影响正文与页面设置 */ }
-          return { text, layout: this._docxLayout(doc, stylesXml) };
-        },
 
-        // .docx 页面设置：sectPr 的 pgSz（纸宽高/方向）与 pgMar（四边
-        // 边距）单位为 twips（1/1440 英寸）；字号取正文 w:sz（半磅）
-        // 按文字量加权的众数，行距取 w:spacing w:line（auto 时 /240
-        // 为倍数，exact/atLeast 时为 twips 换算磅再除以字号）。
-        _docxLayout(doc, stylesXml) {
-          const attr = (node, name) => node
-            ? (node.getAttribute("w:" + name) || node.getAttribute(name)) : null;
+        /* ---- 富文本导入 ----
+           文档不再压成统一字号的纯文本：解析到 run 级，每段文字带
+           实际字号/加粗/下划线/字符间距，每段带对齐/段距/行距/
+           缩进。返回的 rich = { base, runs, paras, notes }：
+           base 为正文字号/字间距/行距（滑杆显示值，调整时整体
+           等比缩放），runs/paras 下标按码点计、与 text 对应。 */
+        _xmlAttr(node, name) {
+          return node ? (node.getAttribute("w:" + name)
+            || node.getAttribute(name)) : null;
+        },
+        _xmlChild(node, name) {
+          if (!node) return null;
+          for (const c of node.childNodes) {
+            if (c.nodeType === 1 && c.localName === name) return c;
+          }
+          return null;
+        },
+        _xmlChildren(node, name) {
+          const out = [];
+          if (!node) return out;
+          for (const c of node.childNodes) {
+            if (c.nodeType === 1 && c.localName === name) out.push(c);
+          }
+          return out;
+        },
+        _mergeProps() {
+          const out = {};
+          for (const obj of arguments) {
+            if (!obj) continue;
+            for (const k of Object.keys(obj)) {
+              if (obj[k] !== undefined) out[k] = obj[k];
+            }
+          }
+          return out;
+        },
+        // w:rPr -> 字符格式。字号 w:sz 为半磅；字符间距 w:spacing
+        // 为 1/20 磅；w:b/w:u 带 w:val="false/none" 时为关闭
+        _docxRPr(rPr) {
+          const props = {};
+          if (!rPr) return props;
+          const val = (name) => this._xmlAttr(this._xmlChild(rPr, name), "val");
+          const onOff = (name) => {
+            const node = this._xmlChild(rPr, name);
+            if (!node) return undefined;
+            const v = this._xmlAttr(node, "val");
+            return !(v === "false" || v === "0" || v === "off" || v === "no");
+          };
+          const sz = parseFloat(val("sz"));
+          const szCs = parseFloat(val("szCs"));
+          if (sz > 0) props.sizePt = sz / 2;
+          else if (szCs > 0) props.sizePt = szCs / 2;
+          const bold = onOff("b");
+          if (bold !== undefined) props.bold = bold;
+          const italic = onOff("i");
+          if (italic !== undefined) props.italic = italic;
+          const uNode = this._xmlChild(rPr, "u");
+          if (uNode) props.underline = this._xmlAttr(uNode, "val") !== "none";
+          const spacing = parseFloat(val("spacing"));
+          if (Number.isFinite(spacing)) props.spacingMm = spacing / 20 * 0.3528;
+          const widthScale = parseFloat(val("w"));
+          if (widthScale > 0 && widthScale !== 100) {
+            props.widthScale = widthScale / 100;
+          }
+          const vert = val("vertAlign");
+          if (vert === "superscript") { props.raiseFrac = 0.35; props.sizeScale = 0.65; }
+          else if (vert === "subscript") { props.raiseFrac = -0.18; props.sizeScale = 0.65; }
+          const position = parseFloat(val("position"));
+          if (Number.isFinite(position) && position !== 0) {
+            props.raiseMmAbs = position / 2 * 0.3528;
+          }
+          if (onOff("vanish") || onOff("webHidden")) props.vanish = true;
+          const styleId = val("rStyle");
+          if (styleId) props.styleId = styleId;
+          return props;
+        },
+        // w:pPr -> 段落格式。段距/缩进为 twips（1/1440 英寸），
+        // *Lines/*Chars 为 1/100 行/字，行距 w:line：auto 时
+        // /240 为倍数（单倍行高约 1.2 倍字号），exact/atLeast
+        // 为 twips 固定/最小行高
+        _docxPPr(pPr) {
+          const props = {};
+          if (!pPr) return props;
+          const twipsMm = (v) => {
+            const n = parseFloat(v);
+            return Number.isFinite(n) ? n * 25.4 / 1440 : undefined;
+          };
+          const styleId = this._xmlAttr(this._xmlChild(pPr, "pStyle"), "val");
+          if (styleId) props.styleId = styleId;
+          const jc = this._xmlAttr(this._xmlChild(pPr, "jc"), "val");
+          if (jc) {
+            props.align = jc === "center" ? "center"
+              : (jc === "right" || jc === "end") ? "right"
+              : (jc === "both" || jc === "distribute") ? "justify" : "left";
+          }
+          const spacing = this._xmlChild(pPr, "spacing");
+          if (spacing) {
+            const before = twipsMm(this._xmlAttr(spacing, "before"));
+            const after = twipsMm(this._xmlAttr(spacing, "after"));
+            if (before !== undefined) props.beforeMm = before;
+            if (after !== undefined) props.afterMm = after;
+            const beforeLines = parseFloat(this._xmlAttr(spacing, "beforeLines"));
+            const afterLines = parseFloat(this._xmlAttr(spacing, "afterLines"));
+            if (Number.isFinite(beforeLines)) props.beforeLines = beforeLines / 100;
+            if (Number.isFinite(afterLines)) props.afterLines = afterLines / 100;
+            const line = parseFloat(this._xmlAttr(spacing, "line"));
+            if (Number.isFinite(line) && line > 0) {
+              const rule = this._xmlAttr(spacing, "lineRule") || "auto";
+              if (rule === "exact") props.lineExactMm = line * 25.4 / 1440;
+              else if (rule === "atLeast") props.lineAtLeastMm = line * 25.4 / 1440;
+              else props.lineFactor = line / 240 * 1.2;
+            }
+          }
+          const ind = this._xmlChild(pPr, "ind");
+          if (ind) {
+            const left = twipsMm(this._xmlAttr(ind, "left"));
+            const right = twipsMm(this._xmlAttr(ind, "right"));
+            const first = twipsMm(this._xmlAttr(ind, "firstLine"));
+            const hanging = twipsMm(this._xmlAttr(ind, "hanging"));
+            if (left !== undefined) props.leftMm = left;
+            if (right !== undefined) props.rightMm = right;
+            if (first !== undefined) props.firstLineMm = first;
+            else if (hanging !== undefined) props.firstLineMm = -hanging;
+            const chars = (name) => {
+              const n = parseFloat(this._xmlAttr(ind, name));
+              return Number.isFinite(n) ? n / 100 : undefined;
+            };
+            const flc = chars("firstLineChars");
+            const lc = chars("leftChars");
+            const rc = chars("rightChars");
+            if (flc !== undefined) props.firstLineChars = flc;
+            if (lc !== undefined) props.leftChars = lc;
+            if (rc !== undefined) props.rightChars = rc;
+          }
+          if (this._xmlChild(pPr, "pageBreakBefore")) {
+            const v = this._xmlAttr(this._xmlChild(pPr, "pageBreakBefore"), "val");
+            if (v !== "false" && v !== "0" && v !== "off") {
+              props.pageBreakBefore = true;
+            }
+          }
+          if (this._xmlChild(pPr, "keepNext")) props.keepNext = true;
+          const snap = this._xmlChild(pPr, "snapToGrid");
+          if (snap) {
+            const v = this._xmlAttr(snap, "val");
+            props.snapToGrid = !(v === "false" || v === "0" || v === "off");
+          }
+          return props;
+        },
+        // styles.xml：文档默认 + 各样式（basedOn 继承链）的段落/
+        // 字符格式，作为 run/段落直接格式的兜底继承
+        _docxStyles(stylesDoc) {
+          const info = { docP: {}, docR: {}, styles: new Map(),
+            defaultParaId: null, defaultCharId: null };
+          if (!stylesDoc) return info;
+          const root = stylesDoc.documentElement;
+          const defaults = this._xmlChild(root, "docDefaults");
+          if (defaults) {
+            info.docR = this._docxRPr(this._xmlChild(
+              this._xmlChild(defaults, "rPrDefault"), "rPr"));
+            info.docP = this._docxPPr(this._xmlChild(
+              this._xmlChild(defaults, "pPrDefault"), "pPr"));
+          }
+          for (const st of this._xmlChildren(root, "style")) {
+            const id = this._xmlAttr(st, "styleId");
+            if (!id) continue;
+            const type = this._xmlAttr(st, "type");
+            const isDefault = ["1", "true", "on"].includes(
+              this._xmlAttr(st, "default"));
+            if (isDefault && type === "paragraph") info.defaultParaId = id;
+            if (isDefault && type === "character") info.defaultCharId = id;
+            info.styles.set(id, {
+              type,
+              basedOn: this._xmlAttr(this._xmlChild(st, "basedOn"), "val"),
+              pProps: this._docxPPr(this._xmlChild(st, "pPr")),
+              rProps: this._docxRPr(this._xmlChild(st, "rPr")),
+            });
+          }
+          if (!info.defaultParaId && info.styles.has("Normal")) {
+            info.defaultParaId = "Normal";
+          }
+          return info;
+        },
+        _docxStyleProps(info, styleId, kind) {
+          const chain = [];
+          const seen = new Set();
+          let id = styleId;
+          while (id && info.styles.has(id) && !seen.has(id)) {
+            seen.add(id);
+            chain.unshift(info.styles.get(id));
+            id = chain[0].basedOn;
+          }
+          return this._mergeProps(...chain.map(
+            (s) => kind === "p" ? s.pProps : s.rProps));
+        },
+        // sectPr：纸张/方向/边距 + 文档网格行高（无显式行距时
+        // 作为最小行高，与 Word 网格对齐行为接近）
+        _docxSection(doc) {
+          const attr = (node, name) => this._xmlAttr(node, name);
           const twipsMm = (v) => {
             const n = parseFloat(v);
             return Number.isFinite(n) ? n * 25.4 / 1440 : null;
@@ -1151,6 +1303,8 @@
           const layout = {};
           const sectPrs = doc.getElementsByTagNameNS("*", "sectPr");
           const sectPr = sectPrs.length ? sectPrs[sectPrs.length - 1] : null;
+          let grid = null;
+          let cols = 1;
           if (sectPr) {
             const pgSz = sectPr.getElementsByTagNameNS("*", "pgSz")[0];
             if (pgSz) {
@@ -1171,9 +1325,203 @@
               };
             }
             const docGrid = sectPr.getElementsByTagNameNS("*", "docGrid")[0];
-            if (docGrid) layout._linePitchTwips = parseFloat(attr(docGrid, "linePitch"));
+            if (docGrid) {
+              grid = {
+                type: attr(docGrid, "type") || "default",
+                linePitchMm: twipsMm(attr(docGrid, "linePitch")),
+              };
+            }
+            const colsNode = sectPr.getElementsByTagNameNS("*", "cols")[0];
+            if (colsNode) cols = parseInt(attr(colsNode, "num"), 10) || 1;
           }
-          // 按文字量加权取众数（封面大标题字少，不会盖过正文字号）
+          return { layout, grid, cols, sectionCount: sectPrs.length };
+        },
+        async _readDocx(file) {
+          const buf = await file.arrayBuffer();
+          const xmlBytes = await this._unzipEntry(buf, "word/document.xml");
+          if (!xmlBytes) {
+            throw new Error("不是有效的 .docx（包内无 word/document.xml）");
+          }
+          const parseXml = (bytes) => {
+            const doc = new DOMParser().parseFromString(
+              new TextDecoder("utf-8").decode(bytes), "text/xml");
+            return doc.getElementsByTagName("parsererror").length ? null : doc;
+          };
+          const doc = parseXml(xmlBytes);
+          if (!doc) throw new Error("document.xml 解析失败");
+          let stylesInfo = this._docxStyles(null);
+          try {
+            const stylesBytes = await this._unzipEntry(buf, "word/styles.xml");
+            if (stylesBytes) {
+              const stylesDoc = parseXml(stylesBytes);
+              if (stylesDoc) stylesInfo = this._docxStyles(stylesDoc);
+            }
+          } catch (e) { /* styles.xml 缺失时只用直接格式与默认值 */ }
+          const section = this._docxSection(doc);
+          const rich = this._docxRich(doc, stylesInfo, section);
+          const layout = {
+            ...section.layout,
+            fontSizePt: rich.base.fontSizePt,
+            letterSpacingMm: rich.base.letterSpacingMm,
+            lineHeight: rich.base.lineHeight,
+          };
+          return { text: rich.text, layout, rich, notes: rich.notes };
+        },
+        // .docx 富文本：逐段逐 run 提取。段落分隔为 \n（空段落
+        // 原样保留、按其行距/段距占高），分页符为 \f，空格
+        // 原样保留（封面下划线空格、信息行对齐都靠它）
+        _docxRich(doc, stylesInfo, section) {
+          const notes = [];
+          const segments = []; // {start,end,props} 字符格式段
+          const paras = [];
+          let text = "";
+          let cpLen = 0; // 码点计数，与纸面下标一致
+          let imageCount = 0;
+          const append = (str, props) => {
+            if (!str) return;
+            const start = cpLen;
+            text += str;
+            cpLen += Array.from(str).length;
+            if (props && !/[\n\f]/.test(str)) {
+              segments.push({ start, end: cpLen, props });
+            }
+          };
+          const inSkipped = (node) => {
+            for (let n = node.parentNode; n; n = n.parentNode) {
+              if (n.localName === "txbxContent" || n.localName === "Fallback") {
+                return true;
+              }
+            }
+            return false;
+          };
+          const paragraphs = Array.from(
+            doc.getElementsByTagNameNS("*", "p")).filter((p) => !inSkipped(p));
+          for (const p of paragraphs) {
+            const pPr = this._xmlChild(p, "pPr");
+            const directP = this._docxPPr(pPr);
+            const paraStyleId = directP.styleId || stylesInfo.defaultParaId;
+            const paraProps = this._mergeProps(stylesInfo.docP,
+              this._docxStyleProps(stylesInfo, paraStyleId, "p"), directP);
+            const markProps = this._mergeProps(stylesInfo.docR,
+              this._docxStyleProps(stylesInfo, paraStyleId, "r"),
+              this._docxRPr(this._xmlChild(pPr, "rPr")));
+            const start = cpLen;
+            if (paraProps.pageBreakBefore && paras.length
+              && !text.endsWith("\f")) {
+              append("\f", null);
+            }
+            let firstRunSize = null;
+            const processRun = (r) => {
+              const directR = this._docxRPr(this._xmlChild(r, "rPr"));
+              const charStyleId = directR.styleId || stylesInfo.defaultCharId;
+              const props = this._mergeProps(stylesInfo.docR,
+                this._docxStyleProps(stylesInfo, paraStyleId, "r"),
+                this._docxStyleProps(stylesInfo, charStyleId, "r"), directR);
+              if (props.vanish) return;
+              if (!props.sizePt) props.sizePt = 12;
+              for (const node of r.childNodes) {
+                if (node.nodeType !== 1) continue;
+                const ln = node.localName;
+                if (ln === "t") {
+                  if (firstRunSize == null && node.textContent.trim()) {
+                    firstRunSize = props.sizePt;
+                  }
+                  append(node.textContent, props);
+                } else if (ln === "tab") append("\t", props);
+                else if (ln === "lastRenderedPageBreak") append("\f", null);
+                else if (ln === "br" || ln === "cr") {
+                  append(this._xmlAttr(node, "type") === "page" ? "\f" : "\n", null);
+                } else if (ln === "noBreakHyphen") append("-", props);
+                else if (ln === "sym") {
+                  const code = parseInt(this._xmlAttr(node, "char"), 16);
+                  if (Number.isFinite(code)) {
+                    append(String.fromCodePoint(code), props);
+                  }
+                } else if (ln === "drawing" || ln === "pict"
+                  || ln === "object") {
+                  imageCount += 1;
+                }
+              }
+            };
+            const walk = (node) => {
+              for (const child of node.childNodes) {
+                if (child.nodeType !== 1) continue;
+                const ln = child.localName;
+                if (ln === "r") processRun(child);
+                else if (ln === "pPr" || ln === "bookmarkStart"
+                  || ln === "bookmarkEnd" || ln === "proofErr"
+                  || ln === "del") continue;
+                else walk(child); // hyperlink/smartTag/ins/fldSimple 等包裹层
+              }
+            };
+            walk(p);
+            append("\n", null); // 段落分隔，段区间含此换行
+            const markSizePt = markProps.sizePt || firstRunSize || 12;
+            const markFontMm = markSizePt * 0.3528;
+            const lineApproxMm = paraProps.lineExactMm
+              || markFontMm * (paraProps.lineFactor || 1.2);
+            const para = {
+              start, end: cpLen,
+              align: paraProps.align || "left",
+              beforeMm: (paraProps.beforeMm || 0)
+                + (paraProps.beforeLines || 0) * lineApproxMm,
+              afterMm: (paraProps.afterMm || 0)
+                + (paraProps.afterLines || 0) * lineApproxMm,
+              firstLineMm: (paraProps.firstLineMm || 0)
+                + (paraProps.firstLineChars || 0) * markFontMm,
+              leftMm: (paraProps.leftMm || 0)
+                + (paraProps.leftChars || 0) * markFontMm,
+              rightMm: (paraProps.rightMm || 0)
+                + (paraProps.rightChars || 0) * markFontMm,
+              markSizePt,
+            };
+            if (paraProps.lineExactMm) para.lineExactMm = paraProps.lineExactMm;
+            else if (paraProps.lineAtLeastMm) {
+              para.lineAtLeastMm = paraProps.lineAtLeastMm;
+              para.lineFactor = 1.2;
+            } else if (paraProps.lineFactor) {
+              para.lineFactor = paraProps.lineFactor;
+            } else if (section.grid && section.grid.linePitchMm > 0
+              && (section.grid.type === "lines"
+                || section.grid.type === "linesAndChars")
+              && paraProps.snapToGrid !== false) {
+              para.gridAtLeastMm = section.grid.linePitchMm;
+              para.lineFactor = 1.2;
+            } else {
+              para.lineFactor = 1.2;
+            }
+            if (paraProps.keepNext) para.keepNext = true;
+            paras.push(para);
+          }
+          if (text.endsWith("\n")) {
+            text = text.slice(0, -1);
+            cpLen -= 1;
+            if (paras.length) paras[paras.length - 1].end = cpLen;
+          }
+          if (imageCount) {
+            notes.push("文档中的 " + imageCount + " 处图片未导入（写字机只写文字）");
+          }
+          if (doc.getElementsByTagNameNS("*", "tbl").length) {
+            notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
+          }
+          if (section.sectionCount > 1) {
+            notes.push("文档有多个节，纸张/边距按最后一节匹配");
+          }
+          if (section.cols > 1) notes.push("分栏布局未还原，按单栏排版");
+          return this._richFinalize(text, segments, paras, notes);
+        },
+        // 富文本收尾：按文字量加权取正文字号/字间距/行距为基准
+        // （封面大标题字少，不会盖过正文），合并相邻同样式段，
+        // 只保留与基准不同或带加粗/下划线等的 run
+        _richFinalize(text, segments, paras, notes) {
+          const chars = Array.from(text);
+          const nonSpaceCount = (start, end) => {
+            let n = 0;
+            for (let i = start; i < end && i < chars.length; i++) {
+              if (!/\s/.test(chars[i])) n += 1;
+            }
+            return n;
+          };
           const weightedMode = (weights) => {
             let best = null, bestW = 0;
             for (const [value, w] of weights) {
@@ -1181,57 +1529,79 @@
             }
             return best;
           };
-          const szWeights = new Map();
-          for (const r of doc.getElementsByTagNameNS("*", "r")) {
-            const sz = r.getElementsByTagNameNS("*", "sz")[0];
-            if (!sz) continue;
-            const halfPt = parseFloat(attr(sz, "val"));
-            if (!Number.isFinite(halfPt) || halfPt <= 0) continue;
-            let len = 0;
-            for (const tn of r.getElementsByTagNameNS("*", "t")) {
-              len += tn.textContent.length;
-            }
-            if (len > 0) {
-              const pt = halfPt / 2;
-              szWeights.set(pt, (szWeights.get(pt) || 0) + len);
-            }
+          const sizeWeights = new Map();
+          const spacingWeights = new Map();
+          for (const seg of segments) {
+            const w = nonSpaceCount(seg.start, seg.end);
+            if (!w) continue;
+            const size = seg.props.sizePt || 12;
+            sizeWeights.set(size, (sizeWeights.get(size) || 0) + w);
+            const spacing = Math.round((seg.props.spacingMm || 0) * 100) / 100;
+            spacingWeights.set(spacing,
+              (spacingWeights.get(spacing) || 0) + w);
           }
-          let fontSizePt = weightedMode(szWeights);
-          if (!fontSizePt && stylesXml) {
-            // 正文 run 未写字号时退到 styles.xml 的文档默认/Normal 样式
-            const m = stylesXml.match(/<w:docDefaults>[\s\S]*?<w:sz w:val="(\d+)"/)
-              || stylesXml.match(/w:styleId="Normal"[\s\S]*?<w:sz w:val="(\d+)"/);
-            if (m) fontSizePt = parseFloat(m[1]) / 2;
-          }
-          if (fontSizePt) layout.fontSizePt = fontSizePt;
+          const baseSize = weightedMode(sizeWeights) || 12;
+          const baseSpacing = weightedMode(spacingWeights) || 0;
+          const baseFontMm = baseSize * 0.3528;
           const lineWeights = new Map();
-          for (const p of doc.getElementsByTagNameNS("*", "p")) {
-            const spacing = p.getElementsByTagNameNS("*", "spacing")[0];
-            if (!spacing) continue;
-            const line = parseFloat(attr(spacing, "line"));
-            if (!Number.isFinite(line) || line <= 0) continue;
-            const rule = attr(spacing, "lineRule") || "auto";
-            const multiple = rule === "auto"
-              ? line / 240
-              : (line / 20) / (fontSizePt || 12);
-            if (multiple < 0.5 || multiple > 3) continue; // 封面大行距不算正文
-            let len = 0;
-            for (const tn of p.getElementsByTagNameNS("*", "t")) {
-              len += tn.textContent.length;
-            }
-            if (len > 0) {
-              const key = Math.round(multiple * 20) / 20;
-              lineWeights.set(key, (lineWeights.get(key) || 0) + len);
-            }
+          for (const para of paras) {
+            const w = nonSpaceCount(para.start, para.end);
+            if (!w) continue;
+            let factor;
+            if (para.lineExactMm) factor = para.lineExactMm / baseFontMm;
+            else if (para.lineAtLeastMm) {
+              factor = Math.max(para.lineAtLeastMm / baseFontMm,
+                para.lineFactor || 1.2);
+            } else if (para.gridAtLeastMm) {
+              factor = Math.max(para.gridAtLeastMm / baseFontMm, 1.2);
+            } else factor = para.lineFactor || 1.2;
+            const key = Math.round(factor * 20) / 20;
+            lineWeights.set(key, (lineWeights.get(key) || 0) + w);
           }
-          let lineHeight = weightedMode(lineWeights);
-          if (!lineHeight && layout._linePitchTwips > 0 && fontSizePt) {
-            lineHeight = (layout._linePitchTwips / 20) / fontSizePt;
-            if (lineHeight < 0.8 || lineHeight > 2.5) lineHeight = null;
+          const baseLine = Math.min(3, Math.max(0.8,
+            weightedMode(lineWeights) || 1.2));
+          const runs = [];
+          for (const seg of segments) {
+            const p = seg.props;
+            const run = {
+              start: seg.start, end: seg.end,
+              sizePt: (p.sizePt || 12) * (p.sizeScale || 1),
+              spacingMm: p.spacingMm || 0,
+            };
+            if (p.bold) run.bold = true;
+            if (p.italic) run.italic = true;
+            if (p.underline) run.underline = true;
+            if (p.widthScale) run.widthScale = p.widthScale;
+            const raiseFrac = p.raiseFrac
+              || (p.raiseMmAbs ? p.raiseMmAbs / ((p.sizePt || 12) * 0.3528) : 0);
+            if (raiseFrac) run.raiseFrac = raiseFrac;
+            const last = runs[runs.length - 1];
+            const same = last && last.end === run.start
+              && last.sizePt === run.sizePt
+              && last.spacingMm === run.spacingMm
+              && !!last.bold === !!run.bold
+              && !!last.italic === !!run.italic
+              && !!last.underline === !!run.underline
+              && last.widthScale === run.widthScale
+              && last.raiseFrac === run.raiseFrac;
+            if (same) last.end = run.end;
+            else runs.push(run);
           }
-          delete layout._linePitchTwips;
-          if (lineHeight) layout.lineHeight = Math.round(lineHeight * 100) / 100;
-          return Object.keys(layout).length ? layout : null;
+          const keptRuns = runs.filter((r) =>
+            Math.abs(r.sizePt - baseSize) > 0.01
+            || Math.abs(r.spacingMm - baseSpacing) > 0.01
+            || r.bold || r.italic || r.underline || r.widthScale || r.raiseFrac);
+          return {
+            text,
+            base: {
+              fontSizePt: baseSize,
+              letterSpacingMm: baseSpacing,
+              lineHeight: baseLine,
+            },
+            runs: keptRuns,
+            paras,
+            notes: notes || [],
+          };
         },
         // 旧版 .doc：OLE2/CFB 复合文档，正文在 WordDocument 流中
         // 按 piece table 分段存放（MS-DOC 规范）。纯前端解析、不依赖
@@ -1243,8 +1613,14 @@
           // 个别软件把 .docx/RTF/HTML 改个扩展名就叫 .doc，按内容识别
           if (bytes[0] === 0x50 && bytes[1] === 0x4b) return this._readDocx(file);
           const head = new TextDecoder("latin1").decode(bytes.subarray(0, 512));
-          if (/^\s*\{\\rtf/.test(head)) return this._readRtf(bytes);
-          if (/^\s*</.test(head)) return { text: this._readHtmlDoc(bytes), layout: null };
+          if (/^\s*\{\\rtf/.test(head)) {
+            const r = this._readRtf(bytes);
+            return { ...r, notes: ["该 .doc 实为 RTF，字符/段落格式未还原，已按纯文本导入"] };
+          }
+          if (/^\s*</.test(head)) {
+            return { text: this._readHtmlDoc(bytes), layout: null,
+              notes: ["该 .doc 实为 HTML，字符/段落格式未还原，已按纯文本导入"] };
+          }
           const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
           if (!OLE2.every((b, i) => bytes[i] === b)) {
             throw new Error("不是有效的 .doc 文件（无 OLE2 文件头），请确认文件未损坏");
@@ -1254,19 +1630,42 @@
           if (!word) throw new Error(".doc 内无 WordDocument 流，文件可能已损坏");
           const layout = this._docLayout(word);
           try {
-            const text = this._docPieceText(word, streams);
-            if (text.trim()) return { text, layout };
-            throw new Error("piece table 未提取到正文");
+            // 先按 CHPX/PAPX 富文本解析：每字字号/加粗/下划线、
+            // 每段对齐/段距/行距/缩进都按文档还原
+            const r = this._docRich(word, streams);
+            if (r.text.trim()) {
+              return {
+                text: r.text,
+                layout: {
+                  ...(layout || {}),
+                  fontSizePt: r.rich.base.fontSizePt,
+                  letterSpacingMm: r.rich.base.letterSpacingMm,
+                  lineHeight: r.rich.base.lineHeight,
+                },
+                rich: r.rich,
+                notes: r.notes,
+              };
+            }
+            throw new Error("富文本解析未提取到正文");
           } catch (err) {
             if (err.noFallback) throw err;
-            const text = this._docHeuristicText(word);
-            if (text.trim()) {
-              log("warn", ".doc 结构解析失败（" + err.message
-                + "），已降级为文本段扫描提取，请核对纸面内容");
-              return { text, layout };
+            const notes = [".doc 字符/段落格式未能解析（" + err.message
+              + "），已按纯文本导入，字号/对齐/下划线未还原"];
+            try {
+              const text = this._docPieceText(word, streams);
+              if (text.trim()) return { text, layout, notes };
+              throw new Error("piece table 未提取到正文");
+            } catch (err2) {
+              if (err2.noFallback) throw err2;
+              const text = this._docHeuristicText(word);
+              if (text.trim()) {
+                log("warn", ".doc 结构解析失败（" + err2.message
+                  + "），已降级为文本段扫描提取，请核对纸面内容");
+                return { text, layout, notes };
+              }
+              throw new Error("无法解析该 .doc（" + err2.message
+                + "），请用 Word/WPS 另存为 .docx 后再导入");
             }
-            throw new Error("无法解析该 .doc（" + err.message
-              + "），请用 Word/WPS 另存为 .docx 后再导入");
           }
         },
 
@@ -1488,6 +1887,495 @@
             }
           }
           return this._cleanDocText(text);
+        },
+        // .doc 富文本：piece table 给出正文字符与文件偏移的对应，
+        // CHPX/PAPX 格式化页（FKP）给出每段字符/段落的直接格式
+        // （sprm 列表），样式表 STSH 给出样式继承。FKP 里的位置
+        // 是 WordDocument 流中的文件偏移（FC），经 piece 映射回
+        // 字符位置（CP）再对齐到输出文字下标。
+        _docPieces(word, streams) {
+          const view = new DataView(word.buffer, word.byteOffset, word.byteLength);
+          if (word.length < 426 || view.getUint16(0, true) !== 0xa5ec) {
+            throw new Error("WordDocument 流头（FIB）无效");
+          }
+          if (view.getUint16(2, true) < 0x00c1) {
+            throw new Error("Word 95 以前的旧格式，无 piece table");
+          }
+          const flags = view.getUint16(10, true);
+          if (flags & 0x0100) {
+            const err = new Error("该 .doc 已加密，无法提取文字，请先在 Word/WPS 中取消密码保护");
+            err.noFallback = true;
+            throw err;
+          }
+          const tableName = (flags & 0x0200) ? "1Table" : "0Table";
+          const table = streams.get(tableName)
+            || streams.get("0Table") || streams.get("1Table");
+          if (!table) throw new Error(".doc 内无 " + tableName + " 流");
+          const ccpText = view.getUint32(76, true);
+          const fcClx = view.getUint32(418, true);
+          const lcbClx = view.getUint32(422, true);
+          if (!lcbClx || fcClx + lcbClx > table.length) {
+            throw new Error("piece table 定位无效（fcClx/lcbClx 越界）");
+          }
+          const tv = new DataView(table.buffer, table.byteOffset, table.byteLength);
+          let pos = fcClx;
+          const end = fcClx + lcbClx;
+          let plc = -1, plcLen = 0;
+          while (pos < end) {
+            const clxt = table[pos];
+            if (clxt === 0x01) {
+              pos += 3 + tv.getUint16(pos + 1, true);
+            } else if (clxt === 0x02) {
+              plcLen = tv.getUint32(pos + 1, true);
+              plc = pos + 5;
+              break;
+            } else break;
+          }
+          if (plc < 0 || plcLen < 16 || plc + plcLen > table.length) {
+            throw new Error("piece table（Clx/Pcdt）结构无效");
+          }
+          const pieceCount = (plcLen - 4) / 12;
+          if (!Number.isInteger(pieceCount) || pieceCount <= 0) {
+            throw new Error("piece table 段数无效");
+          }
+          const cpAt = (i) => tv.getUint32(plc + i * 4, true);
+          const pcdBase = plc + (pieceCount + 1) * 4;
+          const pieces = [];
+          for (let i = 0; i < pieceCount; i++) {
+            const cpStart = cpAt(i);
+            let cpEnd = cpAt(i + 1);
+            if (ccpText > 0) {
+              if (cpStart >= ccpText) break;
+              cpEnd = Math.min(cpEnd, ccpText);
+            }
+            if (cpEnd <= cpStart) continue;
+            const fcRaw = tv.getUint32(pcdBase + i * 8 + 2, true);
+            const compressed = !!(fcRaw & 0x40000000);
+            pieces.push({
+              cpStart, cpEnd, compressed,
+              fc: compressed
+                ? Math.floor((fcRaw & 0x3fffffff) / 2) : fcRaw,
+            });
+          }
+          if (!pieces.length) throw new Error("piece table 无正文段");
+          return { table, ccpText, pieces };
+        },
+        // sprm 列表 -> 格式属性。sprm 两字节：低 9 位编号、
+        // 10-12 位类别（1 段落 2 字符）、13-15 位操作数长度类
+        _sprmProps(bytes) {
+          const props = {};
+          const view = new DataView(bytes.buffer, bytes.byteOffset,
+            bytes.byteLength);
+          const twipsMm = (v) => v * 25.4 / 1440;
+          let off = 0;
+          while (off + 2 <= bytes.length) {
+            const sprm = view.getUint16(off, true);
+            const spra = (sprm >> 13) & 7;
+            let operandSize = [1, 1, 2, 4, 2, 2, -1, 3][spra];
+            let operandOff = off + 2;
+            if (operandSize < 0) { // 变长：首字节为长度
+              if (operandOff >= bytes.length) break;
+              operandSize = bytes[operandOff];
+              operandOff += 1;
+            }
+            if (operandOff + operandSize > bytes.length) break;
+            const u8 = operandSize >= 1 ? bytes[operandOff] : 0;
+            const i16 = operandSize >= 2
+              ? view.getInt16(operandOff, true) : u8;
+            const onOff = u8 !== 0; // 128 为「切换样式」，按开启处理
+            switch (sprm) {
+              case 0x0835: props.bold = onOff; break; // sprmCFBold
+              case 0x0836: props.italic = onOff; break; // sprmCFItalic
+              case 0x083c: props.vanish = onOff; break; // sprmCFVanish
+              case 0x2a3e: props.underline = u8 !== 0; break; // sprmCKul
+              case 0x4a43: // sprmCHps 半磅
+                if (i16 > 0) props.sizePt = i16 / 2;
+                break;
+              case 0x8840: props.spacingMm = twipsMm(i16); break; // sprmCDxaSpace
+              case 0x2a48: // sprmCIss 上/下标
+                if (u8 === 1) { props.raiseFrac = 0.35; props.sizeScale = 0.65; }
+                else if (u8 === 2) { props.raiseFrac = -0.18; props.sizeScale = 0.65; }
+                break;
+              case 0x4845: // sprmCHpsPos 半磅升降
+                if (i16) props.raiseMmAbs = i16 / 2 * 0.3528;
+                break;
+              case 0x4a30: props.styleId = i16; break; // sprmCIstd 字符样式
+              case 0x2a33: // sprmCPlain 清除字符格式
+                delete props.bold; delete props.italic;
+                delete props.underline; delete props.sizePt;
+                delete props.spacingMm;
+                break;
+              case 0x2403: // sprmPJc 对齐
+                props.align = u8 === 1 ? "center" : u8 === 2 ? "right"
+                  : u8 >= 3 ? "justify" : "left";
+                break;
+              case 0xa413: props.beforeMm = twipsMm(i16); break; // sprmPDyaBefore
+              case 0xa414: props.afterMm = twipsMm(i16); break; // sprmPDyaAfter
+              case 0x6412: { // sprmPDyaLine（LSPD）
+                const dya = view.getInt16(operandOff, true);
+                const fMult = operandSize >= 4
+                  ? view.getInt16(operandOff + 2, true) : 0;
+                if (fMult) props.lineFactor = dya / 240 * 1.2;
+                else if (dya > 0) props.lineAtLeastMm = twipsMm(dya);
+                else if (dya < 0) props.lineExactMm = twipsMm(-dya);
+                break;
+              }
+              case 0x845d: props.rightMm = twipsMm(i16); break; // sprmPDxaRight
+              case 0x845e: props.leftMm = twipsMm(i16); break; // sprmPDxaLeft
+              case 0x8460: props.firstLineMm = twipsMm(i16); break; // sprmPDxaLeft1
+              case 0x2405: props.keepNext = onOff; break; // sprmPFKeepNext
+              case 0x2407: props.pageBreakBefore = onOff; break;
+              default: break;
+            }
+            off = operandOff + operandSize;
+          }
+          return props;
+        },
+        // 样式表 STSH：每条 LPStdf = 长度 + StdfBase(10) + 样式名
+        // + UPX 列表（段落样式：段落/字符各一份；字符样式：一份）。
+        // StdfBase 首字高 4 位为类别（1 段落 2 字符），次字高
+        // 12 位为 basedOn 样式号（0xfff 为无），第三字低 4 位 UPX 数
+        _docStyles(word, table) {
+          const result = { map: new Map(), ok: false };
+          try {
+            const view = new DataView(word.buffer, word.byteOffset,
+              word.byteLength);
+            const fc = view.getUint32(162, true); // fcStshf
+            const lcb = view.getUint32(166, true);
+            if (!lcb || fc + lcb > table.length) return result;
+            const stsh = table.subarray(fc, fc + lcb);
+            const sv = new DataView(stsh.buffer, stsh.byteOffset,
+              stsh.byteLength);
+            const cbStshi = sv.getUint16(0, true);
+            const cstd = sv.getUint16(2, true);
+            let pos = 2 + cbStshi;
+            let parsed = 0;
+            for (let istd = 0; istd < cstd; istd++) {
+              if (pos + 2 > stsh.length) break;
+              const cbStdf = sv.getUint16(pos, true);
+              if (!cbStdf) { pos += 2; continue; }
+              const base = pos + 2;
+              if (base + 12 > stsh.length) break;
+              const stk = sv.getUint16(base, true) >> 12;
+              const basedOn = sv.getUint16(base + 2, true) >> 4;
+              const cupx = sv.getUint16(base + 4, true) & 0x0f;
+              const nameOff = base + 10;
+              const cch = sv.getUint16(nameOff, true);
+              let upxOff = nameOff + 2 + (cch + 1) * 2;
+              const upxs = [];
+              for (let u = 0; u < cupx; u++) {
+                if (upxOff + 2 > stsh.length) break;
+                const cbUpx = sv.getUint16(upxOff, true);
+                upxs.push(stsh.subarray(upxOff + 2,
+                  Math.min(stsh.length, upxOff + 2 + cbUpx)));
+                upxOff += 2 + cbUpx + ((2 + cbUpx) % 2);
+              }
+              const style = {
+                stk,
+                basedOn: basedOn === 0x0fff ? null : basedOn,
+                pProps: {}, rProps: {},
+              };
+              if (stk === 1 && upxs.length >= 2) {
+                style.pProps = this._sprmProps(upxs[0].subarray(2));
+                style.rProps = this._sprmProps(upxs[1]);
+              } else if (stk === 1 && upxs.length === 1) {
+                style.pProps = this._sprmProps(upxs[0].subarray(2));
+              } else if (stk === 2 && upxs.length >= 1) {
+                style.rProps = this._sprmProps(upxs[0]);
+              }
+              result.map.set(istd, style);
+              parsed += 1;
+              pos += 2 + cbStdf + ((2 + cbStdf) % 2);
+            }
+            result.ok = parsed > 0;
+          } catch (e) { /* 样式表解析失败时只用直接格式，日志会说明 */ }
+          return result;
+        },
+        _docStyleProps(styles, istd, kind) {
+          const chain = [];
+          const seen = new Set();
+          let id = istd;
+          while (id != null && styles.map.has(id) && !seen.has(id)) {
+            seen.add(id);
+            chain.unshift(styles.map.get(id));
+            id = chain[0].basedOn;
+          }
+          return this._mergeProps(...chain.map(
+            (s) => kind === "p" ? s.pProps : s.rProps));
+        },
+        // CHPX/PAPX 格式化页：PlcfBte 给出每页覆盖的文件偏移
+        // 范围与页号，FKP 页内 rgfc 为各格式段边界。返回按字符
+        // 位置（CP）排序的格式区间 [{cpStart,cpEnd,props,istd}]
+        _docFkp(word, table, fibOffset, isPapx, pieces, ccpText) {
+          const view = new DataView(word.buffer, word.byteOffset,
+            word.byteLength);
+          const fc = view.getUint32(fibOffset, true);
+          const lcb = view.getUint32(fibOffset + 4, true);
+          if (!lcb || fc + lcb > table.length) return [];
+          const tv = new DataView(table.buffer, table.byteOffset,
+            table.byteLength);
+          const n = Math.floor((lcb - 4) / 8);
+          if (n <= 0) return [];
+          const fcToCp = (fileFc) => {
+            for (const piece of pieces) {
+              const bytesPerChar = piece.compressed ? 1 : 2;
+              const fcEnd = piece.fc
+                + (piece.cpEnd - piece.cpStart) * bytesPerChar;
+              if (fileFc >= piece.fc && fileFc <= fcEnd) {
+                return piece.cpStart
+                  + Math.round((fileFc - piece.fc) / bytesPerChar);
+              }
+            }
+            const last = pieces[pieces.length - 1];
+            const lastEnd = last.fc + (last.cpEnd - last.cpStart)
+              * (last.compressed ? 1 : 2);
+            if (fileFc > lastEnd) {
+              return last.cpEnd + Math.round((fileFc - lastEnd) / 2);
+            }
+            return pieces[0].cpStart;
+          };
+          const intervals = [];
+          for (let i = 0; i < n; i++) {
+            const pn = tv.getUint32(fc + (n + 1) * 4 + i * 4, true)
+              & 0x3fffff;
+            const pageOff = pn * 512;
+            if (pageOff + 512 > word.length) continue;
+            const page = word.subarray(pageOff, pageOff + 512);
+            const pv = new DataView(page.buffer, page.byteOffset, 512);
+            const crun = page[511];
+            if (!crun || (crun + 1) * 4 > 512) continue;
+            for (let j = 0; j < crun; j++) {
+              const fcStart = pv.getUint32(j * 4, true);
+              const fcEnd = pv.getUint32((j + 1) * 4, true);
+              const cpStart = Math.min(fcToCp(fcStart), ccpText);
+              const cpEnd = Math.min(fcToCp(fcEnd), ccpText);
+              if (cpEnd <= cpStart) continue;
+              let props = {};
+              let istd = 0;
+              if (isPapx) {
+                const bxOff = (crun + 1) * 4 + j * 13;
+                const bOffset = bxOff < 512 ? page[bxOff] : 0;
+                if (bOffset) {
+                  const cb = page[bOffset * 2];
+                  let grpprl;
+                  if (cb === 0) {
+                    const cb2 = page[bOffset * 2 + 1];
+                    grpprl = page.subarray(bOffset * 2 + 2,
+                      bOffset * 2 + 2 + 2 * cb2);
+                  } else {
+                    grpprl = page.subarray(bOffset * 2 + 1,
+                      bOffset * 2 + 1 + 2 * cb - 1);
+                  }
+                  if (grpprl.length >= 2) {
+                    istd = grpprl[0] | (grpprl[1] << 8);
+                    props = this._sprmProps(grpprl.subarray(2));
+                  }
+                }
+              } else {
+                const rgbOff = (crun + 1) * 4 + j;
+                const bOffset = rgbOff < 512 ? page[rgbOff] : 0;
+                if (bOffset) {
+                  const cb = page[bOffset * 2];
+                  props = this._sprmProps(page.subarray(
+                    bOffset * 2 + 1, bOffset * 2 + 1 + cb));
+                }
+              }
+              intervals.push({ cpStart, cpEnd, props, istd });
+            }
+          }
+          intervals.sort((a, b) => a.cpStart - b.cpStart);
+          return intervals;
+        },
+        _docRich(word, streams) {
+          const { table, ccpText, pieces } = this._docPieces(word, streams);
+          const totalCp = ccpText > 0 ? ccpText
+            : pieces[pieces.length - 1].cpEnd;
+          // CP -> 字符
+          const cpChars = new Array(totalCp).fill("");
+          for (const piece of pieces) {
+            const chars = piece.cpEnd - piece.cpStart;
+            let str;
+            if (piece.compressed) {
+              str = this._decodeAnsi(
+                word.subarray(piece.fc, piece.fc + chars));
+            } else {
+              str = new TextDecoder("utf-16le").decode(
+                word.subarray(piece.fc, piece.fc + chars * 2));
+            }
+            const arr = Array.from(str);
+            for (let i = 0; i < chars; i++) {
+              cpChars[piece.cpStart + i] = arr[i] || "";
+            }
+          }
+          const styles = this._docStyles(word, table);
+          const chpx = this._docFkp(word, table, 250, false, pieces, totalCp);
+          const papx = this._docFkp(word, table, 258, true, pieces, totalCp);
+          if (!chpx.length && !papx.length) {
+            throw new Error("无 CHPX/PAPX 格式化页");
+          }
+          const intervalAt = (intervals, cp) => {
+            let lo = 0, hi = intervals.length - 1, hit = null;
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1;
+              const iv = intervals[mid];
+              if (cp < iv.cpStart) hi = mid - 1;
+              else if (cp >= iv.cpEnd) lo = mid + 1;
+              else { hit = iv; break; }
+            }
+            return hit;
+          };
+          // 输出文字：段落标记转换行、分页符保留、域指令去掉、
+          // 空段落与空格原样保留；每字记下来源 CP 与所属段落
+          const out = []; // {ch, cp, para}
+          const parasRaw = [];
+          const notes = [];
+          let sawCell = false;
+          let sawPic = false;
+          const fieldStack = [];
+          let paraStartOut = 0;
+          let paraFirstCp = 0;
+          let paraIndex = 0;
+          let paraClosed = true;
+          const startPara = (firstCp) => {
+            paraClosed = false;
+            paraStartOut = out.length;
+            paraFirstCp = firstCp;
+            const iv = intervalAt(papx, firstCp);
+            const direct = iv ? iv.props : {};
+            const styleP = iv
+              ? this._docStyleProps(styles, iv.istd, "p") : {};
+            const merged = this._mergeProps(styleP, direct);
+            if (merged.pageBreakBefore && paraIndex > 0
+              && out.length && out[out.length - 1].ch !== "\f") {
+              out.push({ ch: "\f", cp: firstCp, para: paraIndex });
+              paraStartOut = out.length - 1;
+            }
+          };
+          const closePara = (markCp) => {
+            const iv = intervalAt(papx, markCp)
+              || intervalAt(papx, paraFirstCp);
+            parasRaw.push({
+              start: paraStartOut, end: out.length,
+              firstCp: paraFirstCp, markCp,
+              istd: iv ? iv.istd : 0,
+              direct: iv ? iv.props : {},
+            });
+            paraIndex += 1;
+            paraClosed = true;
+          };
+          startPara(0);
+          for (let cp = 0; cp < totalCp; cp++) {
+            const ch = cpChars[cp];
+            if (!ch) continue;
+            const c = ch.codePointAt(0);
+            if (c === 0x13) { fieldStack.push(true); continue; }
+            if (c === 0x14) {
+              if (fieldStack.length) {
+                fieldStack[fieldStack.length - 1] = false;
+              }
+              continue;
+            }
+            if (c === 0x15) { fieldStack.pop(); continue; }
+            if (fieldStack.some(Boolean)) continue;
+            if (c === 0x0d) { // 段落标记
+              out.push({ ch: "\n", cp, para: paraIndex });
+              closePara(cp);
+              if (cp + 1 < totalCp) startPara(cp + 1);
+              continue;
+            }
+            if (c === 0x0c) { out.push({ ch: "\f", cp, para: paraIndex }); continue; }
+            if (c === 0x0b) { out.push({ ch: "\n", cp, para: paraIndex }); continue; }
+            if (c === 0x07) {
+              sawCell = true;
+              out.push({ ch: "\t", cp, para: paraIndex });
+              continue;
+            }
+            if (c === 0x01) { sawPic = true; continue; }
+            if (c === 0x1e) { out.push({ ch: "-", cp, para: paraIndex }); continue; }
+            if (c === 0xa0) { out.push({ ch: " ", cp, para: paraIndex }); continue; }
+            if (c < 0x20 && c !== 0x09) continue;
+            const chIv = intervalAt(chpx, cp);
+            if (chIv && chIv.props.vanish) continue; // 隐藏文字不写
+            out.push({ ch, cp, para: paraIndex });
+          }
+          // 文末无段落标记的最后一段
+          if (!paraClosed) closePara(totalCp - 1);
+          // 去掉文末最后一个段落分隔（Word 正文以段落标记结尾）
+          if (out.length && out[out.length - 1].ch === "\n"
+            && parasRaw.length
+            && parasRaw[parasRaw.length - 1].end === out.length) {
+            out.pop();
+            parasRaw[parasRaw.length - 1].end = out.length;
+          }
+          const text = out.map((o) => o.ch).join("");
+          const normalSize = (this._docStyleProps(styles, 0, "r").sizePt)
+            || 12;
+          // 字符格式段：直接格式叠加段落样式/字符样式继承
+          const segments = [];
+          let segKey = null;
+          let segStart = 0;
+          let segProps = null;
+          const flushSeg = (end) => {
+            if (segProps && end > segStart) {
+              segments.push({ start: segStart, end, props: segProps });
+            }
+            segKey = null; segProps = null;
+          };
+          out.forEach((o, idx) => {
+            if (o.ch === "\n" || o.ch === "\f") { flushSeg(idx); return; }
+            const iv = intervalAt(chpx, o.cp);
+            const para = parasRaw[o.para];
+            const key = (iv ? chpx.indexOf(iv) : -1) + "/"
+              + (para ? para.istd : 0);
+            if (key !== segKey) {
+              flushSeg(idx);
+              segKey = key;
+              segStart = idx;
+              const direct = iv ? iv.props : {};
+              segProps = this._mergeProps(
+                this._docStyleProps(styles, para ? para.istd : 0, "r"),
+                direct.styleId != null
+                  ? this._docStyleProps(styles, direct.styleId, "r") : {},
+                direct);
+              if (!segProps.sizePt) segProps.sizePt = normalSize;
+            }
+          });
+          flushSeg(out.length);
+          const paras = parasRaw.map((raw) => {
+            const merged = this._mergeProps(
+              this._docStyleProps(styles, raw.istd, "p"), raw.direct);
+            const markIv = intervalAt(chpx, raw.markCp);
+            const markProps = this._mergeProps(
+              this._docStyleProps(styles, raw.istd, "r"),
+              markIv ? markIv.props : {});
+            const para = {
+              start: raw.start, end: raw.end,
+              align: merged.align || "left",
+              beforeMm: merged.beforeMm || 0,
+              afterMm: merged.afterMm || 0,
+              firstLineMm: merged.firstLineMm || 0,
+              leftMm: merged.leftMm || 0,
+              rightMm: merged.rightMm || 0,
+              markSizePt: markProps.sizePt || normalSize,
+            };
+            if (merged.lineExactMm) para.lineExactMm = merged.lineExactMm;
+            else if (merged.lineAtLeastMm) {
+              para.lineAtLeastMm = merged.lineAtLeastMm;
+              para.lineFactor = 1.2;
+            } else para.lineFactor = merged.lineFactor || 1.2;
+            if (merged.keepNext) para.keepNext = true;
+            return para;
+          });
+          if (!styles.ok) {
+            notes.push(".doc 样式表未能完整解析，靠样式定义"
+              + "（如标题样式）的字号/对齐可能未还原，直接格式已还原");
+          }
+          if (sawCell) {
+            notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
+          }
+          if (sawPic) notes.push("文档中的图片未导入（写字机只写文字）");
+          return { text, rich: this._richFinalize(text, segments, paras, notes),
+            notes };
         },
         // 单字节段：中文文档多为 GBK、西方文档为 CP1252。含高位字节时
         // 先按 GB18030 严格解码，失败再退回 windows-1252。
@@ -1767,8 +2655,19 @@
         // 不动这里，取消选区后滑杆恢复显示全文值
         globalType: { fontSizePt: 16, letterSpacingMm: 2, lineHeight: 1.6 },
         // 选区样式覆盖区间（下标按码点计，与纸面文字对应）：
-        // [{start, end, fontSizePt?, letterSpacingMm?, lineHeight?}]
+        // [{start, end, fontSizePt?/fontScale?, letterSpacingMm?/
+        // spacingDeltaMm?, lineHeight?, bold?, italic?, underline?,
+        // widthScale?, raiseFrac?}]。文档导入的 run 用 fontScale
+        // （相对正文字号的倍率）存，滑杆调全文时整体等比缩放；
+        // 框选后滑杆改的是绝对值，只作用于选区
         styleRuns: [],
+        // 文档导入的段落格式区间：[{start, end, align, beforeMm,
+        // afterMm, lineFactor?/lineExactMm?/lineAtLeastMm?,
+        // firstLineMm, leftMm, rightMm, markSizePt}]，空段落也占高
+        paraStyles: [],
+        // 文档正文基准 {fontSizePt, letterSpacingMm, lineHeight}：
+        // 导入后滑杆显示此值，调整时各字号/行距按比例缩放
+        docBase: null,
         selRange: null, // 当前选区 {start, end}（码点），无选区为 null
       };
 
@@ -1799,7 +2698,7 @@
           },
           fontName: "标准楷体笔画（Make Me a Hanzi）+ 内置单线字形",
           fontSizePt: state.globalType.fontSizePt,
-          letterSpacingMm: clamp(state.globalType.letterSpacingMm, 0, 20),
+          letterSpacingMm: clamp(state.globalType.letterSpacingMm, -2, 20),
           lineHeight: state.globalType.lineHeight,
           fileName: state.file ? state.file.name : null,
         };
@@ -1832,7 +2731,7 @@
         // 行高 = 字号 × 行距
         const charsPerLine = valid
           ? Math.max(1, Math.floor((usableW + s.letterSpacingMm)
-              / (fontMm + s.letterSpacingMm))) : 0;
+              / Math.max(fontMm * 0.5, fontMm + s.letterSpacingMm))) : 0;
         const linesPerPage = valid ? Math.max(1, Math.floor(usableH / (fontMm * s.lineHeight))) : 0;
         $("statArea").textContent = valid
           ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—";
@@ -1896,9 +2795,11 @@
         if (state.selRange) {
           clearStyleRange(state.selRange.start, state.selRange.end);
           log("info", "已清除选中文字的局部样式，恢复全文默认");
-        } else if (state.styleRuns.length) {
+        } else if (state.styleRuns.length || state.paraStyles.length) {
           state.styleRuns = [];
-          log("info", "已清除全部局部样式，恢复全文默认");
+          state.paraStyles = [];
+          state.docBase = null;
+          log("info", "已清除全部局部与段落样式，恢复全文统一排版");
         }
         syncTypeSliders();
         updatePreview();
@@ -1927,8 +2828,15 @@
           const last = out[out.length - 1];
           const same = last && last.end === r.start
             && last.fontSizePt === r.fontSizePt
+            && last.fontScale === r.fontScale
             && last.letterSpacingMm === r.letterSpacingMm
-            && last.lineHeight === r.lineHeight;
+            && last.spacingDeltaMm === r.spacingDeltaMm
+            && last.lineHeight === r.lineHeight
+            && !!last.bold === !!r.bold
+            && !!last.italic === !!r.italic
+            && !!last.underline === !!r.underline
+            && last.widthScale === r.widthScale
+            && last.raiseFrac === r.raiseFrac;
           if (same) last.end = r.end;
           else out.push({ ...r });
         }
@@ -1958,22 +2866,60 @@
           .filter((r) => !(r.start >= start && r.end <= end));
         mergeStyleRuns();
       }
-      // 某字实际生效的字号/字间距/行距：全文默认叠加覆盖区间
-      function effectiveTypeAt(index) {
-        const type = { ...state.globalType };
-        for (const r of state.styleRuns) {
-          if (index >= r.start && index < r.end) {
-            if (r.fontSizePt != null) type.fontSizePt = r.fontSizePt;
-            if (r.letterSpacingMm != null) type.letterSpacingMm = r.letterSpacingMm;
-            if (r.lineHeight != null) type.lineHeight = r.lineHeight;
+      // 由样式区间算某字实际生效的格式：全文默认（滑杆）为基准，
+      // 文档 run 的 fontScale/spacingDelta 相对正文基准等比缩放，
+      // 框选改出的绝对值直接覆盖
+      function resolveType(run) {
+        const global = state.globalType;
+        const base = state.docBase;
+        const fontRatio = base && base.fontSizePt
+          ? global.fontSizePt / base.fontSizePt : 1;
+        const type = {
+          fontSizePt: global.fontSizePt,
+          letterSpacingMm: global.letterSpacingMm,
+          lineHeight: global.lineHeight,
+          lineHeightOverride: false,
+          bold: false, italic: false, underline: false,
+          widthScale: 1, raiseMm: 0,
+        };
+        if (run) {
+          if (run.fontScale != null) {
+            type.fontSizePt = global.fontSizePt * run.fontScale;
+          } else if (run.fontSizePt != null) {
+            type.fontSizePt = run.fontSizePt;
+          }
+          if (run.letterSpacingMm != null) {
+            type.letterSpacingMm = run.letterSpacingMm;
+          } else if (run.spacingDeltaMm != null) {
+            type.letterSpacingMm = global.letterSpacingMm
+              + run.spacingDeltaMm * fontRatio;
+          }
+          if (run.lineHeight != null) {
+            type.lineHeight = run.lineHeight;
+            type.lineHeightOverride = true;
+          }
+          type.bold = !!run.bold;
+          type.italic = !!run.italic;
+          type.underline = !!run.underline;
+          if (run.widthScale) type.widthScale = run.widthScale;
+          if (run.raiseFrac) {
+            type.raiseMm = run.raiseFrac * type.fontSizePt * 0.3528;
           }
         }
         return type;
       }
-      // 文字增删后平移/收缩样式区间：按新旧文本公共前后缀定位编辑区，
-      // 区间内打字使新字继承该区间样式，删除则区间相应收缩
-      function adjustStyleRunsForEdit(oldText, newText) {
-        if (!state.styleRuns.length || oldText === newText) return;
+      // 某字实际生效的字号/字间距/行距/加粗/下划线
+      function effectiveTypeAt(index) {
+        for (const r of state.styleRuns) {
+          if (index >= r.start && index < r.end) return resolveType(r);
+        }
+        return resolveType(null);
+      }
+      // 文字增删后平移/收缩样式与段落区间：按新旧文本公共前后缀
+      // 定位编辑区，区间内打字使新字继承该区间样式，删除则收缩。
+      // 段落区间在段首打字也归入本段（标题前加字仍是标题段）
+      function adjustIntervals(list, oldText, newText, isPara) {
+        if (!list.length || oldText === newText) return list;
         const a = Array.from(oldText), b = Array.from(newText);
         let pre = 0;
         while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
@@ -1984,11 +2930,22 @@
         const delta = b.length - a.length;
         const insertLen = b.length - pre - suf;
         const out = [];
-        for (const r of state.styleRuns) {
+        for (const r of list) {
           if (insertLen > 0 && oldEnd === pre) { // 纯插入
-            if (pre > r.start && pre <= r.end) out.push({ ...r, end: r.end + delta });
-            else if (r.start >= pre) out.push({ ...r, start: r.start + delta, end: r.end + delta });
-            else out.push(r);
+            // 段首/文首打字继承本段/本 run 格式；两 run 交界处
+            // 打字继承前一个 run（与 Word 一致）
+            const atParaStart = pre === 0 || a[pre - 1] === "\n"
+              || a[pre - 1] === "\f";
+            const endsAtPre = list.some((q) => q.end === pre);
+            const inside = isPara
+              ? (pre >= r.start && pre < r.end)
+                || (pre === r.end && r.end === a.length)
+              : (pre > r.start && pre <= r.end)
+                || (pre === r.start && (atParaStart || !endsAtPre));
+            if (inside) out.push({ ...r, end: r.end + delta });
+            else if (r.start >= pre) {
+              out.push({ ...r, start: r.start + delta, end: r.end + delta });
+            } else out.push(r);
             continue;
           }
           if (r.end <= pre) { out.push(r); continue; }
@@ -2001,13 +2958,26 @@
             out.push({ ...r, start: Math.max(r.start, oldEnd) + delta, end: r.end + delta });
           }
         }
-        state.styleRuns = out;
+        return out.filter((r) => r.end > r.start);
+      }
+      function adjustStyleRunsForEdit(oldText, newText) {
+        if (oldText === newText) return;
+        state.styleRuns = adjustIntervals(
+          state.styleRuns, oldText, newText, false);
+        state.paraStyles = adjustIntervals(
+          state.paraStyles, oldText, newText, true);
         mergeStyleRuns();
       }
-      function syncTypeLabels() {
-        $("fontSizeVal").textContent = num("fontSize", 16) + " pt";
-        $("letterSpacingVal").textContent = num("letterSpacing", 2).toFixed(1) + " mm";
-        $("lineHeightVal").textContent = num("lineHeight", 1.6).toFixed(2);
+      function syncTypeLabels(type) {
+        // 标签显示实际生效值（标题大字可能超过滑杆上限，滑杆
+        // 顶格但标签仍报真实字号）
+        type = type || (state.selRange
+          ? effectiveTypeAt(state.selRange.start) : state.globalType);
+        const fmtPt = (v) => (Math.round(v * 10) / 10).toString();
+        $("fontSizeVal").textContent = fmtPt(type.fontSizePt) + " pt";
+        $("letterSpacingVal").textContent =
+          type.letterSpacingMm.toFixed(1) + " mm";
+        $("lineHeightVal").textContent = type.lineHeight.toFixed(2);
       }
       // 滑杆显示当前作用范围的值：有选区显示选中首字的实际值，
       // 无选区显示全文默认
@@ -2017,7 +2987,7 @@
         $("fontSize").value = type.fontSizePt;
         $("letterSpacing").value = type.letterSpacingMm;
         $("lineHeight").value = type.lineHeight;
-        syncTypeLabels();
+        syncTypeLabels(type);
       }
       function updateScopeUI() {
         const el = $("styleScopeText");
@@ -2025,11 +2995,16 @@
           const n = state.selRange.end - state.selRange.start;
           el.innerHTML = "滑杆作用范围：<b>已选 " + n
             + " 字</b>（只改选中文字，点纸面空白处取消选区）";
+        } else if (state.docBase) {
+          el.innerHTML = "滑杆作用范围：<b>全文等比缩放</b>"
+            + "（滑杆为文档正文值，各字号/行距按文档比例缩放；"
+            + "框选后只改选中部分）";
         } else {
           el.innerHTML = "滑杆作用范围：<b>全文</b>"
             + "（在纸面上拖拽框选文字后，只改选中部分）";
         }
-        $("btnClearSelStyle").disabled = !state.styleRuns.length;
+        $("btnClearSelStyle").disabled =
+          !state.styleRuns.length && !state.paraStyles.length;
         $("btnClearSelStyle").textContent = state.selRange
           ? "清除选区样式" : "清除全部局部样式";
       }
@@ -2539,54 +3514,159 @@
         const usableW = s.paperWidthMm - s.marginsMm.left - s.marginsMm.right;
         const usableH = s.paperHeightMm - s.marginsMm.top - s.marginsMm.bottom;
         const chars = Array.from($("writeText").value);
-        // 每字实际字号/间距/行距（全文默认 + 选区覆盖）
-        const types = chars.map((_, i) => effectiveTypeAt(i));
-        const fontMmAt = (i) => (types[i] ? types[i].fontSizePt : s.fontSizePt) * 0.3528;
-        const spacingAt = (i) => types[i] ? types[i].letterSpacingMm : s.letterSpacingMm;
-        const widthAt = (i) => fontMmAt(i) * charAdvanceFactor(chars[i]);
+        const n = chars.length;
+        // 每字实际格式（全文基准 + 文档 run 倍率/框选覆盖），
+        // 样式区间互不重叠，扫一遍即可
+        const types = new Array(n);
+        {
+          const runs = [...state.styleRuns].sort((a, b) => a.start - b.start);
+          let ri = 0;
+          for (let i = 0; i < n; i++) {
+            while (ri < runs.length && runs[ri].end <= i) ri += 1;
+            const run = ri < runs.length && runs[ri].start <= i
+              && i < runs[ri].end ? runs[ri] : null;
+            types[i] = resolveType(run);
+          }
+        }
+        const fontMmAt = (i) => (types[i] ? types[i].fontSizePt
+          : s.fontSizePt) * 0.3528;
+        const spacingAt = (i) => types[i]
+          ? types[i].letterSpacingMm : s.letterSpacingMm;
+        const widthAt = (i) => fontMmAt(i) * charAdvanceFactor(chars[i])
+          * (types[i] ? types[i].widthScale : 1);
+        // 每字所属段落（文档导入的段落格式；无段落样式时为 -1，
+        // 按左对齐/全文行距排，与改版前行为一致）
+        const paraIdxOf = new Int32Array(n + 1).fill(-1);
+        state.paraStyles.forEach((para, idx) => {
+          const from = Math.max(0, para.start);
+          const to = Math.min(n, para.end);
+          for (let i = from; i < to; i++) paraIdxOf[i] = idx;
+        });
+        if (n > 0) paraIdxOf[n] = paraIdxOf[n - 1];
+        // 段落指标：段距/缩进随字号滑杆等比缩放，固定/最小行高
+        // 随字号与行距滑杆共同缩放，行距倍数随行距滑杆缩放
+        const base = state.docBase;
+        const fontRatio = base && base.fontSizePt
+          ? s.fontSizePt / base.fontSizePt : 1;
+        const lineRatio = base && base.lineHeight
+          ? s.lineHeight / base.lineHeight : 1;
+        const paraMetricsCache = new Map();
+        const paraMetrics = (paraIdx) => {
+          if (paraMetricsCache.has(paraIdx)) {
+            return paraMetricsCache.get(paraIdx);
+          }
+          const para = paraIdx >= 0 ? state.paraStyles[paraIdx] : null;
+          const m = {
+            align: para ? para.align || "left" : "left",
+            beforeMm: para ? (para.beforeMm || 0) * fontRatio : 0,
+            afterMm: para ? (para.afterMm || 0) * fontRatio : 0,
+            firstLineMm: para ? (para.firstLineMm || 0) * fontRatio : 0,
+            leftMm: para ? (para.leftMm || 0) * fontRatio : 0,
+            rightMm: para ? (para.rightMm || 0) * fontRatio : 0,
+            lineFactor: para && para.lineFactor
+              ? para.lineFactor * lineRatio : null,
+            lineExactMm: para && para.lineExactMm
+              ? para.lineExactMm * fontRatio * lineRatio : null,
+            lineAtLeastMm: para && para.lineAtLeastMm
+              ? para.lineAtLeastMm * fontRatio * lineRatio : null,
+            gridAtLeastMm: para && para.gridAtLeastMm
+              ? para.gridAtLeastMm * fontRatio * lineRatio : null,
+            markFontMm: para && para.markSizePt
+              ? para.markSizePt * fontRatio * 0.3528 : globalFontMm,
+            keepNext: !!(para && para.keepNext),
+          };
+          paraMetricsCache.set(paraIdx, m);
+          return m;
+        };
+        const lineHeightFor = (paraM, fontMm, type) => {
+          if (type && type.lineHeightOverride) {
+            return fontMm * type.lineHeight;
+          }
+          if (paraM.lineExactMm) return paraM.lineExactMm;
+          let h = fontMm * (paraM.lineFactor
+            || (type ? type.lineHeight : s.lineHeight));
+          if (paraM.lineAtLeastMm) h = Math.max(h, paraM.lineAtLeastMm);
+          if (paraM.gridAtLeastMm) h = Math.max(h, paraM.gridAtLeastMm);
+          return h;
+        };
 
-        // ---- 第一步：断行（只看版心宽度，与分页无关） ----
-        const lines = [{ items: [], height: 0, breakBefore: false, page: 0, top: 0 }];
+        // ---- 第一步：断行（段落对齐/缩进/行距都按文档） ----
+        const lines = [];
         const placements = [];
-        const posRaw = new Array(chars.length + 1).fill(null);
+        const posRaw = new Array(n + 1).fill(null);
         let lineIdx = 0;
-        let x = 0; // 当前行已用宽度（mm，相对版心左边缘，含空格占宽）
+        let x = 0; // 当前行已用宽度（mm，相对版心左边缘）
         let squeezedGroup = []; // 本行行尾挤排的避头标点
+        const makeLine = (paraIdx, isFirst, breakBefore) => {
+          const paraM = paraMetrics(paraIdx);
+          let indent = paraM.leftMm + (isFirst ? paraM.firstLineMm : 0);
+          indent = clamp(indent, 0, Math.max(0, usableW * 0.8));
+          let rightLimit = usableW
+            - clamp(paraM.rightMm, 0, Math.max(0, usableW * 0.8));
+          if (rightLimit < indent + 5) { indent = 0; rightLimit = usableW; }
+          return {
+            items: [], height: 0, maxFontMm: 0, breakBefore: !!breakBefore,
+            page: 0, top: 0, paraIdx, isFirst, paraM, indent, rightLimit,
+            contentRight: indent, contentRightTrim: indent,
+            beforeMm: isFirst ? paraM.beforeMm : 0, afterMm: 0,
+            shiftX: 0, justifyExtra: 0, wrapped: false, hasSpace: false,
+            underlineSpans: [],
+          };
+        };
+        lines.push(makeLine(n > 0 ? paraIdxOf[0] : -1, true, false));
+        x = lines[0].indent;
         const markPos = (i, xOverride) => {
           posRaw[i] = {
             x: xOverride == null ? x : xOverride,
             line: lineIdx,
-            fontMm: fontMmAt(Math.min(i, Math.max(0, chars.length - 1))),
+            fontMm: fontMmAt(Math.min(i, Math.max(0, n - 1))),
           };
         };
-        const newLine = (breakBefore) => {
-          lines.push({ items: [], height: 0, breakBefore: !!breakBefore, page: 0, top: 0 });
+        const newLine = (breakBefore, paraIdx, isFirst) => {
+          lines.push(makeLine(paraIdx, isFirst, breakBefore));
           lineIdx += 1;
-          x = 0;
+          x = lines[lineIdx].indent;
           squeezedGroup = [];
+        };
+        const noteLineHeight = (ln, i) => {
+          const fm = fontMmAt(i);
+          ln.height = Math.max(ln.height,
+            lineHeightFor(ln.paraM, fm, types[i]));
+          ln.maxFontMm = Math.max(ln.maxFontMm, fm);
         };
         const place = (i, placeX) => {
           const fm = fontMmAt(i);
+          const ln = lines[lineIdx];
           const p = {
             ch: chars[i], index: i, line: lineIdx, page: 0,
             cellLeft: s.marginsMm.left + placeX, // mm，距纸张左边缘
             cellTop: 0, // 分页后按行高算出
             cellW: widthAt(i), fontMm: fm,
+            bold: types[i].bold, italic: types[i].italic,
+            underline: types[i].underline, raiseMm: types[i].raiseMm,
+            underlineY: 0,
           };
           placements.push(p);
-          lines[lineIdx].items.push(p);
-          // 行高取该行内最大行距（字号 × 行距倍数）
-          lines[lineIdx].height = Math.max(lines[lineIdx].height,
-            fm * (types[i] ? types[i].lineHeight : s.lineHeight));
+          ln.items.push(p);
+          noteLineHeight(ln, i);
+          ln.contentRight = Math.max(ln.contentRight, placeX + p.cellW);
+          ln.contentRightTrim = Math.max(ln.contentRightTrim,
+            placeX + p.cellW);
+          if (p.underline) {
+            ln.underlineSpans.push({
+              index: i, x1: placeX, x2: placeX + p.cellW,
+              fontMm: fm, raiseMm: p.raiseMm, spacing: spacingAt(i),
+            });
+          }
           return p;
         };
         const isAlnum = (ch) => /[A-Za-z0-9]/.test(ch);
         // 英文单词/数字串的结束下标（内部 .' - 连接的也算一词，如 3.14）
         const tokenEnd = (i) => {
           let j = i;
-          while (j < chars.length) {
+          while (j < n) {
             if (isAlnum(chars[j])) { j++; continue; }
-            if ("'.-".includes(chars[j]) && j + 1 < chars.length
+            if ("'.-".includes(chars[j]) && j + 1 < n
               && isAlnum(chars[j + 1]) && j > i) { j++; continue; }
             break;
           }
@@ -2597,35 +3677,64 @@
           for (let k = from; k < to; k++) w += widthAt(k) + spacingAt(k);
           return to > from ? w - spacingAt(to - 1) : 0;
         };
-        for (let i = 0; i < chars.length; i++) {
+        for (let i = 0; i < n; i++) {
           const ch = chars[i];
+          const ln = lines[lineIdx];
           if (ch === "\r") { markPos(i); continue; }
           if (ch === "\n") {
             markPos(i);
-            newLine(); // 每个回车都换行，连续空行全部保留
+            const curPara = ln.paraIdx;
+            const nextPara = i + 1 < n ? paraIdxOf[i + 1] : -2;
+            if (nextPara === curPara && curPara >= 0) {
+              newLine(false, curPara, false); // 段内手动换行（w:br）
+            } else {
+              ln.afterMm = ln.paraM.afterMm; // 段后距落在段末行
+              newLine(false, nextPara >= 0 ? nextPara : curPara, true);
+              if (i + 1 >= n) lines[lineIdx].beforeMm = 0; // 文末空行
+            }
             continue;
           }
           if (ch === "\f") { // 强制分页：下一行从新页开始
             markPos(i);
-            if (!(lineIdx === 0 && x === 0 && placements.length === 0)) {
-              newLine(true);
+            const empty = !ln.items.length && !ln.hasSpace && !ln.height;
+            if (empty) {
+              // 分页符在本段段首：本行直接成为新页首行，不多出空行
+              if (lineIdx > 0) ln.breakBefore = true;
+            } else {
+              const curPara = ln.paraIdx;
+              const nextPara = i + 1 < n ? paraIdxOf[i + 1] : -2;
+              if (nextPara !== curPara) ln.afterMm = ln.paraM.afterMm;
+              newLine(true, nextPara >= 0 ? nextPara : curPara,
+                nextPara !== curPara);
             }
             continue;
           }
           if (ch === " " || ch === "\t" || ch === "　" || ch === "\u00a0") {
-            markPos(i);
-            // 每个空格都实际占宽并推进光标：半角空格半个字号、
-            // 全角空格一个字号、制表符两个字号，再加该字字间距；
-            // 行首缩进、汉字旁、连续多个空格都原样保留。空格不进
-            // placements，预览不画笔画、G-code 只跳过书写位置。
+            // 每个空格都实际占宽（半角半个字号、全角一个、制表符
+            // 两个，再加字间距）；下划线空格画线段（封面填空线）
             const factor = ch === "　" ? 1 : ch === "\t" ? 2 : 0.5;
-            x += fontMmAt(i) * factor + spacingAt(i);
-            lines[lineIdx].height = Math.max(lines[lineIdx].height,
-              fontMmAt(i) * (types[i] ? types[i].lineHeight : s.lineHeight));
+            const w = fontMmAt(i) * factor * types[i].widthScale;
+            if (types[i].underline && x > ln.indent
+              && x + w > ln.rightLimit + 0.001) {
+              newLine(false, ln.paraIdx, false);
+            }
+            const cur = lines[lineIdx];
+            markPos(i);
+            if (types[i].underline) {
+              cur.underlineSpans.push({
+                index: i, x1: x, x2: x + w, fontMm: fontMmAt(i),
+                raiseMm: types[i].raiseMm, spacing: spacingAt(i),
+              });
+              cur.contentRightTrim = Math.max(cur.contentRightTrim, x + w);
+            }
+            cur.hasSpace = true;
+            noteLineHeight(cur, i);
+            x += w + spacingAt(i);
+            cur.contentRight = Math.max(cur.contentRight, x - spacingAt(i));
             continue;
           }
           const w = widthAt(i);
-          if (x > 0 && usableW > 0 && !NO_LINE_START.includes(ch)) {
+          if (x > ln.indent && usableW > 0 && !NO_LINE_START.includes(ch)) {
             // 整词/开括号组放不下就整组换行（组宽超过整行则退回逐字拆）
             let need = w;
             if (isAlnum(ch) && (i === 0 || !isAlnum(chars[i - 1]))) {
@@ -2633,34 +3742,43 @@
             }
             if (NO_LINE_END.includes(ch)) {
               let j = i;
-              while (j < chars.length && NO_LINE_END.includes(chars[j])) j++;
+              while (j < n && NO_LINE_END.includes(chars[j])) j++;
               let groupEnd = j;
-              if (j < chars.length && isAlnum(chars[j])) groupEnd = tokenEnd(j);
-              else if (j < chars.length && !/\s/.test(chars[j])) groupEnd = j + 1;
+              if (j < n && isAlnum(chars[j])) groupEnd = tokenEnd(j);
+              else if (j < n && !/\s/.test(chars[j])) groupEnd = j + 1;
               need = Math.max(need, spanWidth(i, groupEnd));
             }
-            if (x + need > usableW + 0.001 && need <= usableW + 0.001) {
-              newLine();
+            if (x + need > ln.rightLimit + 0.001
+              && need <= ln.rightLimit - ln.indent + 0.001) {
+              ln.wrapped = true;
+              newLine(false, ln.paraIdx, false);
             }
           }
-          if (x > 0 && usableW > 0 && x + w > usableW + 0.001) {
+          const cur = lines[lineIdx];
+          if (x > cur.indent && usableW > 0
+            && x + w > cur.rightLimit + 0.001) {
             if (NO_LINE_START.includes(ch)) {
-              // 避头：标点不落行首，挤到本行行尾（左移贴齐版心右缘，
-              // 连续多个时整组压缩重排，绝不溢出版心）
-              const placeX = Math.max(0, Math.min(x, usableW - w));
+              // 避头：标点不落行首，挤到本行行尾贴齐右界
+              const placeX = Math.max(cur.indent,
+                Math.min(x, cur.rightLimit - w));
               markPos(i, placeX);
               squeezedGroup.push(place(i, placeX));
-              const total = squeezedGroup.reduce((sum, q) => sum + q.cellW, 0);
-              let gx = Math.max(0, usableW - total);
+              const total = squeezedGroup.reduce(
+                (sum, q) => sum + q.cellW, 0);
+              let gx = Math.max(cur.indent, cur.rightLimit - total);
               for (const q of squeezedGroup) {
                 q.cellLeft = s.marginsMm.left + gx;
                 if (posRaw[q.index]) posRaw[q.index].x = gx;
+                const span = cur.underlineSpans.find(
+                  (sp) => sp.index === q.index);
+                if (span) { span.x2 += gx - span.x1; span.x1 = gx; }
                 gx += q.cellW;
               }
-              x = usableW + spacingAt(i); // 下一字必然换行（除非也是避头标点）
+              x = cur.rightLimit + spacingAt(i);
               continue;
             }
-            newLine();
+            cur.wrapped = true;
+            newLine(false, cur.paraIdx, false);
           }
           const placeX = x;
           markPos(i, placeX);
@@ -2668,52 +3786,158 @@
           squeezedGroup = [];
           x = placeX + w + spacingAt(i);
         }
-        markPos(chars.length, x);
+        markPos(n, x);
         for (let i = 0; i < posRaw.length; i++) {
-          if (!posRaw[i]) posRaw[i] = posRaw[i - 1] || { x: 0, line: 0, fontMm: globalFontMm };
+          if (!posRaw[i]) {
+            posRaw[i] = posRaw[i - 1]
+              || { x: 0, line: 0, fontMm: globalFontMm };
+          }
+        }
+        // 段末行段后距（文末段落没有换行收尾时补上）
+        {
+          const last = lines[lines.length - 1];
+          if (last.paraIdx >= 0 && !last.afterMm) {
+            last.afterMm = last.paraM.afterMm;
+          }
         }
 
-        // ---- 第二步：分页（按每行实际行高累计，超出版心进下一页） ----
+        // ---- 对齐：居中/右对齐整行平移，两端对齐把余宽分到字间
+        // （只对折行行，段末行左对齐，与 Word 一致） ----
+        for (const ln of lines) {
+          const contentW = ln.contentRightTrim - ln.indent;
+          const avail = ln.rightLimit - ln.indent;
+          if (contentW <= 0 || avail <= contentW) continue;
+          if (ln.paraM.align === "center") {
+            ln.shiftX = (avail - contentW) / 2;
+          } else if (ln.paraM.align === "right") {
+            ln.shiftX = avail - contentW;
+          } else if (ln.paraM.align === "justify" && ln.wrapped) {
+            ln.justifyExtra = avail - contentW;
+          }
+          if (ln.shiftX) {
+            for (const p of ln.items) p.cellLeft += ln.shiftX;
+            for (const sp of ln.underlineSpans) {
+              sp.x1 += ln.shiftX; sp.x2 += ln.shiftX;
+            }
+          }
+          if (ln.justifyExtra && ln.items.length > 1) {
+            const gap = ln.justifyExtra / (ln.items.length - 1);
+            ln.items.forEach((p, k) => { p.cellLeft += gap * k; });
+            for (const sp of ln.underlineSpans) {
+              const k = ln.items.findIndex((p) => p.index >= sp.index);
+              const shift = gap * Math.max(0, k);
+              sp.x1 += shift; sp.x2 += shift;
+            }
+          }
+        }
+
+        // ---- 第二步：分页（行高+段前/段后距累计，超出版心进
+        // 下一页；空段落按其段落标记字号与行距占高） ----
+        for (const ln of lines) {
+          if (!ln.height) {
+            ln.maxFontMm = ln.paraM.markFontMm || globalFontMm;
+            ln.height = lineHeightFor(ln.paraM, ln.maxFontMm, null);
+          }
+        }
         let page = 0;
         let y = 0; // 当前页已用高度（mm，相对版心上边缘）
         const lineBoxes = [];
+        const rawSegments = [];
         lines.forEach((ln, idx) => {
-          if (!ln.height) ln.height = globalLineMm; // 空行按全文行距
           if (ln.breakBefore && idx > 0) { page += 1; y = 0; }
-          if (y > 0 && usableH > 0 && y + ln.height > usableH + 0.001) {
+          let need = ln.beforeMm + ln.height;
+          // 与下段同页（标题 keepNext）：本行加下一行放不下就一起挪
+          const next = lines[idx + 1];
+          if (ln.paraM.keepNext && next && !next.breakBefore && y > 0
+            && usableH > 0
+            && y + need + ln.afterMm + next.beforeMm + next.height
+              > usableH + 0.001
+            && y + need <= usableH + 0.001) {
+            page += 1; y = 0;
+          }
+          if (y > 0 && usableH > 0 && y + need > usableH + 0.001) {
             page += 1; y = 0;
           }
           ln.page = page;
-          ln.top = s.marginsMm.top + y;
-          y += ln.height;
+          ln.top = s.marginsMm.top + y + ln.beforeMm;
+          y += need + ln.afterMm;
           lineBoxes.push({ line: idx, page, top: ln.top, height: ln.height });
+          // 混排大小字底边对齐（基线一致），整行在行高内居中
+          const cellTopFor = (fontMm, raiseMm) => ln.top
+            + (ln.height - ln.maxFontMm) / 2
+            + (ln.maxFontMm - fontMm) - (raiseMm || 0);
           for (const p of ln.items) {
             p.page = page;
-            p.cellTop = ln.top + (ln.height - p.fontMm) / 2; // 字形在行高内居中
+            p.cellTop = cellTopFor(p.fontMm, p.raiseMm);
+            p.underlineY = Math.min(
+              p.cellTop + p.fontMm + Math.max(0.25, p.fontMm * 0.07),
+              ln.top + ln.height - 0.05);
+          }
+          for (const sp of ln.underlineSpans) {
+            const top = cellTopFor(sp.fontMm, sp.raiseMm);
+            rawSegments.push({
+              page, index: sp.index, fontMm: sp.fontMm,
+              spacing: sp.spacing,
+              x1: s.marginsMm.left + sp.x1,
+              x2: s.marginsMm.left + sp.x2,
+              yTop: Math.min(
+                top + sp.fontMm + Math.max(0.25, sp.fontMm * 0.07),
+                ln.top + ln.height - 0.05),
+            });
           }
         });
+        // 下划线段合并：同页同高、间隔不超过字间距的相邻段连成
+        // 一条线（下划线空格与文字连排时不断线）
+        rawSegments.sort((a, b) => a.page - b.page
+          || a.yTop - b.yTop || a.x1 - b.x1);
+        const underlineSegments = [];
+        for (const seg of rawSegments) {
+          const last = underlineSegments[underlineSegments.length - 1];
+          if (last && last.page === seg.page
+            && Math.abs(last.yTop - seg.yTop) < 0.01
+            && seg.x1 - last.x2 <= last.spacing + 0.06) {
+            last.x2 = Math.max(last.x2, seg.x2);
+            last.fontMm = Math.max(last.fontMm, seg.fontMm);
+            last.spacing = seg.spacing;
+            last.indices.push(seg.index);
+          } else {
+            underlineSegments.push({ ...seg, indices: [seg.index] });
+          }
+        }
         // posByIndex[i] = 光标位于第 i 个字符之前时的纸面位置（mm），
         // 供纸面自绘光标与点击定位使用；下标按码点计，x 钳制在版心内
         const posByIndex = posRaw.map((raw) => {
           const ln = lines[raw.line] || lines[0];
+          let shift = ln.shiftX;
+          if (ln.justifyExtra) {
+            const contentW = Math.max(1,
+              ln.contentRightTrim - ln.indent);
+            shift += ln.justifyExtra
+              * clamp((raw.x - ln.indent) / contentW, 0, 1);
+          }
           return {
-            x: s.marginsMm.left + clamp(raw.x, 0, Math.max(0, usableW)),
-            top: ln.top + (ln.height - raw.fontMm) / 2,
+            x: s.marginsMm.left
+              + clamp(raw.x + shift, 0, Math.max(0, usableW)),
+            top: ln.top + (ln.height - ln.maxFontMm) / 2
+              + (ln.maxFontMm - raw.fontMm),
             line: raw.line, page: ln.page, fontMm: raw.fontMm,
           };
         });
         // totalPages 含文末换行撑出的空白页（光标可停在那一页继续打字）；
-        // contentPages 只数到最后一个字所在页，G-code 按它组织，
+        // contentPages 只数到最后一个字/下划线所在页，G-code 按它组织，
         // 文末空白页不生成、中间空白页保留以对齐纸张顺序
         const totalPages = lines[lines.length - 1].page + 1;
-        const contentPages = placements.length
-          ? placements[placements.length - 1].page + 1 : 0;
+        const lastContentPage = Math.max(
+          placements.length ? placements[placements.length - 1].page : -1,
+          underlineSegments.length
+            ? underlineSegments[underlineSegments.length - 1].page : -1);
+        const contentPages = lastContentPage + 1;
         return {
           settings: s, fontMm: globalFontMm, lineMm: globalLineMm,
           usableW, usableH,
           linesPerPage: usableH > 5 && globalLineMm > 0
             ? Math.max(1, Math.floor(usableH / globalLineMm)) : 0,
-          placements, posByIndex, lineBoxes,
+          placements, posByIndex, lineBoxes, underlineSegments,
           totalLines: lines.length, totalPages, contentPages,
         };
       }
@@ -2723,12 +3947,18 @@
       // cellW 缩放（英文按 Hershey 比例宽不被拉宽），y 按字号缩放
       function strokePointsMm(placement, stroke, paperHeightMm) {
         return stroke.map((pt) => {
-          const x = placement.cellLeft + (pt[0] / GLYPH_GRID) * placement.cellW;
           const yTop = placement.cellTop
             + (1 - (pt[1] + GLYPH_Y_OFFSET) / GLYPH_GRID) * placement.fontMm;
+          let x = placement.cellLeft + (pt[0] / GLYPH_GRID) * placement.cellW;
+          if (placement.italic) {
+            // 斜体：按距字格底边的高度右倾，预览与 G-code 同一轨迹
+            x += (placement.cellTop + placement.fontMm - yTop) * 0.18;
+          }
           return { x, yTop, y: paperHeightMm - yTop };
         });
       }
+      // 加粗双线偏移量（mm）：同一笔画右移再写一遍
+      const boldOffsetMm = (fontMm) => clamp(fontMm * 0.035, 0.12, 0.35);
 
       /* ---------------- 纸面打字状态 ---------------- */
       // 光标下标按码点计，与 computeLayout 的 posByIndex 对应
@@ -2845,19 +4075,23 @@
 
         const pagePlacements = layout.placements
           .filter((p) => p.page === state.currentPage);
-        // 书写统计按全文算（不只当前页）
+        const pageSegments = (layout.underlineSegments || [])
+          .filter((seg) => seg.page === state.currentPage);
+        // 书写统计按全文算（不只当前页；加粗双线与下划线都算笔）
         let writtenChars = 0;
-        let strokeCount = 0;
+        let strokeCount = (layout.underlineSegments || []).length;
         let loading = 0;
         for (const p of layout.placements) {
           const medians = strokeCache.get(p.ch);
-          if (medians) { writtenChars += 1; strokeCount += medians.length; }
-          else if (medians === undefined) loading += 1;
+          if (medians) {
+            writtenChars += 1;
+            strokeCount += medians.length * (p.bold ? 2 : 1);
+          } else if (medians === undefined) loading += 1;
         }
         const statText = () => loading && !isComposing
           ? "笔画数据加载中…"
           : writtenChars + " 字 · " + strokeCount + " 笔";
-        if (!pagePlacements.length) {
+        if (!pagePlacements.length && !pageSegments.length) {
           if (!$("writeText").value && state.currentPage === 0) {
             ctx.fillStyle = "#9aa3b0";
             ctx.font = Math.max(12 * dpr, layout.fontMm * 0.8 * scale) + "px "
@@ -2883,12 +4117,19 @@
           Math.max(0, layout.usableW) * scale,
           Math.max(0, layout.usableH) * scale);
         ctx.clip();
-        if (state.selRange) { // 选区高亮
+        if (state.selRange) { // 选区高亮（含下划线空格段）
           ctx.fillStyle = "rgba(29, 95, 214, 0.20)";
           for (const p of pagePlacements) {
             if (p.index >= state.selRange.start && p.index < state.selRange.end) {
               ctx.fillRect(p.cellLeft * scale, p.cellTop * scale,
                 p.cellW * scale, p.fontMm * scale);
+            }
+          }
+          for (const seg of pageSegments) {
+            if (seg.indices.some((i) => i >= state.selRange.start
+              && i < state.selRange.end)) {
+              ctx.fillRect(seg.x1 * scale, (seg.yTop - seg.fontMm) * scale,
+                (seg.x2 - seg.x1) * scale, seg.fontMm * scale);
             }
           }
         }
@@ -2899,7 +4140,8 @@
             // 显示在对应位置，不加任何边框；生成时该位置跳过
             ctx.save();
             ctx.fillStyle = "rgba(120, 128, 140, 0.85)";
-            ctx.font = (p.fontMm * 0.72 * scale) + "px sans-serif";
+            ctx.font = (p.bold ? "bold " : "")
+              + (p.fontMm * 0.72 * scale) + "px sans-serif";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(p.ch, (p.cellLeft + p.cellW / 2) * scale,
@@ -2907,20 +4149,37 @@
             ctx.restore();
             continue;
           }
-          for (const stroke of medians) {
-            const pts = strokePointsMm(p, stroke, s.paperHeightMm);
-            if (!pts.length) continue;
-            ctx.strokeStyle = "#232a35";
-            ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
-            ctx.beginPath();
-            ctx.moveTo(pts[0].x * scale, pts[0].yTop * scale);
-            for (let i = 1; i < pts.length; i++) {
-              ctx.lineTo(pts[i].x * scale, pts[i].yTop * scale);
+          // 加粗：同一笔画右移 boldOffsetMm 再画一遍，与 G-code
+          // 双线轨迹完全一致
+          const passes = p.bold ? [0, boldOffsetMm(p.fontMm)] : [0];
+          for (const dx of passes) {
+            for (const stroke of medians) {
+              const pts = strokePointsMm(p, stroke, s.paperHeightMm);
+              if (!pts.length) continue;
+              ctx.strokeStyle = "#232a35";
+              ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
+              ctx.beginPath();
+              ctx.moveTo((pts[0].x + dx) * scale, pts[0].yTop * scale);
+              for (let i = 1; i < pts.length; i++) {
+                ctx.lineTo((pts[i].x + dx) * scale, pts[i].yTop * scale);
+              }
+              if (pts.length === 1) {
+                ctx.lineTo((pts[0].x + dx) * scale + 0.01,
+                  pts[0].yTop * scale);
+              }
+              ctx.stroke();
             }
-            if (pts.length === 1) ctx.lineTo(pts[0].x * scale + 0.01, pts[0].yTop * scale);
-            ctx.stroke();
           }
         }
+        // 下划线段（含下划线空格连成的填空线）
+        ctx.strokeStyle = "#232a35";
+        ctx.lineWidth = Math.max(1.1 * dpr, 0.34 * scale);
+        ctx.beginPath();
+        for (const seg of pageSegments) {
+          ctx.moveTo(seg.x1 * scale, seg.yTop * scale);
+          ctx.lineTo(seg.x2 * scale, seg.yTop * scale);
+        }
+        ctx.stroke();
         ctx.restore();
         drawCursor();
         $("statWrite").textContent = statText();
@@ -2990,6 +4249,10 @@
         const pickPlacements = (lay) => scopePage
           ? lay.placements.filter((p) => p.page === targetPage)
           : lay.placements;
+        const pickSegments = (lay) => scopePage
+          ? (lay.underlineSegments || [])
+            .filter((seg) => seg.page === targetPage)
+          : (lay.underlineSegments || []);
         const emptyWarning = () => scopePage
           ? "当前页（第 " + (targetPage + 1) + " 页）为空，未生成 G-code 文件；"
             + "请切到有文字的页再下载当前页，或下载整个文档"
@@ -2999,6 +4262,7 @@
           // 等待期间若文字/设置被改动，重新排版再等新字的数据
           let layout = null;
           let allPlacements = [];
+          let allSegments = [];
           for (let attempt = 0; attempt < 3; attempt++) {
             layout = computeLayout();
             if (layout.usableW <= 5 || layout.usableH <= 5) {
@@ -3006,20 +4270,26 @@
               return;
             }
             allPlacements = pickPlacements(layout);
-            if (!allPlacements.length) {
+            allSegments = pickSegments(layout);
+            if (!allPlacements.length && !allSegments.length) {
               log("warn", emptyWarning());
               return;
             }
             const snapshot = $("writeText").value + JSON.stringify(layout.settings)
-              + JSON.stringify(state.styleRuns);
+              + JSON.stringify(state.styleRuns)
+              + JSON.stringify(state.paraStyles)
+              + JSON.stringify(state.docBase);
             btn.textContent = "正在加载笔画数据…";
             await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
             if (snapshot === $("writeText").value + JSON.stringify(getSettings())
-              + JSON.stringify(state.styleRuns)) break;
+              + JSON.stringify(state.styleRuns)
+              + JSON.stringify(state.paraStyles)
+              + JSON.stringify(state.docBase)) break;
             if (attempt === 2) {
               layout = computeLayout();
               allPlacements = pickPlacements(layout);
-              if (!allPlacements.length) {
+              allSegments = pickSegments(layout);
+              if (!allPlacements.length && !allSegments.length) {
                 log("warn", emptyWarning());
                 return;
               }
@@ -3063,8 +4333,12 @@
               continue;
             }
             writtenChars += 1;
+            // 加粗：同一笔画右移一遍双线书写，与预览轨迹一致
+            const passes = p.bold ? [0, boldOffsetMm(p.fontMm)] : [0];
+            for (const dx of passes) {
             for (const stroke of medians) {
-              const pts = strokePointsMm(p, stroke, s.paperHeightMm);
+              const pts = strokePointsMm(p, stroke, s.paperHeightMm)
+                .map((pt) => ({ x: pt.x + dx, y: pt.y }));
               if (!pts.length) continue;
               strokeCount += 1;
               for (const pt of pts) {
@@ -3086,6 +4360,21 @@
               }
               body.push("G0 Z" + PEN_UP_Z);
             }
+            }
+            }
+            // 下划线段（含下划线空格的填空线），坐标与预览一致
+            for (const seg of allSegments.filter((q) => q.page === page)) {
+              const y = s.paperHeightMm - seg.yTop;
+              strokeCount += 1;
+              if (seg.x1 < minX) minX = seg.x1;
+              if (seg.x2 > maxX) maxX = seg.x2;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+              body.push("G0 X" + f(seg.x1) + " Y" + f(y) + " F" + TRAVEL_FEED);
+              body.push("G1 Z" + PEN_DOWN_Z + " F600");
+              body.push("G1 X" + f(seg.x1) + " Y" + f(y) + " F" + WRITE_FEED);
+              body.push("G1 X" + f(seg.x2) + " Y" + f(y) + " F" + WRITE_FEED);
+              body.push("G0 Z" + PEN_UP_Z);
             }
           }
           const skippedUnique = [...new Set(missing)];
@@ -3138,6 +4427,11 @@
               + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
             "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
               + "); replace with servo command if hardware uses a servo",
+            ...(state.docBase || state.paraStyles.length
+              ? ["; Rich text format preserved from document: per-run "
+                + "size/bold/underline, paragraph alignment/spacing; "
+                + "bold is double-stroke offset, underline drawn as line"]
+              : []),
             "; Stroke start point is repeated as G1 after pen-down, so "
               + "viewers that only record G1 points do not drop the first "
               + "segment of each stroke",
@@ -3174,6 +4468,12 @@
             + f(maxY) + "，原点为纸面左下角）");
           log("info", "英文字体：Hershey Simplex 单线字体（公开领域），"
             + "字母/数字/ASCII 标点按比例宽排版、与汉字等高同基线");
+          if (allSegments.length
+            || allPlacements.some((p) => p.bold)) {
+            log("info", "文档格式已写入 G-code：加粗以双线偏移书写"
+              + (allSegments.length
+                ? "，下划线 " + allSegments.length + " 段" : ""));
+          }
           log("info", "每笔落笔后已重复起点坐标：外部查看器若只记录 G1 点列，"
             + "也不会丢掉每笔第一段（-、7、a、t、l、b 等单段笔画完整显示）");
           if (skippedUnique.length) {
@@ -3288,12 +4588,38 @@
         clearTimeout(writeTextTimer);
         writeTextTimer = setTimeout(refreshStrokes, 200);
       }
-      // 文档解析等外部来源把文字填入纸面（同样可继续编辑）；
-      // 导入时做文本规范化，并清掉旧的选区局部样式
-      function setPaperText(text) {
-        editorEl.value = normalizeText(text);
+      // 文档解析等外部来源把文字填入纸面（同样可继续编辑）。
+      // 带富文本格式（.docx/.doc）时文字原样填入（空格/空段落
+      // 都保留），格式转成样式区间+段落区间，字号以相对正文
+      // 的倍率存，滑杆调全文时整体等比缩放；纯文本则做规范化
+      function setPaperText(text, rich) {
+        if (rich) {
+          editorEl.value = text;
+          state.docBase = rich.base;
+          state.paraStyles = rich.paras || [];
+          state.styleRuns = (rich.runs || []).map((r) => {
+            const run = { start: r.start, end: r.end };
+            if (Math.abs(r.sizePt - rich.base.fontSizePt) > 0.01) {
+              run.fontScale = r.sizePt / rich.base.fontSizePt;
+            }
+            if (Math.abs(r.spacingMm - rich.base.letterSpacingMm) > 0.01) {
+              run.spacingDeltaMm = r.spacingMm - rich.base.letterSpacingMm;
+            }
+            if (r.bold) run.bold = true;
+            if (r.italic) run.italic = true;
+            if (r.underline) run.underline = true;
+            if (r.widthScale) run.widthScale = r.widthScale;
+            if (r.raiseFrac) run.raiseFrac = r.raiseFrac;
+            return run;
+          });
+          mergeStyleRuns();
+        } else {
+          editorEl.value = normalizeText(text);
+          state.styleRuns = [];
+          state.paraStyles = [];
+          state.docBase = null;
+        }
         prevEditorText = editorEl.value;
-        state.styleRuns = [];
         state.selRange = null;
         cursorIndex = Array.from(editorEl.value).length;
         state.currentPage = 0; // 导入后先看第一页
@@ -3496,12 +4822,19 @@
         }
         if (layout.fontSizePt > 0) {
           state.globalType.fontSizePt = clamp(
-            Math.round(layout.fontSizePt * 2) / 2, 9, 36);
-          parts.push("字号 " + state.globalType.fontSizePt + "pt");
+            Math.round(layout.fontSizePt * 2) / 2, 6, 60);
+          parts.push("正文字号 " + state.globalType.fontSizePt + "pt");
+        }
+        if (layout.letterSpacingMm != null
+          && Number.isFinite(layout.letterSpacingMm)) {
+          state.globalType.letterSpacingMm = clamp(
+            Math.round(layout.letterSpacingMm * 10) / 10, -2, 20);
+          parts.push("字间距 "
+            + state.globalType.letterSpacingMm.toFixed(1) + "mm");
         }
         if (layout.lineHeight > 0) {
           state.globalType.lineHeight = clamp(
-            Math.round(layout.lineHeight * 20) / 20, 1, 2.5);
+            Math.round(layout.lineHeight * 20) / 20, 0.8, 3);
           parts.push("行距 " + state.globalType.lineHeight.toFixed(2));
         }
         if (!parts.length) return false;
@@ -3543,12 +4876,38 @@
               log("warn", "文档中未提取到文字，纸面内容未改动");
               return;
             }
-            // 先自动匹配文档的纸张/边距/字号/行距，再填文字重新分页
+            // 先自动匹配文档的纸张/边距/正文字号/字间距/行距，
+            // 再按文档每字实际格式填入重新分页
             const matched = applyDocLayout(result.layout);
             if (!matched && (ext === "doc" || ext === "docx")) {
               log("warn", "未能从文档读取页面设置，已保持当前纸张/边距/字号设置");
             }
-            setPaperText(result.text);
+            setPaperText(result.text, result.rich);
+            for (const note of result.notes || []) log("warn", note);
+            if (result.rich) {
+              const sizes = new Set([result.rich.base.fontSizePt]);
+              let bold = false, underline = false;
+              for (const r of result.rich.runs || []) {
+                sizes.add(Math.round(r.sizePt * 10) / 10);
+                if (r.bold) bold = true;
+                if (r.underline) underline = true;
+              }
+              const aligns = new Set((result.rich.paras || [])
+                .map((p) => p.align));
+              const parts = ["正文 " + result.rich.base.fontSizePt + "pt"];
+              if (sizes.size > 1) {
+                parts.push("共 " + sizes.size + " 种字号（"
+                  + [...sizes].sort((a, b) => a - b).join("/") + "pt）");
+              }
+              if (aligns.has("center")) parts.push("居中段落");
+              if (aligns.has("right")) parts.push("右对齐段落");
+              if (aligns.has("justify")) parts.push("两端对齐段落");
+              if (bold) parts.push("加粗");
+              if (underline) parts.push("下划线");
+              log("ok", "已按文档格式排版：" + parts.join("，")
+                + "；段距/行距/缩进/空段落均按文档，"
+                + "滑杆调整时整体等比缩放");
+            }
             const count = Array.from(
               editorEl.value.replace(/[\s\f]/g, "")).length;
             const pages = computeLayout().totalPages;
@@ -3682,7 +5041,7 @@
       Backend.connectStatus();
       log("info", "写字机排版已加载：汉字为标准楷体笔画，英文/数字/ASCII 标点为 Hershey Simplex 单线字体（公开领域，比例宽），中文标点/数学符号为内置单线字形");
       log("info", "点击中间纸面即可直接打字，拖拽框选文字可只改选中部分的字号/字间距/行距");
-      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页，上传文档自动匹配其纸张/边距/字号/行距");
+      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页；上传 .doc/.docx 按文档每字字号、加粗、下划线与每段对齐/段距/行距/缩进排版，滑杆为正文值、调整时整体等比缩放");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
