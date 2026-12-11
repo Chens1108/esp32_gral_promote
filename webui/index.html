@@ -1978,12 +1978,6 @@
             }
             if (pts.length === 1) ctx.lineTo(pts[0].x * scale + 0.01, pts[0].yTop * scale);
             ctx.stroke();
-            // 落笔点标记
-            ctx.fillStyle = "rgba(198, 47, 47, 0.85)";
-            ctx.beginPath();
-            ctx.arc(pts[0].x * scale, pts[0].yTop * scale,
-              Math.max(1.4 * dpr, 0.3 * scale), 0, Math.PI * 2);
-            ctx.fill();
           }
         }
         drawCursor();
