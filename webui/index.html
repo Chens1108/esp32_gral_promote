@@ -569,6 +569,13 @@
               </div>
             </div>
             <div>
+              <label class="field-label" for="letterSpacing">字间距</label>
+              <div class="slider-row">
+                <input type="range" id="letterSpacing" min="0" max="20" step="0.5" value="2" />
+                <span class="slider-val" id="letterSpacingVal">2.0 mm</span>
+              </div>
+            </div>
+            <div>
               <label class="field-label" for="lineHeight">行距（倍）</label>
               <div class="slider-row">
                 <input type="range" id="lineHeight" min="1" max="2.5" step="0.05" value="1.6" />
@@ -837,6 +844,7 @@
           },
           fontName: "标准楷体笔画（Make Me a Hanzi）",
           fontSizePt: num("fontSize", 16),
+          letterSpacingMm: clamp(num("letterSpacing", 2), 0, 20),
           lineHeight: num("lineHeight", 1.6),
           fileName: state.file ? state.file.name : null,
         };
@@ -863,8 +871,11 @@
 
         const fontMm = s.fontSizePt * 0.3528;
 
-        // 估算：全角字宽 ≈ 字号高度；行高 = 字号 × 行距
-        const charsPerLine = valid ? Math.max(1, Math.floor(usableW / fontMm)) : 0;
+        // 估算：全角字宽 ≈ 字号高度，相邻字之间再加字间距（行尾不加）；
+        // 行高 = 字号 × 行距
+        const charsPerLine = valid
+          ? Math.max(1, Math.floor((usableW + s.letterSpacingMm)
+              / (fontMm + s.letterSpacingMm))) : 0;
         const linesPerPage = valid ? Math.max(1, Math.floor(usableH / (fontMm * s.lineHeight))) : 0;
         $("statArea").textContent = valid
           ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—";
@@ -876,6 +887,7 @@
           (state.orientation === "landscape" ? " · 横向" : "");
         $("paperCorner").textContent = W + " × " + H + " mm";
         $("fontSizeVal").textContent = s.fontSizePt + " pt";
+        $("letterSpacingVal").textContent = s.letterSpacingMm.toFixed(1) + " mm";
         $("lineHeightVal").textContent = s.lineHeight.toFixed(2);
 
         const layout = computeLayout();
@@ -908,7 +920,7 @@
       bindSeg("stepSeg", "step", (v) => { state.step = parseFloat(v); });
 
       ["customW", "customH", "marginTop", "marginRight", "marginBottom", "marginLeft",
-       "fontSize", "lineHeight"].forEach((id) => {
+       "fontSize", "letterSpacing", "lineHeight"].forEach((id) => {
         $(id).addEventListener("input", updatePreview);
       });
 
@@ -1065,7 +1077,9 @@
       }
 
       /* ---------------- 排版计算（预览与 G-code 共用） ---------------- */
-      // 全角字占一个字号宽，半角（字母/数字/英文标点）占半个
+      // 全角字占一个字号宽，半角（字母/数字/英文标点）占半个；
+      // 每个字之后再加字间距，即横向步进 = 字宽 + 字间距（行尾的
+      // 字间距不占版心，换行判断只看字本身是否放得下）
       function charAdvanceFactor(ch) {
         return ch.codePointAt(0) > 0x2e7f ? 1 : 0.5;
       }
@@ -1073,6 +1087,7 @@
       function computeLayout() {
         const s = getSettings();
         const fontMm = s.fontSizePt * 0.3528;
+        const spacingMm = s.letterSpacingMm;
         const lineMm = fontMm * s.lineHeight;
         const usableW = s.paperWidthMm - s.marginsMm.left - s.marginsMm.right;
         const usableH = s.paperHeightMm - s.marginsMm.top - s.marginsMm.bottom;
@@ -1105,7 +1120,7 @@
           }
           if (ch === " " || ch === "\t" || ch === "　") {
             markPos(i);
-            x += ch === " " ? fontMm * 0.5 : fontMm;
+            x += (ch === " " ? fontMm * 0.5 : fontMm) + spacingMm;
             if (usableW > 0 && x > usableW) { line += 1; x = 0; }
             markPos(i + 1);
             continue;
@@ -1124,7 +1139,7 @@
             cellW: w,
             fontMm,
           });
-          x += w;
+          x += w + spacingMm;
           markPos(i + 1);
         }
         if (!posByIndex.length) markPos(0);
@@ -1422,7 +1437,8 @@
             "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm, margins "
               + m.top + "/" + m.right + "/" + m.bottom + "/" + m.left
               + "mm (top/right/bottom/left), font " + s.fontSizePt
-              + "pt, line height " + s.lineHeight,
+              + "pt, letter spacing " + s.letterSpacingMm
+              + "mm, line height " + s.lineHeight,
             "; Origin: bottom-left corner of paper; unit: mm",
             "; Writing range: X " + f(minX) + ".." + f(maxX)
               + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
