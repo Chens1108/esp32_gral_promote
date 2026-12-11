@@ -272,6 +272,8 @@
       .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink-3); flex: none; }
       .dot.on { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
       .dot.busy { background: var(--warn); }
+      .dot.alarm { background: var(--danger); }
+      .machine-pos { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
 
       /* manual control */
       .jog-wrap { display: flex; gap: 14px; align-items: center; }
@@ -501,9 +503,9 @@
           <button type="button" class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
-            <div class="dz-sub">支持 .doc / .docx / .pdf</div>
+            <div class="dz-sub">支持 .txt / .docx / .pdf，导入后文字填入纸面可继续编辑</div>
           </button>
-          <input type="file" id="fileInput" accept=".doc,.docx,.pdf" hidden />
+          <input type="file" id="fileInput" accept=".txt,.doc,.docx,.pdf" hidden />
           <div class="file-chip" id="fileChip">
             <span class="file-ext" id="fileExt">PDF</span>
             <div class="file-meta">
@@ -594,7 +596,11 @@
           <div class="stack">
             <button type="button" class="btn primary block" id="btnGenerate">生成 G-code</button>
             <button type="button" class="btn block" id="btnStart">开始书写</button>
-            <div class="hint">生成后自动下载 writing.gcode，并可在下方查看、复制或再次下载；「开始书写」待固件下发接口接入。</div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnPause">暂停</button>
+              <button type="button" class="btn" id="btnResume">继续</button>
+            </div>
+            <div class="hint">「生成 G-code」下载 writing.gcode 到本地，并可在下方查看、复制；「开始书写」把 G-code 上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -698,9 +704,10 @@
         <div class="task-status">
           <h2>任务状态</h2>
           <div class="status-line">
-            <span class="dot on" id="machineDot"></span>
-            <span id="machineText">机器状态：空闲</span>
+            <span class="dot" id="machineDot"></span>
+            <span id="machineText">机器状态：未连接固件</span>
           </div>
+          <div class="machine-pos" id="machinePos">坐标：—</div>
           <div>
             <div class="progress-track" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
               <div class="progress-fill" id="progressFill"></div>
@@ -726,53 +733,378 @@
       "use strict";
 
       /* ================================================================
-         后端接口占位层（Backend）
+         后端对接层（Backend）—— 与 GitHub 仓库固件融合的对接面
          ----------------------------------------------------------------
-         G-code 已由前端按笔画中线数据本地生成（见 generateGcode）；
-         需要写字机配合的操作集中在这里，目前只往日志区打印
-         「后端未实现」，不发任何网络请求。接固件时逐个替换函数体：
-           - uploadFile → 文档解析（提取文本填入纸面，见 setPaperText）
-           - sendJob / jog / penUp … → 对接本机 ESP32 固件
-             （页面嵌入 ESP32，由写字机自己提供，无需填写 IP 连接）
-         每个函数约定返回 Promise<{ ok: boolean, ... }>。
+         目标固件：Chens1108/esp32_gral_promote（Grbl_ESP32），本页面
+         最终替换其 WebUI（原 Grbl_Esp32/data/index.html.gz，服务端
+         Grbl_Esp32/src/WebUI，ESP3D 协议），由 ESP32 同源提供，
+         因此所有接口都用相对路径、不写死 IP。融合时逐项核对各函数
+         注释标注的协议依据与固件实现是否一致。
+         演示环境（非固件提供）下接口不存在：各函数失败时只在日志
+         提示「未连接到固件」，不抛错、不中断界面；本地功能（排版、
+         生成/下载 G-code、文档导入）照常可用。
+         每个函数返回 Promise<{ ok: boolean, ... }>。
          ================================================================ */
       const Backend = {
-        // TODO: 上传文档到排版服务，返回解析出的文本段落
-        uploadFile(file) {
-          log("warn", "后端未实现：uploadFile(" + file.name + ")");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        /* ---- 指令通道 ---- */
+        // ESP3D 协议：POST /command，表单字段 commandText=<指令>，
+        // 固件把指令转发给 Grbl 内核执行，响应体为执行回显文本。
+        // 实时指令（! ~ 与软复位 0x18）同样经此通道下发；融合时
+        // 确认固件 /command 对实时字符不做行缓冲拦截，若拦截则改走
+        // 下方 WebSocket 通道直发。
+        async sendCommand(cmd, opts) {
+          opts = opts || {};
+          const label = opts.label || cmd;
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 15000);
+            let res;
+            try {
+              res = await fetch("/command", {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: new URLSearchParams({ commandText: cmd }).toString(),
+                signal: ctrl.signal,
+              });
+            } finally {
+              clearTimeout(timer);
+            }
+            const text = await res.text().catch(() => "");
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            if (/^error[:\s]/im.test(text)) {
+              throw new Error(text.trim().split("\n")[0]);
+            }
+            if (!opts.quiet) log("ok", "指令已发送到固件：" + label);
+            return { ok: true, response: text };
+          } catch (err) {
+            if (!opts.quiet) {
+              log("warn", "未连接到固件（演示环境无此接口）：指令「" + label
+                + "」未送达（" + err.message + "）");
+            }
+            return { ok: false, reason: err.message };
+          }
         },
-        // TODO: 开始书写已生成的 G-code，并回报机器状态与进度
-        //       （空闲 / 书写中 / 暂停，更新底部状态区与进度条）
-        sendJob(gcode) {
-          const lines = gcode ? gcode.split("\n").length - 1 : 0;
-          log("warn", "后端未实现：sendJob()，已生成的 " + lines + " 行 G-code 待固件下发接口接入");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
-        },
-        // TODO: 回零（发送 $H）
+
+        /* ---- 手动控制（真指令） ---- */
+        // 回零：Grbl $H（需固件开启归位并接限位开关）
         home() {
-          log("warn", "后端未实现：home()");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+          return this.sendCommand("$H", { label: "回零 $H" });
         },
-        // TODO: 点动，axis 为 "X"/"Y"，distanceMm 带符号
+        // 点动：Grbl $J= 增量点动，G91 相对坐标，F1000 mm/min；
+        // distanceMm 带符号表示方向，步长由界面步长选择决定
         jog(axis, distanceMm) {
-          log("warn", "后端未实现：jog(" + axis + ", " + distanceMm + "mm)");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+          const cmd = "$J=G91 " + axis
+            + (distanceMm > 0 ? "+" : "") + distanceMm + " F1000";
+          return this.sendCommand(cmd, { label: "点动 " + cmd });
         },
-        // TODO: 抬笔（舵机角度 / Z 轴，具体取决于硬件方案）
+        // 抬笔/落笔：暂按 Z 轴方案（与生成 G-code 内的 PEN_UP_Z /
+        // PEN_DOWN_Z 一致：抬笔 G0 Z5、落笔 G1 Z0 F600）。
+        // TODO(硬件确认)：若笔靠舵机抬落，融合时把这两条及 G-code
+        // 生成处的 Z 指令一并换成舵机指令（如 M3 S<角度> / M5），
+        // 具体角度待硬件定版。
         penUp() {
-          log("warn", "后端未实现：penUp()");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+          return this.sendCommand("G0 Z5", { label: "抬笔 G0 Z5" });
         },
-        // TODO: 落笔
         penDown() {
-          log("warn", "后端未实现：penDown()");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+          return this.sendCommand("G1 Z0 F600", { label: "落笔 G1 Z0 F600" });
         },
-        // TODO: 急停（发送复位 / 0x18）
-        emergencyStop() {
-          log("warn", "后端未实现：emergencyStop()");
-          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        // 急停：Grbl 软复位实时字符 0x18（表单编码后即 %18）；
+        // 若固件 /command 不接受控制字符，退而发 M112。
+        // 注：M112 是 Marlin 急停、Grbl 原生不识别，仅作兜底尝试，
+        // 融合时以固件实际支持为准，必要时改为 WebSocket 直发 0x18。
+        async emergencyStop() {
+          const r = await this.sendCommand("\x18",
+            { label: "急停（软复位 0x18）", quiet: true });
+          if (r.ok) {
+            log("ok", "急停已发送（软复位 0x18）");
+            return r;
+          }
+          log("warn", "软复位（0x18）未送达，改发 M112 急停");
+          return this.sendCommand("M112", { label: "急停 M112" });
+        },
+        // 暂停/继续：Grbl 实时指令 !（进给保持）/ ~（恢复运行）
+        pause() {
+          return this.sendCommand("!", { label: "暂停 !" });
+        },
+        resume() {
+          return this.sendCommand("~", { label: "继续 ~" });
+        },
+
+        /* ---- 开始书写：上传 SD 卡 + 启动 ---- */
+        // 上传 G-code 到 SD 卡：ESP3D 上传接口 POST /upload，
+        // multipart/form-data，文件字段名 myfile，path=/ 表示 SD
+        // 根目录。path 同时放查询串与表单字段（且排在文件字段之前，
+        // 方便固件流式接收时先拿到目标目录）；融合时按固件 WebUI
+        // 的实际解析方式保留其一即可。
+        async uploadGcode(gcode, filename) {
+          filename = filename || "writing.gcode";
+          const form = new FormData();
+          form.append("path", "/");
+          form.append("myfile",
+            new Blob([gcode], { type: "text/plain;charset=utf-8" }), filename);
+          const ctrl = new AbortController();
+          // SD 卡写入较慢，给足时间
+          const timer = setTimeout(() => ctrl.abort(), 60000);
+          try {
+            const res = await fetch("/upload?path=" + encodeURIComponent("/"), {
+              method: "POST",
+              body: form,
+              signal: ctrl.signal,
+            });
+            const text = await res.text().catch(() => "");
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            if (/error/i.test(text) && !/no error/i.test(text)) {
+              throw new Error(text.trim().split("\n")[0]);
+            }
+            return { ok: true, response: text };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        // 开始书写：先上传 writing.gcode 到 SD 卡，再发 Grbl_ESP32
+        // 的 SD 运行指令 $SD/Run=/writing.gcode 启动。任一步失败都
+        // 明确报错并返回 { ok:false, stage }，调用方据此走本地
+        // 下载兜底（手动拷入 SD 卡）。
+        async sendJob(gcode) {
+          const lines = gcode ? gcode.split("\n").length - 1 : 0;
+          log("info", "正在上传 writing.gcode 到写字机 SD 卡（" + lines + " 行）…");
+          const up = await this.uploadGcode(gcode, "writing.gcode");
+          if (!up.ok) {
+            log("err", "上传到 SD 卡失败（" + up.reason + "），未开始书写；"
+              + "未连接到固件时（演示环境无此接口）会出现此提示");
+            return { ok: false, stage: "upload", reason: up.reason };
+          }
+          log("ok", "writing.gcode 已上传到 SD 卡");
+          const run = await this.sendCommand("$SD/Run=/writing.gcode",
+            { label: "启动书写 $SD/Run=/writing.gcode", quiet: true });
+          if (!run.ok) {
+            log("err", "文件已上传到 SD 卡，但启动书写失败（" + run.reason
+              + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
+            return { ok: false, stage: "run", reason: run.reason };
+          }
+          log("ok", "已启动书写：/writing.gcode");
+          return { ok: true };
+        },
+
+        /* ---- 机器状态通道 ---- */
+        // ESP3D 串口透传 WebSocket：ws://{页面主机}:81，固件把 Grbl
+        // 输出广播到此通道；页面每 2 秒发实时查询字符 ? 触发状态
+        // 报告，如 <Idle|MPos:0.000,0.000,0.000|FS:0,0>。
+        // 状态词：Idle/Run/Hold/Home/Jog/Alarm/Door/Check/Sleep；
+        // 若固件回报 SD 任务进度（|SD:<百分比>,<文件>）则同步进度条。
+        _ws: null,
+        _wsConnectedOnce: false,
+        _statusTimer: null,
+        _statusWarned: false,
+
+        connectStatus() {
+          // ESP3D 状态通道是明文 ws://，浏览器禁止从 https 页面连接
+          // （混合内容）；演示环境为 https、file:// 无主机名时不尝试，
+          // 直接静默降级为「未连接固件」。页面由 ESP32 以 http://
+          // 提供时才真正连接 ws://{location.host}:81。
+          if (location.protocol !== "http:" || !location.host) {
+            setMachineStatus("未连接固件");
+            if (!this._statusWarned) {
+              this._statusWarned = true;
+              log("warn", "未连接固件：当前不是写字机提供的页面，机器状态不可用；"
+                + "嵌入 ESP32 后将自动连接 ws://"
+                + (location.host || "<写字机地址>") + ":81");
+            }
+            return;
+          }
+          let ws;
+          try {
+            ws = new WebSocket("ws://" + location.host + ":81");
+          } catch (err) {
+            this._statusUnavailable();
+            return;
+          }
+          this._ws = ws;
+          ws.onopen = () => {
+            this._wsConnectedOnce = true;
+            log("ok", "已连接固件状态通道（ws://" + location.host + ":81）");
+            const query = () => {
+              if (ws.readyState === WebSocket.OPEN) ws.send("?");
+            };
+            query();
+            clearInterval(this._statusTimer);
+            this._statusTimer = setInterval(query, 2000);
+          };
+          ws.onmessage = (e) => {
+            if (typeof e.data === "string") {
+              this._handleStatusData(e.data);
+            } else if (e.data && e.data.text) {
+              e.data.text().then((t) => this._handleStatusData(t));
+            }
+          };
+          ws.onerror = () => { /* 由 onclose 统一处理，避免重复提示 */ };
+          ws.onclose = () => {
+            clearInterval(this._statusTimer);
+            this._statusTimer = null;
+            if (this._ws === ws) this._ws = null;
+            if (this._wsConnectedOnce) {
+              // 曾经连上又断开（固件重启/掉线）：提示一次并自动重连；
+              // 从未连上（演示环境）不重试、不刷屏
+              setMachineStatus("未连接固件");
+              log("warn", "固件状态通道已断开，10 秒后自动重连");
+              setTimeout(() => this.connectStatus(), 10000);
+            } else {
+              this._statusUnavailable();
+            }
+          };
+        },
+        _statusUnavailable() {
+          setMachineStatus("未连接固件");
+          if (!this._statusWarned) {
+            this._statusWarned = true;
+            log("warn", "未连接固件状态通道（ws://" + location.host
+              + ":81 无响应，演示环境无此接口），机器状态不可用");
+          }
+        },
+        _handleStatusData(text) {
+          // 一条消息可能含多条状态报告，逐条解析；
+          // ALARM / error 行单独报到日志，ok 等常规回显忽略
+          const reports = text.match(/<[^>]+>/g) || [];
+          for (const report of reports) this._applyStatusReport(report);
+          for (const line of text.split(/\r?\n/)) {
+            if (/^ALARM/i.test(line)) log("err", "固件报警：" + line.trim());
+            else if (/^error[:\s]/i.test(line)) log("err", "固件报错：" + line.trim());
+          }
+        },
+        _applyStatusReport(report) {
+          const fields = report.slice(1, -1).split("|");
+          const rawState = (fields[0] || "").split(":")[0];
+          const stateMap = {
+            Idle: "空闲", Run: "书写中", Hold: "暂停", Home: "回零中",
+            Jog: "点动中", Alarm: "报警", Door: "门开暂停",
+            Check: "校验中", Sleep: "休眠",
+          };
+          setMachineStatus(stateMap[rawState] || rawState || "未知");
+          for (const field of fields.slice(1)) {
+            if (field.startsWith("MPos:") || field.startsWith("WPos:")) {
+              const pos = field.slice(5).split(",").map(Number);
+              if (pos.length >= 3 && pos.every(Number.isFinite)) {
+                $("machinePos").textContent = "坐标 X " + pos[0].toFixed(2)
+                  + " · Y " + pos[1].toFixed(2)
+                  + " · Z " + pos[2].toFixed(2) + " mm";
+              }
+            } else if (field.startsWith("SD:")) {
+              const pct = parseFloat(field.slice(3));
+              if (Number.isFinite(pct)) setProgress(pct, "书写中：writing.gcode");
+            }
+          }
+        },
+
+        /* ---- 文档导入（浏览器本地解析，不经固件） ---- */
+        // ESP32 无文档解析能力，导入在页面内完成：提取纯文本填入
+        // 纸面，之后照常排版/生成 G-code。.txt 直接读文本；.docx
+        // 是 zip 包，解 word/document.xml 取段落文字；.pdf 暂未接入。
+        async parseDocument(file) {
+          const ext = (file.name.split(".").pop() || "").toLowerCase();
+          try {
+            if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
+            if (ext === "docx") return { ok: true, text: await this._readDocx(file) };
+            if (ext === "pdf") {
+              log("warn", "PDF 解析待接入：暂无法提取「" + file.name
+                + "」的文字，请先转成 .docx / .txt，或直接在纸面打字");
+              return { ok: false, reason: "pdf-not-implemented" };
+            }
+            if (ext === "doc") {
+              log("warn", "旧版 .doc 为二进制格式，暂不支持解析：请用 Word/WPS 另存为 .docx 后再导入");
+              return { ok: false, reason: "doc-unsupported" };
+            }
+            log("err", "不支持的文件类型：" + file.name);
+            return { ok: false, reason: "unsupported" };
+          } catch (err) {
+            log("err", "文档解析失败（" + file.name + "）：" + err.message);
+            return { ok: false, reason: err.message };
+          }
+        },
+        async _readTextFile(file) {
+          const buf = await file.arrayBuffer();
+          let text;
+          try {
+            text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+          } catch (e) {
+            // 中文 Windows 记事本常存 GBK，UTF-8 解码失败时按 GB18030 读
+            text = new TextDecoder("gb18030").decode(buf);
+          }
+          return text.replace(/^\uFEFF/, "");
+        },
+        async _readDocx(file) {
+          const buf = await file.arrayBuffer();
+          const xmlBytes = await this._unzipEntry(buf, "word/document.xml");
+          if (!xmlBytes) {
+            throw new Error("不是有效的 .docx（包内无 word/document.xml）");
+          }
+          const xml = new TextDecoder("utf-8").decode(xmlBytes);
+          const doc = new DOMParser().parseFromString(xml, "text/xml");
+          if (doc.getElementsByTagName("parsererror").length) {
+            throw new Error("document.xml 解析失败");
+          }
+          const paragraphs = [];
+          // w:p 为段落，段内 w:t 为文字、w:tab 制表、w:br/w:cr 换行；
+          // 用命名空间通配匹配，不依赖 w 前缀写法。页眉页脚不导入。
+          for (const p of doc.getElementsByTagNameNS("*", "p")) {
+            let line = "";
+            for (const node of p.getElementsByTagNameNS("*", "*")) {
+              if (node.localName === "t") line += node.textContent;
+              else if (node.localName === "tab") line += "\t";
+              else if (node.localName === "br" || node.localName === "cr") line += "\n";
+            }
+            paragraphs.push(line);
+          }
+          return paragraphs.join("\n").replace(/\n+$/, "");
+        },
+        // 最小 zip 读取：定位中央目录找目标条目，支持 store(0) 与
+        // deflate(8，用 DecompressionStream 'deflate-raw') 两种压缩
+        // 方式，覆盖 Word/WPS 生成的 .docx。
+        async _unzipEntry(buf, entryName) {
+          const view = new DataView(buf);
+          const bytes = new Uint8Array(buf);
+          // 从尾部回扫 End of Central Directory 记录（签名 PK\x05\x06）
+          let eocd = -1;
+          const scanStart = Math.max(0, buf.byteLength - 65557);
+          for (let i = buf.byteLength - 22; i >= scanStart; i--) {
+            if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+          }
+          if (eocd < 0) throw new Error("zip 结构不完整（无中央目录）");
+          const count = view.getUint16(eocd + 10, true);
+          let offset = view.getUint32(eocd + 16, true);
+          for (let n = 0; n < count; n++) {
+            if (view.getUint32(offset, true) !== 0x02014b50) break;
+            const method = view.getUint16(offset + 10, true);
+            const compSize = view.getUint32(offset + 20, true);
+            const nameLen = view.getUint16(offset + 28, true);
+            const extraLen = view.getUint16(offset + 30, true);
+            const commentLen = view.getUint16(offset + 32, true);
+            const localOffset = view.getUint32(offset + 42, true);
+            const name = new TextDecoder("utf-8").decode(
+              bytes.subarray(offset + 46, offset + 46 + nameLen));
+            if (name === entryName) {
+              if (view.getUint32(localOffset, true) !== 0x04034b50) {
+                throw new Error("zip 本地文件头损坏");
+              }
+              const dataStart = localOffset + 30
+                + view.getUint16(localOffset + 26, true)
+                + view.getUint16(localOffset + 28, true);
+              const comp = bytes.subarray(dataStart, dataStart + compSize);
+              if (method === 0) return comp.slice();
+              if (method === 8) {
+                if (!("DecompressionStream" in window)) {
+                  throw new Error("当前浏览器不支持 DecompressionStream，无法解压 .docx");
+                }
+                const stream = new Blob([comp]).stream()
+                  .pipeThrough(new DecompressionStream("deflate-raw"));
+                return new Uint8Array(await new Response(stream).arrayBuffer());
+              }
+              throw new Error("不支持的 zip 压缩方式（method=" + method + "）");
+            }
+            offset += 46 + nameLen + extraLen + commentLen;
+          }
+          return null;
         },
       };
 
@@ -1333,7 +1665,11 @@
         viewer.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
 
-      async function generateGcode() {
+      // opts.download=false 时只生成不下载（「开始书写」用）；
+      // opts.showViewer=false 时不展开查看区。成功返回 G-code 文本，
+      // 失败（纸面为空/无笔画等）返回 undefined，日志已说明原因。
+      async function generateGcode(opts) {
+        opts = opts || {};
         const btn = $("btnGenerate");
         const originalText = btn.textContent;
         btn.disabled = true;
@@ -1454,11 +1790,16 @@
           const gcode = lines.join("\n") + "\n";
           state.lastGcode = gcode;
 
-          downloadGcode(gcode);
-          showGcodeViewer(gcode, writtenChars + " 字 · " + strokeCount
-            + " 笔 · " + lines.length + " 行");
+          if (opts.download !== false) downloadGcode(gcode);
+          if (opts.showViewer !== false) {
+            showGcodeViewer(gcode, writtenChars + " 字 · " + strokeCount
+              + " 笔 · " + lines.length + " 行");
+          }
           drawPreview(layout);
-          log("ok", "G-code 已生成并下载 writing.gcode：" + writtenChars + " 字，"
+          log("ok", (opts.download !== false
+              ? "G-code 已生成并下载 writing.gcode："
+              : "G-code 已生成：")
+            + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
@@ -1474,6 +1815,7 @@
             log("warn", "文字超过一页（共 " + layout.totalLines + " 行，每页 "
               + layout.linesPerPage + " 行），本次仅生成第一页");
           }
+          return gcode;
         } finally {
           btn.disabled = false;
           btn.textContent = originalText;
@@ -1649,8 +1991,8 @@
       function acceptFile(file) {
         if (!file) return;
         const ext = (file.name.split(".").pop() || "").toLowerCase();
-        if (!["doc", "docx", "pdf"].includes(ext)) {
-          log("err", "不支持的文件类型：" + file.name + "（仅支持 .doc / .docx / .pdf）");
+        if (!["txt", "doc", "docx", "pdf"].includes(ext)) {
+          log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .docx / .pdf）");
           return;
         }
         state.file = file;
@@ -1661,11 +2003,16 @@
         $("fileChip").classList.add("show");
         dropzone.hidden = true;
         log("info", "已选择文件：" + file.name + "（" + formatSize(file.size) + "）");
-        // 后端解析出文本后填入纸面，可继续在纸面上编辑
-        Promise.resolve(Backend.uploadFile(file)).then((result) => {
+        // 浏览器本地解析出文本后填入纸面，可继续在纸面上编辑
+        Backend.parseDocument(file).then((result) => {
           if (result && result.ok && typeof result.text === "string") {
+            if (!result.text.trim()) {
+              log("warn", "文档中未提取到文字，纸面内容未改动");
+              return;
+            }
             setPaperText(result.text);
-            log("ok", "文档文字已填入纸面，可直接在纸面上修改");
+            const count = Array.from(result.text.replace(/\s/g, "")).length;
+            log("ok", "文档文字已填入纸面（" + count + " 字），可直接在纸面上修改");
           }
         });
       }
@@ -1692,20 +2039,59 @@
       });
 
       /* ---------------- 生成 / 开始书写 ---------------- */
-      // TODO: 后端接通后由固件回报驱动机器状态（空闲 / 书写中 / 暂停）
+      // 机器状态由固件状态通道（Backend.connectStatus）的状态报告
+      // 驱动；按钮操作成功时先乐观更新，随后以固件回报为准。
       function setMachineStatus(status) {
-        const dotClass = { "空闲": "dot on", "书写中": "dot busy", "暂停": "dot" }[status] || "dot";
+        const dotClass = {
+          "空闲": "dot on", "书写中": "dot busy", "回零中": "dot busy",
+          "点动中": "dot busy", "报警": "dot alarm",
+        }[status] || "dot";
         $("machineDot").className = dotClass;
         $("machineText").textContent = "机器状态：" + status;
       }
+      function setProgress(pct, label) {
+        const v = clamp(pct, 0, 100);
+        $("progressFill").style.width = v + "%";
+        $("progressPct").textContent = Math.round(v) + "%";
+        $("progressTrack").setAttribute("aria-valuenow", String(Math.round(v)));
+        if (label) $("progressLabel").textContent = label;
+      }
 
       $("btnGenerate").addEventListener("click", () => { generateGcode(); });
-      $("btnStart").addEventListener("click", () => {
-        if (!state.lastGcode) {
-          log("warn", "尚未生成 G-code（或文字/设置已变更），请先点击「生成 G-code」");
-          return;
+      $("btnStart").addEventListener("click", async () => {
+        const btn = $("btnStart");
+        if (btn.disabled) return;
+        // 先按当前纸面文字与排版重新生成（不自动下载），再上传
+        // SD 卡并启动书写；上传/启动失败时本地下载兜底
+        const gcode = await generateGcode({ download: false, showViewer: false });
+        if (!gcode) return;
+        btn.disabled = true;
+        const originalText = btn.textContent;
+        btn.textContent = "上传并启动中…";
+        try {
+          const result = await Backend.sendJob(gcode);
+          if (result.ok) {
+            setMachineStatus("书写中");
+            setProgress(0, "书写中：writing.gcode");
+          } else {
+            downloadGcode(gcode);
+            showGcodeViewer(gcode, "上传/启动失败，已本地下载兜底");
+            log("warn", "已将 writing.gcode 下载到本地，可手动拷入 SD 卡后运行");
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = originalText;
         }
-        Backend.sendJob(state.lastGcode);
+      });
+      $("btnPause").addEventListener("click", async () => {
+        log("info", "暂停书写");
+        const r = await Backend.pause();
+        if (r.ok) setMachineStatus("暂停");
+      });
+      $("btnResume").addEventListener("click", async () => {
+        log("info", "继续书写");
+        const r = await Backend.resume();
+        if (r.ok) setMachineStatus("书写中");
       });
 
       /* ---------------- 手动控制 ---------------- */
@@ -1722,14 +2108,28 @@
           Backend.jog(axis, dist);
         });
       });
-      $("btnPenUp").addEventListener("click", () => { log("info", "抬笔"); Backend.penUp(); });
-      $("btnPenDown").addEventListener("click", () => { log("info", "落笔"); Backend.penDown(); });
+      $("btnPenUp").addEventListener("click", async () => {
+        log("info", "抬笔");
+        const r = await Backend.penUp();
+        if (r.ok) {
+          $("penDot").className = "dot";
+          $("penText").textContent = "笔状态：已抬起";
+        }
+      });
+      $("btnPenDown").addEventListener("click", async () => {
+        log("info", "落笔");
+        const r = await Backend.penDown();
+        if (r.ok) {
+          $("penDot").className = "dot busy";
+          $("penText").textContent = "笔状态：已落下";
+        }
+      });
       $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.emergencyStop(); });
 
       /* ---------------- 初始化 ---------------- */
       updatePreview();
       setZoom(1);
-      setMachineStatus("空闲");
+      Backend.connectStatus();
       log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
       log("info", "点击右侧纸面即可直接打字，输入的文字实时按笔画轨迹预览");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
