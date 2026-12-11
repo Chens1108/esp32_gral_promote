@@ -587,7 +587,7 @@
           <div class="stack">
             <button type="button" class="btn primary block" id="btnGenerate">生成 G-code</button>
             <button type="button" class="btn block" id="btnStart">开始书写</button>
-            <div class="hint">生成后自动下载 writing.nc，并可在下方查看、复制或再次下载；「开始书写」待固件下发接口接入。</div>
+            <div class="hint">生成后自动下载 writing.gcode，并可在下方查看、复制或再次下载；「开始书写」待固件下发接口接入。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -1301,7 +1301,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "writing.nc";
+        a.download = "writing.gcode";
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1442,7 +1442,7 @@
           showGcodeViewer(gcode, writtenChars + " 字 · " + strokeCount
             + " 笔 · " + lines.length + " 行");
           drawPreview(layout);
-          log("ok", "G-code 已生成并下载 writing.nc：" + writtenChars + " 字，"
+          log("ok", "G-code 已生成并下载 writing.gcode：" + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
@@ -1488,7 +1488,7 @@
         const text = $("gcodeText").value;
         if (!text) return;
         downloadGcode(text);
-        log("info", "已再次下载 writing.nc（" + (text.split("\n").length - 1) + " 行）");
+        log("info", "已再次下载 writing.gcode（" + (text.split("\n").length - 1) + " 行）");
       });
       $("btnCollapseGcode").addEventListener("click", () => {
         $("gcodeViewer").hidden = true;
