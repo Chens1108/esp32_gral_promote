@@ -422,7 +422,7 @@
       .progress-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 99px; transition: width 0.3s; }
       .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-2); }
       .progress-meta .pct { font-family: var(--mono); }
-      .log-panel { display: flex; flex-direction: column; min-width: 0; background: var(--log-bg); }
+      .log-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--log-bg); }
       .log-head {
         flex: none;
         display: flex; align-items: center; gap: 10px;
@@ -443,7 +443,9 @@
       }
       .log-body {
         flex: 1;
+        min-height: 0;
         overflow-y: auto;
+        overscroll-behavior: contain;
         padding: 8px 12px 10px;
         font-family: var(--mono);
         font-size: 12px;
@@ -451,7 +453,17 @@
         color: var(--log-ink);
         white-space: pre-wrap;
         word-break: break-all;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
       }
+      .log-body::-webkit-scrollbar { width: 8px; }
+      .log-body::-webkit-scrollbar-track { background: transparent; }
+      .log-body::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.22);
+        border-radius: 99px;
+        border: 2px solid var(--log-bg);
+      }
+      .log-body::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.38); }
       .log-body .t { color: var(--log-dim); }
       .log-body .lv-warn { color: #e8a33d; }
       .log-body .lv-err { color: #f06a6a; }
@@ -774,8 +786,12 @@
         if (level && level !== "info") body.className = "lv-" + level;
         body.textContent = message;
         line.append(t, body);
+        // 仅当滚动位置已在底部附近时才自动跟随到底部，
+        // 用户向上滚动查看历史时不强制拉回
+        const nearBottom =
+          logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 48;
         logBody.appendChild(line);
-        logBody.scrollTop = logBody.scrollHeight;
+        if (nearBottom) logBody.scrollTop = logBody.scrollHeight;
       }
       $("btnClearLog").addEventListener("click", () => { logBody.textContent = ""; });
 
