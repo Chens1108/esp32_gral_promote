@@ -73,6 +73,9 @@
         display: flex;
         flex-direction: column;
         height: 100dvh;
+        /* 纸面放大只在预览容器内滚动，整页永不横向溢出 */
+        overflow-x: hidden;
+        overflow-x: clip;
         padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
       }
       button, input, select { font: inherit; color: inherit; }
@@ -371,7 +374,13 @@
         border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
         height: 36px; display: grid; place-items: center; background: var(--panel);
       }
-      .preview-scroll { flex: 1; min-height: 0; overflow: auto; padding: 22px 20px 26px; scrollbar-gutter: stable; }
+      /* 缩放容器：固定在布局内，放大后的纸面只在此容器内滚动平移，
+         不撑破页面、不产生整页横向滚动 */
+      .preview-scroll {
+        flex: 1; min-height: 0; min-width: 0; max-width: 100%;
+        overflow: auto; padding: 22px 20px 26px; scrollbar-gutter: stable;
+        overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+      }
       .paper {
         --zoom: 1;
         position: relative;
@@ -403,6 +412,8 @@
         color: transparent; -webkit-text-fill-color: transparent; caret-color: transparent; outline: none;
         white-space: pre-wrap; word-break: break-all;
         cursor: text; -webkit-tap-highlight-color: transparent;
+        /* 触摸拖动纸面 = 平移预览容器（点按仍可定位打字） */
+        touch-action: pan-x pan-y pinch-zoom;
       }
       .paper-editor:focus { border: 0; outline: none; }
       .paper-editor::selection { background: transparent; }
@@ -546,8 +557,25 @@
         }
         .side { order: 3; overflow: visible; border-right: 0; border-top: 1px solid var(--line); }
         .bottom { order: 4; }
-        .preview-scroll { padding: 16px 12px 20px; overflow: visible; }
+        /* 纵向堆叠的每一块都不超视口宽 */
+        .app > * { min-width: 0; max-width: 100%; }
+        /* 预览容器高度固定：100% 时纸面适配宽度，放大后在容器内
+           触摸拖动/滚动平移，控制区与整页布局纹丝不动 */
+        .preview-scroll {
+          flex: none;
+          height: min(72dvh, 680px);
+          min-height: 320px;
+          padding: 16px 12px 20px;
+        }
         .paper { width: calc(min(540px, 100%) * var(--zoom)); }
+        /* 分页 + 缩放控件在窄屏完整一行可见，提示文字独占一行 */
+        .preview-bar { padding: 8px 10px; gap: 8px; }
+        .preview-bar .paper-hint { flex-basis: 100%; order: 3; }
+        .preview-bar .spacer { display: none; }
+        .page-ctl button { padding: 0 8px; }
+        .page-ctl .page-val { min-width: 84px; }
+        .zoom-ctl .zoom-val { min-width: 50px; }
+        .stats-bar { gap: 6px 14px; padding: 8px 10px; }
         .grid-4 { grid-template-columns: repeat(2, 1fr); }
         .jog-wrap { flex-wrap: wrap; }
       }
@@ -744,7 +772,7 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点击纸面直接打字，回车换行，Ctrl+Enter 分页，拖拽框选可局部调字号/间距/行距</span>
+          <span class="paper-hint">点击纸面直接打字，回车换行，Ctrl+Enter 分页，拖拽框选可局部调字号/间距/行距；放大后拖动纸面平移查看</span>
           <span class="spacer"></span>
           <div class="page-ctl" role="group" aria-label="分页">
             <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
@@ -4769,11 +4797,27 @@
       });
 
       /* ---------------- 预览缩放 ---------------- */
-      function setZoom(z) {
-        state.zoom = clamp(Math.round(z * 4) / 4, 0.5, 2.5);
-        $("paper").style.setProperty("--zoom", String(state.zoom));
+      // 缩放只改纸面在预览容器内的尺寸，容器本身固定在布局里；
+      // 以容器中心（或传入的锚点）为锚：缩放后把锚点下那一点纸面
+      // 滚回原位，放大到 200% 也不跳位、不撑破页面
+      function setZoom(z, anchor) {
+        const next = clamp(Math.round(z * 4) / 4, 0.5, 2.5);
+        if (next === state.zoom) return;
+        const scroll = $("previewScroll");
+        const paper = $("paper");
+        const sRect = scroll.getBoundingClientRect();
+        const before = paper.getBoundingClientRect();
+        const ax = anchor ? anchor.x : sRect.left + sRect.width / 2;
+        const ay = anchor ? anchor.y : sRect.top + sRect.height / 2;
+        const fx = before.width > 0 ? (ax - before.left) / before.width : 0.5;
+        const fy = before.height > 0 ? (ay - before.top) / before.height : 0.5;
+        state.zoom = next;
+        paper.style.setProperty("--zoom", String(state.zoom));
         $("zoomVal").textContent = Math.round(state.zoom * 100) + "%";
-        requestAnimationFrame(() => drawPreview());
+        drawPreview();
+        const after = paper.getBoundingClientRect();
+        scroll.scrollLeft += after.left + fx * after.width - ax;
+        scroll.scrollTop += after.top + fy * after.height - ay;
       }
       $("btnPrevPage").addEventListener("click", () => goToPage(state.currentPage - 1));
       $("btnNextPage").addEventListener("click", () => goToPage(state.currentPage + 1));
