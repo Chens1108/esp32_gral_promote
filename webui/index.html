@@ -3062,6 +3062,12 @@
               }
               body.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + TRAVEL_FEED);
               body.push("G1 Z" + PEN_DOWN_Z + " F600");
+              // 落笔后把笔画起点再以 G1 发一遍：不少 G-code 查看器只记录
+              // G1 的点列、把 G0 当作断笔，起点若只出现在 G0 里，第一段
+              // 就被丢掉（「-」整段消失、「7」只剩斜线、「a/b」只剩圆圈
+              // 没竖线、「t/l」只剩小脚）。重复起点是零长移动，机器无感，
+              // 查看器与实际书写都能画全第一段；单点笔画也能落成一个点。
+              body.push("G1 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + WRITE_FEED);
               for (let i = 1; i < pts.length; i++) {
                 body.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
               }
@@ -3118,6 +3124,9 @@
               + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
             "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
               + "); replace with servo command if hardware uses a servo",
+            "; Stroke start point is repeated as G1 after pen-down, so "
+              + "viewers that only record G1 points do not drop the first "
+              + "segment of each stroke",
             "G21 ; mm",
             "G90 ; absolute",
             "G0 Z" + PEN_UP_Z + " ; pen up",
@@ -3149,6 +3158,8 @@
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
             + f(maxY) + "，原点为纸面左下角）");
+          log("info", "每笔落笔后已重复起点坐标：外部查看器若只记录 G1 点列，"
+            + "也不会丢掉每笔第一段（-、7、a、t、l、b 等单段笔画完整显示）");
           if (skippedUnique.length) {
             log("warn", "以下字符无笔画数据，已跳过占位：" + skippedUnique.join(" "));
           }
