@@ -639,13 +639,16 @@
             生成与书写
           </h2>
           <div class="stack">
-            <button type="button" class="btn primary block" id="btnGenerate">生成 G-code</button>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnGeneratePage">下载当前页</button>
+              <button type="button" class="btn primary" id="btnGenerateAll">下载整个文档</button>
+            </div>
             <button type="button" class="btn block" id="btnStart">开始书写</button>
             <div class="pen-row">
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「生成 G-code」下载 writing.gcode 到本地，并可在下方查看、复制；「开始书写」把 G-code 上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。文字超过一页自动分页，多页 G-code 页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。</div>
+            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -1758,6 +1761,8 @@
         zoom: 1,
         currentPage: 0, // 预览当前页（0 起），一次只显示一页
         lastGcode: null, // 最近一次前端生成的 G-code，设置或文字变更后失效
+        lastGcodeFilename: "writing.gcode", // 最近一次生成对应的下载文件名
+        viewerGcodeFilename: "writing.gcode", // 查看区当前内容对应的下载文件名（再次下载用）
         // 全文默认字号/字间距/行距；有选区时滑杆改的是选区覆盖样式，
         // 不动这里，取消选区后滑杆恢复显示全文值
         globalType: { fontSizePt: 16, letterSpacingMm: 2, lineHeight: 1.6 },
@@ -2927,36 +2932,55 @@
       const TRAVEL_FEED = 3000;
       const WRITE_FEED = 1200;
 
-      function downloadGcode(gcode) {
+      function downloadGcode(gcode, filename) {
         const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "writing.gcode";
+        a.download = filename || "writing.gcode";
         document.body.appendChild(a);
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
 
-      function showGcodeViewer(gcode, meta) {
+      // 查看区与复制跟随最近一次生成的内容；filename 记下这份内容
+      // 对应的下载文件名，「再次下载」按原文件名保存
+      function showGcodeViewer(gcode, meta, filename) {
         const viewer = $("gcodeViewer");
         const text = $("gcodeText");
         text.value = gcode;
         text.scrollTop = 0;
         $("gcodeMeta").textContent = meta;
+        if (filename) state.viewerGcodeFilename = filename;
         viewer.hidden = false;
         viewer.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
 
+      // opts.scope="page" 只生成当前预览页（「下载当前页」），
+      // 缺省 "all" 生成整个文档（「下载整个文档」与「开始书写」）。
       // opts.download=false 时只生成不下载（「开始书写」用）；
       // opts.showViewer=false 时不展开查看区。成功返回 G-code 文本，
-      // 失败（纸面为空/无笔画等）返回 undefined，日志已说明原因。
+      // 失败（当前页为空/纸面为空/无笔画等）返回 undefined，
+      // 日志已说明原因，不生成空文件。
       async function generateGcode(opts) {
         opts = opts || {};
-        const btn = $("btnGenerate");
+        const scopePage = opts.scope === "page";
+        // 当前页以点击那一刻预览所看的页为准，生成途中切页不影响
+        const targetPage = state.currentPage;
+        const btn = $(opts.triggerId
+          || (scopePage ? "btnGeneratePage" : "btnGenerateAll"));
+        const busyBtns = [$("btnGeneratePage"), $("btnGenerateAll"), $("btnStart")];
         const originalText = btn.textContent;
-        btn.disabled = true;
+        for (const b of busyBtns) b.disabled = true;
+        // 本次要写的字：当前页模式只取该页，整文档取全部
+        const pickPlacements = (lay) => scopePage
+          ? lay.placements.filter((p) => p.page === targetPage)
+          : lay.placements;
+        const emptyWarning = () => scopePage
+          ? "当前页（第 " + (targetPage + 1) + " 页）为空，未生成 G-code 文件；"
+            + "请切到有文字的页再下载当前页，或下载整个文档"
+          : "纸面为空，请先点击纸面打字，再生成 G-code";
         try {
           // 先按当前纸面文字与排版设置排版，并等所需笔画数据全部加载完；
           // 等待期间若文字/设置被改动，重新排版再等新字的数据
@@ -2968,9 +2992,9 @@
               log("err", "边距过大，版心无可用空间，无法生成 G-code");
               return;
             }
-            allPlacements = layout.placements;
+            allPlacements = pickPlacements(layout);
             if (!allPlacements.length) {
-              log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
+              log("warn", emptyWarning());
               return;
             }
             const snapshot = $("writeText").value + JSON.stringify(layout.settings)
@@ -2981,9 +3005,9 @@
               + JSON.stringify(state.styleRuns)) break;
             if (attempt === 2) {
               layout = computeLayout();
-              allPlacements = layout.placements;
+              allPlacements = pickPlacements(layout);
               if (!allPlacements.length) {
-                log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
+                log("warn", emptyWarning());
                 return;
               }
               await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
@@ -2993,9 +3017,16 @@
           btn.textContent = "正在生成…";
 
           // 按页逐字逐笔生成主体，同时统计字数/笔画数/书写范围/缺字；
-          // 每页坐标都以该页纸面左下角为原点（strokePointsMm 已换算），
-          // 页与页之间抬笔回原点并 M0 暂停，换纸后继续写下一页
+          // 每页坐标都以该页纸面左下角为原点（strokePointsMm 已换算）。
+          // 整文档页与页之间抬笔回原点并 M0 暂停，换纸后继续写下一页；
+          // 当前页模式只生成这一页，不插 M0
           const contentPages = layout.contentPages;
+          const pagesToWrite = scopePage
+            ? [targetPage]
+            : Array.from({ length: contentPages }, (_, i) => i);
+          const filename = scopePage
+            ? "writing-page" + (targetPage + 1) + ".gcode"
+            : "writing.gcode";
           const f = (v) => v.toFixed(2);
           const body = [];
           let writtenChars = 0;
@@ -3003,8 +3034,8 @@
           const missing = []; // 无笔画数据（含加载失败）被跳过的字符
           const failed = [];  // 其中因加载失败被跳过的字符
           let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
-          for (let page = 0; page < contentPages; page++) {
-            if (page > 0) {
+          for (const page of pagesToWrite) {
+            if (!scopePage && page > 0) {
               body.push("G0 Z" + PEN_UP_Z + " ; pen up");
               body.push("G0 X0 Y0 ; return to origin for paper change");
               body.push("M0 ; pause: change paper, then resume");
@@ -3041,7 +3072,10 @@
           const skippedUnique = [...new Set(missing)];
           const failedUnique = [...new Set(failed)];
           if (!strokeCount) {
-            log("err", "没有可书写的笔画（文字均无笔画数据），未生成 G-code 文件");
+            log("err", (scopePage
+              ? "当前页（第 " + (targetPage + 1) + " 页）"
+              : "")
+              + "没有可书写的笔画（文字均无笔画数据），未生成 G-code 文件");
             if (skippedUnique.length) {
               log("warn", "以下字符无笔画数据，已跳过：" + skippedUnique.join(" "));
             }
@@ -3061,9 +3095,12 @@
           const lines = [
             "; Writing machine G-code",
             "; Generated: " + generatedAt,
-            "; Pages: " + contentPages
-              + (contentPages > 1
-                ? " (M0 pause between pages: change paper, then resume)" : ""),
+            scopePage
+              ? "; 第 " + (targetPage + 1) + " 页 / 共 " + contentPages
+                + " 页（仅当前页）"
+              : "; Pages: " + contentPages
+                + (contentPages > 1
+                  ? " (M0 pause between pages: change paper, then resume)" : ""),
             "; Characters written: " + writtenChars + " of " + allPlacements.length
               + "; Strokes: " + strokeCount,
             skippedUnique.length
@@ -3090,18 +3127,24 @@
           ];
           const gcode = lines.join("\n") + "\n";
           state.lastGcode = gcode;
+          state.lastGcodeFilename = filename;
 
-          if (opts.download !== false) downloadGcode(gcode);
+          if (opts.download !== false) downloadGcode(gcode, filename);
           if (opts.showViewer !== false) {
-            showGcodeViewer(gcode, "共 " + contentPages + " 页 · "
-              + writtenChars + " 字 · " + strokeCount
-              + " 笔 · " + lines.length + " 行");
+            showGcodeViewer(gcode, (scopePage
+                ? "第 " + (targetPage + 1) + " 页 / 共 " + contentPages + " 页"
+                : "共 " + contentPages + " 页")
+              + " · " + writtenChars + " 字 · " + strokeCount
+              + " 笔 · " + lines.length + " 行", filename);
           }
           drawPreview(layout);
           log("ok", (opts.download !== false
-              ? "G-code 已生成并下载 writing.gcode："
+              ? "G-code 已生成并下载 " + filename + "："
               : "G-code 已生成：")
-            + "共 " + contentPages + " 页，" + writtenChars + " 字，"
+            + (scopePage
+              ? "第 " + (targetPage + 1) + " 页 / 共 " + contentPages + " 页，"
+              : "共 " + contentPages + " 页，")
+            + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
@@ -3113,13 +3156,13 @@
             log("warn", "其中笔画数据未能就绪、按缺字处理：" + failedUnique.join(" ")
               + "（内嵌笔画数据解压失败，见上方日志）");
           }
-          if (contentPages > 1) {
+          if (!scopePage && contentPages > 1) {
             log("info", "共 " + contentPages + " 页：页与页之间已插入 M0 暂停"
               + "并抬笔回原点，书写时换好下一张纸后点「继续」写下一页");
           }
           return gcode;
         } finally {
-          btn.disabled = false;
+          for (const b of busyBtns) b.disabled = false;
           btn.textContent = originalText;
         }
       }
@@ -3147,8 +3190,10 @@
       $("btnRedownload").addEventListener("click", () => {
         const text = $("gcodeText").value;
         if (!text) return;
-        downloadGcode(text);
-        log("info", "已再次下载 writing.gcode（" + (text.split("\n").length - 1) + " 行）");
+        // 按查看区这份内容生成时的文件名再次下载（当前页/整文档不混）
+        downloadGcode(text, state.viewerGcodeFilename);
+        log("info", "已再次下载 " + state.viewerGcodeFilename
+          + "（" + (text.split("\n").length - 1) + " 行）");
       });
       $("btnCollapseGcode").addEventListener("click", () => {
         $("gcodeViewer").hidden = true;
@@ -3527,13 +3572,21 @@
         if (label) $("progressLabel").textContent = label;
       }
 
-      $("btnGenerate").addEventListener("click", () => { generateGcode(); });
+      $("btnGeneratePage").addEventListener("click", () => {
+        generateGcode({ scope: "page" });
+      });
+      $("btnGenerateAll").addEventListener("click", () => {
+        generateGcode({ scope: "all" });
+      });
       $("btnStart").addEventListener("click", async () => {
         const btn = $("btnStart");
         if (btn.disabled) return;
-        // 先按当前纸面文字与排版重新生成（不自动下载），再上传
-        // SD 卡并启动书写；上传/启动失败时本地下载兜底
-        const gcode = await generateGcode({ download: false, showViewer: false });
+        // 开始书写始终按整个文档：先按当前纸面文字与排版重新生成
+        // （不自动下载），再上传 SD 卡并启动书写；失败时本地下载兜底
+        const gcode = await generateGcode({
+          scope: "all", download: false, showViewer: false,
+          triggerId: "btnStart",
+        });
         if (!gcode) return;
         btn.disabled = true;
         const originalText = btn.textContent;
@@ -3544,8 +3597,8 @@
             setMachineStatus("书写中");
             setProgress(0, "书写中：writing.gcode");
           } else {
-            downloadGcode(gcode);
-            showGcodeViewer(gcode, "上传/启动失败，已本地下载兜底");
+            downloadGcode(gcode, "writing.gcode");
+            showGcodeViewer(gcode, "上传/启动失败，已本地下载兜底", "writing.gcode");
             log("warn", "已将 writing.gcode 下载到本地，可手动拷入 SD 卡后运行");
           }
         } finally {
