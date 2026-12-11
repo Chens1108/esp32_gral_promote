@@ -1,0 +1,1301 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <title>写字机排版</title>
+    <!-- 字体固定为 Make Me a Hanzi 笔画中线数据（见脚本 FONT_DATA_BASE），不加载在线字体 -->
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #e7eaee;
+        --panel: #fbfcfd;
+        --panel-2: #eef1f5;
+        --ink: #1b2230;
+        --ink-2: #5b6575;
+        --ink-3: #8a93a3;
+        --line: #d4dae2;
+        --line-strong: #b9c2cf;
+        --accent: #1d5fd6;
+        --accent-ink: #ffffff;
+        --accent-soft: #e2ecfd;
+        --ok: #178a4c;
+        --warn: #b26a00;
+        --danger: #c62f2f;
+        --danger-soft: #fbe7e7;
+        --paper: #ffffff;
+        --paper-ink: #232a35;
+        --log-bg: #171c24;
+        --log-ink: #c9d4e3;
+        --log-dim: #728196;
+        --shadow: 0 10px 34px rgba(23, 32, 48, 0.22), 0 2px 6px rgba(23, 32, 48, 0.14);
+        --radius: 10px;
+        --mono: ui-monospace, "SF Mono", Consolas, "Cascadia Mono", monospace;
+        --sans: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #101318;
+          --panel: #1a1f27;
+          --panel-2: #222933;
+          --ink: #e7ecf3;
+          --ink-2: #a4aebe;
+          --ink-3: #74808f;
+          --line: #2c3441;
+          --line-strong: #3d4757;
+          --accent: #4d8bf5;
+          --accent-ink: #0b1526;
+          --accent-soft: #1d2f4d;
+          --ok: #3ecf7d;
+          --warn: #e8a33d;
+          --danger: #f06a6a;
+          --danger-soft: #3d2226;
+          --paper: #f4f2ec;
+          --paper-ink: #232a35;
+          --log-bg: #0b0e13;
+          --log-ink: #c9d4e3;
+          --log-dim: #66738a;
+          --shadow: 0 12px 36px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.4);
+        }
+      }
+
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0;
+        font-family: var(--sans);
+        background: var(--bg);
+        color: var(--ink);
+        font-size: 14px;
+        line-height: 1.45;
+        display: flex;
+        flex-direction: column;
+        height: 100dvh;
+        padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+      }
+      button, input, select { font: inherit; color: inherit; }
+      button { cursor: pointer; }
+      button:disabled { cursor: not-allowed; opacity: 0.45; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+      /* ---------- overall layout ---------- */
+      .app {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: 352px minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) auto;
+        grid-template-areas: "side preview" "log log";
+      }
+
+      /* ---------- sidebar ---------- */
+      .side {
+        grid-area: side;
+        overflow-y: auto;
+        background: var(--panel);
+        border-right: 1px solid var(--line);
+        padding: 14px 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      .section > h2 {
+        margin: 0 0 10px;
+        font-size: 13px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .section > h2 svg { width: 15px; height: 15px; color: var(--accent); flex: none; }
+      .section + .section { border-top: 1px solid var(--line); padding-top: 16px; }
+
+      .field-label { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 5px; }
+      .row { display: flex; gap: 8px; align-items: center; }
+      .row > * { min-width: 0; }
+      .grow { flex: 1; }
+
+      input[type="text"], input[type="number"], textarea {
+        min-height: 36px;
+        width: 100%;
+        padding: 6px 9px;
+        background: var(--panel);
+        border: 1px solid var(--line-strong);
+        border-radius: 7px;
+        font-variant-numeric: tabular-nums;
+      }
+      input[type="text"]:focus, input[type="number"]:focus, textarea:focus {
+        border-color: var(--accent);
+        outline: 2px solid var(--accent-soft);
+      }
+      .mono { font-family: var(--mono); }
+      textarea { resize: vertical; line-height: 1.6; min-height: 96px; }
+      .hint { margin-top: 5px; font-size: 12px; color: var(--ink-2); }
+      .font-fixed {
+        border: 1px solid var(--line); background: var(--panel-2);
+        border-radius: 8px; padding: 9px 11px; font-weight: 600;
+      }
+      .font-fixed span { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; color: var(--ink-2); }
+
+      .btn {
+        min-height: 36px;
+        padding: 6px 14px;
+        border-radius: 7px;
+        border: 1px solid var(--line-strong);
+        background: var(--panel-2);
+        font-weight: 550;
+        white-space: nowrap;
+      }
+      .btn:hover:not(:disabled) { border-color: var(--ink-3); }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+      .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+      .btn.danger { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
+      .btn.block { width: 100%; min-height: 40px; }
+
+      /* segmented control */
+      .seg {
+        display: flex;
+        background: var(--panel-2);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 3px;
+        gap: 3px;
+      }
+      .seg button {
+        flex: 1;
+        min-height: 32px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--ink-2);
+        font-weight: 550;
+        padding: 4px 6px;
+      }
+      .seg button[aria-pressed="true"] {
+        background: var(--panel);
+        color: var(--ink);
+        box-shadow: 0 1px 3px rgba(20, 28, 42, 0.18);
+      }
+
+      /* upload */
+      .dropzone {
+        border: 1.5px dashed var(--line-strong);
+        border-radius: var(--radius);
+        padding: 20px 14px;
+        text-align: center;
+        color: var(--ink-2);
+        background: var(--panel-2);
+        transition: border-color 0.15s, background 0.15s;
+        cursor: pointer;
+        width: 100%;
+        min-height: 96px;
+      }
+      .dropzone:hover, .dropzone.dragging { border-color: var(--accent); background: var(--accent-soft); }
+      .dropzone svg { width: 26px; height: 26px; color: var(--ink-3); margin-bottom: 6px; }
+      .dropzone .dz-main { font-weight: 600; color: var(--ink); }
+      .dropzone .dz-sub { font-size: 12px; margin-top: 2px; }
+      .file-chip {
+        display: none;
+        align-items: center;
+        gap: 10px;
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        padding: 10px 12px;
+        background: var(--panel-2);
+      }
+      .file-chip.show { display: flex; }
+      .file-chip .file-ext {
+        flex: none;
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 700;
+        padding: 5px 6px;
+        border-radius: 5px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        text-transform: uppercase;
+      }
+      .file-chip .file-meta { flex: 1; min-width: 0; }
+      .file-chip .file-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .file-chip .file-size { font-size: 12px; color: var(--ink-2); }
+      .icon-btn {
+        flex: none;
+        width: 36px; height: 36px;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        display: grid; place-items: center;
+        color: var(--ink-2);
+      }
+      .icon-btn svg { width: 16px; height: 16px; }
+
+      /* settings grids */
+      .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+      .unit-input { position: relative; }
+      .unit-input input { padding-right: 30px; }
+      .unit-input .unit {
+        position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+        font-size: 11px; color: var(--ink-3); pointer-events: none;
+      }
+      .slider-row { display: flex; align-items: center; gap: 10px; }
+      .slider-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); height: 36px; margin: 0; }
+      .slider-val {
+        flex: none; width: 64px; text-align: right;
+        font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums;
+      }
+      .stack { display: flex; flex-direction: column; gap: 12px; }
+      [hidden] { display: none !important; }
+
+      /* status dot */
+      .status-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink-3); flex: none; }
+      .dot.on { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+      .dot.busy { background: var(--warn); }
+
+      /* manual control */
+      .jog-wrap { display: flex; gap: 14px; align-items: center; }
+      .jog-pad {
+        display: grid;
+        grid-template-columns: repeat(3, 46px);
+        grid-template-rows: repeat(3, 46px);
+        gap: 5px;
+        flex: none;
+      }
+      .jog-pad button {
+        border: 1px solid var(--line-strong);
+        background: var(--panel-2);
+        border-radius: 8px;
+        font-family: var(--mono);
+        font-size: 13px;
+        font-weight: 600;
+        display: grid; place-items: center;
+        padding: 0;
+      }
+      .jog-pad button:hover { border-color: var(--accent); color: var(--accent); }
+      .jog-pad button:active { background: var(--accent-soft); }
+      .jog-pad .home-btn { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+      .jog-pad .spacer { visibility: hidden; }
+      .jog-side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+      .pen-row { display: flex; gap: 8px; }
+      .pen-row .btn { flex: 1; }
+
+      /* ---------- preview ---------- */
+      .preview {
+        grid-area: preview;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        background:
+          radial-gradient(circle, var(--line-strong) 1px, transparent 1px) 0 0 / 22px 22px,
+          var(--bg);
+      }
+      .preview-bar {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 14px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+        flex-wrap: wrap;
+      }
+      .preview-bar .paper-info { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+      .preview-bar .spacer { flex: 1; }
+      .zoom-ctl { display: flex; align-items: center; gap: 2px; }
+      .zoom-ctl button {
+        width: 36px; height: 36px;
+        border: 1px solid var(--line);
+        background: var(--panel-2);
+        font-size: 16px;
+        display: grid; place-items: center;
+      }
+      .zoom-ctl button:first-child { border-radius: 7px 0 0 7px; }
+      .zoom-ctl button:last-child { border-radius: 0 7px 7px 0; }
+      .zoom-ctl .zoom-val {
+        min-width: 58px; text-align: center; font-family: var(--mono); font-size: 12.5px;
+        border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+        height: 36px; display: grid; place-items: center; background: var(--panel);
+      }
+      .preview-scroll { flex: 1; overflow: auto; padding: 30px 20px 36px; }
+      .paper {
+        --zoom: 1;
+        position: relative;
+        width: calc(min(540px, 100%) * var(--zoom));
+        margin: 0 auto;
+        background: var(--paper);
+        color: var(--paper-ink);
+        box-shadow: var(--shadow);
+        container-type: inline-size;
+      }
+      .margin-box {
+        position: absolute;
+        pointer-events: none;
+        border: 1px dashed rgba(29, 95, 214, 0.55);
+        overflow: hidden;
+      }
+      .margin-box.invalid { border-color: var(--danger); }
+      .stroke-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+      .paper-corner {
+        position: absolute;
+        font-family: var(--mono);
+        font-size: 10px;
+        color: #9aa3b0;
+      }
+      .stats-bar {
+        flex: none;
+        display: flex;
+        gap: 18px;
+        flex-wrap: wrap;
+        padding: 8px 14px;
+        background: var(--panel);
+        border-top: 1px solid var(--line);
+        font-size: 12.5px;
+        color: var(--ink-2);
+      }
+      .stats-bar b { color: var(--ink); font-family: var(--mono); font-weight: 600; }
+      .stats-bar .warn-text { color: var(--danger); font-weight: 600; }
+
+      /* ---------- bottom status + log ---------- */
+      .bottom {
+        grid-area: log;
+        display: grid;
+        grid-template-columns: 352px minmax(0, 1fr);
+        border-top: 1px solid var(--line);
+        background: var(--panel);
+        height: 176px;
+      }
+      .task-status {
+        padding: 12px 16px;
+        border-right: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        overflow: hidden;
+      }
+      .task-status h2 { margin: 0; font-size: 13px; font-weight: 650; letter-spacing: 0.04em; }
+      .progress-track {
+        height: 8px;
+        border-radius: 99px;
+        background: var(--panel-2);
+        border: 1px solid var(--line);
+        overflow: hidden;
+      }
+      .progress-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 99px; transition: width 0.3s; }
+      .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-2); }
+      .progress-meta .pct { font-family: var(--mono); }
+      .log-panel { display: flex; flex-direction: column; min-width: 0; background: var(--log-bg); }
+      .log-head {
+        flex: none;
+        display: flex; align-items: center; gap: 10px;
+        padding: 5px 12px;
+        color: var(--log-dim);
+        font-size: 12px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .log-head .spacer { flex: 1; }
+      .log-head button {
+        min-height: 32px;
+        padding: 2px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: transparent;
+        color: var(--log-ink);
+        font-size: 12px;
+      }
+      .log-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 8px 12px 10px;
+        font-family: var(--mono);
+        font-size: 12px;
+        line-height: 1.65;
+        color: var(--log-ink);
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      .log-body .t { color: var(--log-dim); }
+      .log-body .lv-warn { color: #e8a33d; }
+      .log-body .lv-err { color: #f06a6a; }
+      .log-body .lv-ok { color: #3ecf7d; }
+
+      /* ---------- mobile ---------- */
+      @media (max-width: 880px) {
+        body { height: auto; min-height: 100dvh; }
+        .app {
+          display: flex;
+          flex-direction: column;
+        }
+        .preview { order: 1; }
+        .side { order: 2; overflow: visible; border-right: 0; border-top: 1px solid var(--line); }
+        .bottom { order: 3; grid-template-columns: 1fr; height: auto; }
+        .preview-scroll { padding: 18px 12px 22px; overflow: visible; }
+        .paper { width: calc(min(540px, 100%) * var(--zoom)); }
+        .task-status { border-right: 0; border-bottom: 1px solid var(--line); }
+        .log-body { height: 190px; flex: none; }
+        .grid-4 { grid-template-columns: repeat(2, 1fr); }
+        .jog-wrap { flex-wrap: wrap; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <!-- ================= 左侧控制面板 ================= -->
+      <aside class="side">
+        <!-- 书写文字 -->
+        <section class="section" aria-labelledby="h-text">
+          <h2 id="h-text">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            书写文字
+          </h2>
+          <label class="field-label" for="writeText">要书写的内容（回车换行，超出自动折行）</label>
+          <textarea id="writeText" rows="5" spellcheck="false">老老鼠大将军
+春眠不觉晓
+处处闻啼鸟</textarea>
+          <div class="hint">直接打字即可书写，无需上传文档；输入后右侧纸面实时按笔画中线轨迹预览，红点为每笔落笔点。</div>
+        </section>
+
+        <!-- 文件上传 -->
+        <section class="section" aria-labelledby="h-upload">
+          <h2 id="h-upload">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            文档（可选）
+          </h2>
+          <button type="button" class="dropzone" id="dropzone">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+            <div class="dz-main">拖拽文件到这里，或点击选择</div>
+            <div class="dz-sub">支持 .doc / .docx / .pdf</div>
+          </button>
+          <input type="file" id="fileInput" accept=".doc,.docx,.pdf" hidden />
+          <div class="file-chip" id="fileChip">
+            <span class="file-ext" id="fileExt">PDF</span>
+            <div class="file-meta">
+              <div class="file-name" id="fileName">—</div>
+              <div class="file-size" id="fileSize">—</div>
+            </div>
+            <button type="button" class="icon-btn" id="fileRemove" aria-label="移除文件">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </section>
+
+        <!-- 排版设置 -->
+        <section class="section" aria-labelledby="h-layout">
+          <h2 id="h-layout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+            排版设置
+          </h2>
+          <div class="stack">
+            <div>
+              <span class="field-label" id="lbl-paper">纸张大小</span>
+              <div class="seg" role="group" aria-labelledby="lbl-paper" id="paperSeg">
+                <button type="button" data-paper="A4" aria-pressed="true">A4</button>
+                <button type="button" data-paper="B5" aria-pressed="false">B5</button>
+                <button type="button" data-paper="A5" aria-pressed="false">A5</button>
+                <button type="button" data-paper="custom" aria-pressed="false">自定义</button>
+              </div>
+            </div>
+            <div class="grid-2" id="customSize" hidden>
+              <div>
+                <label class="field-label" for="customW">宽度</label>
+                <div class="unit-input"><input type="number" id="customW" value="210" min="50" max="600" step="1" /><span class="unit">mm</span></div>
+              </div>
+              <div>
+                <label class="field-label" for="customH">高度</label>
+                <div class="unit-input"><input type="number" id="customH" value="297" min="50" max="600" step="1" /><span class="unit">mm</span></div>
+              </div>
+            </div>
+            <div>
+              <span class="field-label" id="lbl-orient">方向</span>
+              <div class="seg" role="group" aria-labelledby="lbl-orient" id="orientSeg">
+                <button type="button" data-orient="portrait" aria-pressed="true">纵向</button>
+                <button type="button" data-orient="landscape" aria-pressed="false">横向</button>
+              </div>
+            </div>
+            <div>
+              <span class="field-label">页边距（上 / 右 / 下 / 左）</span>
+              <div class="grid-4">
+                <div class="unit-input"><input type="number" id="marginTop" value="25" min="0" max="100" step="1" aria-label="上边距 mm" /><span class="unit">mm</span></div>
+                <div class="unit-input"><input type="number" id="marginRight" value="20" min="0" max="100" step="1" aria-label="右边距 mm" /><span class="unit">mm</span></div>
+                <div class="unit-input"><input type="number" id="marginBottom" value="25" min="0" max="100" step="1" aria-label="下边距 mm" /><span class="unit">mm</span></div>
+                <div class="unit-input"><input type="number" id="marginLeft" value="20" min="0" max="100" step="1" aria-label="左边距 mm" /><span class="unit">mm</span></div>
+              </div>
+            </div>
+            <div>
+              <div class="font-fixed">字体：标准楷体笔画（Make Me a Hanzi）<span>笔画中线数据，预览轨迹即实际书写轨迹</span></div>
+            </div>
+            <div>
+              <label class="field-label" for="fontSize">字号</label>
+              <div class="slider-row">
+                <input type="range" id="fontSize" min="9" max="36" step="0.5" value="16" />
+                <span class="slider-val" id="fontSizeVal">16 pt</span>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="lineHeight">行距（倍）</label>
+              <div class="slider-row">
+                <input type="range" id="lineHeight" min="1" max="2.5" step="0.05" value="1.6" />
+                <span class="slider-val" id="lineHeightVal">1.60</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 生成与书写：页面由 ESP32 本机提供，无需填写地址连接 -->
+        <section class="section" aria-labelledby="h-machine">
+          <h2 id="h-machine">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4Z"/></svg>
+            生成与书写
+          </h2>
+          <div class="stack">
+            <button type="button" class="btn primary block" id="btnGenerate">生成 G-code</button>
+            <button type="button" class="btn block" id="btnStart">开始书写</button>
+            <div class="hint">生成后自动下载 writing.nc；「开始书写」待固件下发接口接入。</div>
+          </div>
+        </section>
+
+        <!-- 手动控制 -->
+        <section class="section" aria-labelledby="h-manual">
+          <h2 id="h-manual">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            手动控制
+          </h2>
+          <div class="stack">
+            <div class="jog-wrap">
+              <div class="jog-pad" role="group" aria-label="X/Y 点动">
+                <span class="spacer"></span>
+                <button type="button" data-jog="Y+" aria-label="Y 轴正向点动">Y+</button>
+                <span class="spacer"></span>
+                <button type="button" data-jog="X-" aria-label="X 轴负向点动">X−</button>
+                <button type="button" class="home-btn" id="btnHome" aria-label="回零" title="回零">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                </button>
+                <button type="button" data-jog="X+" aria-label="X 轴正向点动">X+</button>
+                <span class="spacer"></span>
+                <button type="button" data-jog="Y-" aria-label="Y 轴负向点动">Y−</button>
+                <span class="spacer"></span>
+              </div>
+              <div class="jog-side">
+                <div>
+                  <span class="field-label" id="lbl-step">点动步长</span>
+                  <div class="seg" role="group" aria-labelledby="lbl-step" id="stepSeg">
+                    <button type="button" data-step="0.1" aria-pressed="false">0.1</button>
+                    <button type="button" data-step="1" aria-pressed="true">1</button>
+                    <button type="button" data-step="10" aria-pressed="false">10</button>
+                    <button type="button" data-step="50" aria-pressed="false">50</button>
+                  </div>
+                  <div class="field-label" style="margin-top: 4px">单位 mm</div>
+                </div>
+                <div class="status-line">
+                  <span class="dot" id="penDot"></span>
+                  <span id="penText">笔状态：未知</span>
+                </div>
+              </div>
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnPenUp">抬笔</button>
+              <button type="button" class="btn" id="btnPenDown">落笔</button>
+            </div>
+            <button type="button" class="btn danger block" id="btnStop">急停</button>
+          </div>
+        </section>
+      </aside>
+
+      <!-- ================= 右侧纸面预览 ================= -->
+      <main class="preview" aria-label="排版预览">
+        <div class="preview-bar">
+          <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
+          <span class="spacer"></span>
+          <div class="zoom-ctl" role="group" aria-label="预览缩放">
+            <button type="button" id="zoomOut" aria-label="缩小预览">−</button>
+            <span class="zoom-val" id="zoomVal">100%</span>
+            <button type="button" id="zoomIn" aria-label="放大预览">+</button>
+          </div>
+        </div>
+        <div class="preview-scroll" id="previewScroll">
+          <div class="paper" id="paper">
+            <canvas class="stroke-canvas" id="strokeCanvas" aria-label="笔画轨迹预览"></canvas>
+            <div class="margin-box" id="marginBox"></div>
+            <span class="paper-corner" id="paperCorner" style="right: 8px; bottom: 6px">210 × 297 mm</span>
+          </div>
+        </div>
+        <div class="stats-bar" id="statsBar">
+          <span>字体 <b>标准楷体笔画</b></span>
+          <span>书写 <b id="statWrite">—</b></span>
+          <span>版心 <b id="statArea">—</b></span>
+          <span>每行约 <b id="statChars">—</b> 字</span>
+          <span>每页约 <b id="statLines">—</b> 行</span>
+          <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
+          <span class="warn-text" id="statOverflow" hidden>文字超过一页，仅预览与生成第一页</span>
+        </div>
+      </main>
+
+      <!-- ================= 底部状态 + 日志 ================= -->
+      <footer class="bottom">
+        <div class="task-status">
+          <h2>任务状态</h2>
+          <div class="status-line">
+            <span class="dot on" id="machineDot"></span>
+            <span id="machineText">机器状态：空闲</span>
+          </div>
+          <div>
+            <div class="progress-track" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
+              <div class="progress-fill" id="progressFill"></div>
+            </div>
+            <div class="progress-meta" style="margin-top: 5px">
+              <span id="progressLabel">无正在执行的任务</span>
+              <span class="pct" id="progressPct">0%</span>
+            </div>
+          </div>
+        </div>
+        <div class="log-panel">
+          <div class="log-head">
+            <span>日志</span>
+            <span class="spacer"></span>
+            <button type="button" id="btnClearLog">清空</button>
+          </div>
+          <div class="log-body" id="logBody" aria-live="polite"></div>
+        </div>
+      </footer>
+    </div>
+
+    <script>
+      "use strict";
+
+      /* ================================================================
+         后端接口占位层（Backend）
+         ----------------------------------------------------------------
+         G-code 已由前端按笔画中线数据本地生成（见 generateGcode）；
+         需要写字机配合的操作集中在这里，目前只往日志区打印
+         「后端未实现」，不发任何网络请求。接固件时逐个替换函数体：
+           - uploadFile → 文档解析（提取文本填入「书写文字」）
+           - sendJob / jog / penUp … → 对接本机 ESP32 固件
+             （页面嵌入 ESP32，由写字机自己提供，无需填写 IP 连接）
+         每个函数约定返回 Promise<{ ok: boolean, ... }>。
+         ================================================================ */
+      const Backend = {
+        // TODO: 上传文档到排版服务，返回解析出的文本段落
+        uploadFile(file) {
+          log("warn", "后端未实现：uploadFile(" + file.name + ")");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 开始书写已生成的 G-code，并回报机器状态与进度
+        //       （空闲 / 书写中 / 暂停，更新底部状态区与进度条）
+        sendJob(gcode) {
+          const lines = gcode ? gcode.split("\n").length - 1 : 0;
+          log("warn", "后端未实现：sendJob()，已生成的 " + lines + " 行 G-code 待固件下发接口接入");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 回零（发送 $H）
+        home() {
+          log("warn", "后端未实现：home()");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 点动，axis 为 "X"/"Y"，distanceMm 带符号
+        jog(axis, distanceMm) {
+          log("warn", "后端未实现：jog(" + axis + ", " + distanceMm + "mm)");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 抬笔（舵机角度 / Z 轴，具体取决于硬件方案）
+        penUp() {
+          log("warn", "后端未实现：penUp()");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 落笔
+        penDown() {
+          log("warn", "后端未实现：penDown()");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+        // TODO: 急停（发送复位 / 0x18）
+        emergencyStop() {
+          log("warn", "后端未实现：emergencyStop()");
+          return Promise.resolve({ ok: false, reason: "not-implemented" });
+        },
+      };
+
+      /* ---------------- 工具 ---------------- */
+      const $ = (id) => document.getElementById(id);
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+      const logBody = $("logBody");
+      function log(level, message) {
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const time = pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+        const line = document.createElement("div");
+        const t = document.createElement("span");
+        t.className = "t";
+        t.textContent = "[" + time + "] ";
+        const body = document.createElement("span");
+        if (level && level !== "info") body.className = "lv-" + level;
+        body.textContent = message;
+        line.append(t, body);
+        logBody.appendChild(line);
+        logBody.scrollTop = logBody.scrollHeight;
+      }
+      $("btnClearLog").addEventListener("click", () => { logBody.textContent = ""; });
+
+      /* ---------------- 排版设置与预览 ---------------- */
+      const PAPER_SIZES = {
+        A4: { w: 210, h: 297 },
+        B5: { w: 176, h: 250 },
+        A5: { w: 148, h: 210 },
+      };
+      const state = {
+        paper: "A4",
+        orientation: "portrait",
+        step: 1,
+        file: null,
+        zoom: 1,
+        lastGcode: null, // 最近一次前端生成的 G-code，设置或文字变更后失效
+      };
+
+      function num(id, fallback) {
+        const v = parseFloat($(id).value);
+        return Number.isFinite(v) ? v : fallback;
+      }
+
+      // 汇总当前全部排版设置（生成 G-code 时传给后端）
+      function getSettings() {
+        let size;
+        if (state.paper === "custom") {
+          size = { w: clamp(num("customW", 210), 50, 600), h: clamp(num("customH", 297), 50, 600) };
+        } else {
+          size = { ...PAPER_SIZES[state.paper] };
+        }
+        if (state.orientation === "landscape") size = { w: size.h, h: size.w };
+        return {
+          paper: state.paper,
+          orientation: state.orientation,
+          paperWidthMm: size.w,
+          paperHeightMm: size.h,
+          marginsMm: {
+            top: clamp(num("marginTop", 25), 0, 100),
+            right: clamp(num("marginRight", 20), 0, 100),
+            bottom: clamp(num("marginBottom", 25), 0, 100),
+            left: clamp(num("marginLeft", 20), 0, 100),
+          },
+          fontName: "标准楷体笔画（Make Me a Hanzi）",
+          fontSizePt: num("fontSize", 16),
+          lineHeight: num("lineHeight", 1.6),
+          fileName: state.file ? state.file.name : null,
+        };
+      }
+
+      function updatePreview() {
+        const s = getSettings();
+        const W = s.paperWidthMm, H = s.paperHeightMm, m = s.marginsMm;
+        const paper = $("paper");
+        paper.style.aspectRatio = W + " / " + H;
+
+        // 版心框：按边距占纸张的比例定位
+        const box = $("marginBox");
+        box.style.left = (m.left / W) * 100 + "%";
+        box.style.right = (m.right / W) * 100 + "%";
+        box.style.top = (m.top / H) * 100 + "%";
+        box.style.bottom = (m.bottom / H) * 100 + "%";
+
+        const usableW = W - m.left - m.right;
+        const usableH = H - m.top - m.bottom;
+        const valid = usableW > 5 && usableH > 5;
+        box.classList.toggle("invalid", !valid);
+        $("statWarn").hidden = valid;
+
+        const fontMm = s.fontSizePt * 0.3528;
+
+        // 估算：全角字宽 ≈ 字号高度；行高 = 字号 × 行距
+        const charsPerLine = valid ? Math.max(1, Math.floor(usableW / fontMm)) : 0;
+        const linesPerPage = valid ? Math.max(1, Math.floor(usableH / (fontMm * s.lineHeight))) : 0;
+        $("statArea").textContent = valid
+          ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—";
+        $("statChars").textContent = valid ? String(charsPerLine) : "—";
+        $("statLines").textContent = valid ? String(linesPerPage) : "—";
+
+        const name = state.paper === "custom" ? "自定义" : state.paper;
+        $("paperInfo").textContent = name + " · " + W + " × " + H + " mm" +
+          (state.orientation === "landscape" ? " · 横向" : "");
+        $("paperCorner").textContent = W + " × " + H + " mm";
+        $("fontSizeVal").textContent = s.fontSizePt + " pt";
+        $("lineHeightVal").textContent = s.lineHeight.toFixed(2);
+
+        const layout = computeLayout();
+        $("statOverflow").hidden = !(valid && layout.totalLines > layout.linesPerPage);
+        state.lastGcode = null; // 设置变更后旧 G-code 不再对应当前版面
+        drawPreview(layout);
+      }
+
+      function bindSeg(id, attr, onPick) {
+        const seg = $(id);
+        seg.addEventListener("click", (e) => {
+          const btn = e.target.closest("button[data-" + attr + "]");
+          if (!btn) return;
+          seg.querySelectorAll("button").forEach((b) =>
+            b.setAttribute("aria-pressed", String(b === btn)));
+          onPick(btn.dataset[attr]);
+        });
+      }
+
+      bindSeg("paperSeg", "paper", (v) => {
+        state.paper = v;
+        $("customSize").hidden = v !== "custom";
+        updatePreview();
+        log("info", "纸张切换为 " + (v === "custom" ? "自定义" : v));
+      });
+      bindSeg("orientSeg", "orient", (v) => { state.orientation = v; updatePreview(); });
+      bindSeg("stepSeg", "step", (v) => { state.step = parseFloat(v); });
+
+      ["customW", "customH", "marginTop", "marginRight", "marginBottom", "marginLeft",
+       "fontSize", "lineHeight"].forEach((id) => {
+        $(id).addEventListener("input", updatePreview);
+      });
+
+      /* ================================================================
+         笔画中线数据（Make Me a Hanzi，Arphic Public License）
+         ----------------------------------------------------------------
+         FONT_DATA_BASE 为笔画数据根路径，单字文件名为「字.json」，
+         内容含 medians 字段（每笔一条中线点列）。
+         当前默认从 CDN 按字加载 hanzi-writer-data 的单字 JSON；
+         嵌入 ESP32 后改为从 SD 卡路径加载，例如：
+           const FONT_DATA_BASE = "/fontdata/";
+         全字集数据文件 medians.json 已随仓库提供，后续写入 SD 卡，
+         由固件按字提供同名 JSON（或预先拆成单字文件放入 /fontdata/）。
+         medians 坐标：1024 网格，y 向上，基线偏移约 124
+         （y ∈ [-124, 900]，字形恰好填满一个字号方格）。
+         ================================================================ */
+      const FONT_DATA_BASE = "https://cdn.jsdelivr.net/npm/hanzi-writer-data@2.0.1/";
+      const GLYPH_GRID = 1024;
+      const GLYPH_Y_OFFSET = 124;
+      const strokeCache = new Map();   // 字 -> medians | null（null = 无数据）
+      const strokePending = new Map(); // 字 -> Promise
+      const reportedMissing = new Set();
+
+      function loadCharStrokes(ch) {
+        // 缓存值：medians 数组 = 已加载；null = 数据源无此字（404）；
+        // false = 加载失败（网络等），下次刷新/生成时重试
+        if (strokeCache.has(ch) && strokeCache.get(ch) !== false) {
+          return Promise.resolve(strokeCache.get(ch));
+        }
+        if (strokePending.has(ch)) return strokePending.get(ch);
+        const p = fetch(FONT_DATA_BASE + encodeURIComponent(ch) + ".json")
+          .then((r) => {
+            if (!r.ok) {
+              const err = new Error("HTTP " + r.status);
+              err.status = r.status;
+              throw err;
+            }
+            return r.json();
+          })
+          .then((data) => {
+            const medians = data && Array.isArray(data.medians) ? data.medians : null;
+            if (!medians) throw new Error("数据缺少 medians 字段");
+            strokeCache.set(ch, medians);
+            return medians;
+          })
+          .catch((err) => {
+            strokeCache.set(ch, err.status === 404 ? null : false);
+            if (!reportedMissing.has(ch)) {
+              reportedMissing.add(ch);
+              log("warn", "笔画数据加载失败，跳过占位：「" + ch + "」（" + err.message + "）");
+            }
+            return null;
+          })
+          .finally(() => strokePending.delete(ch));
+        strokePending.set(ch, p);
+        return p;
+      }
+
+      function uniqueTextChars(text) {
+        return [...new Set(Array.from(text).filter((c) => !/\s/.test(c)))];
+      }
+      function ensureStrokes(text) {
+        return Promise.all(uniqueTextChars(text).map(loadCharStrokes));
+      }
+
+      /* ---------------- 排版计算（预览与 G-code 共用） ---------------- */
+      // 全角字占一个字号宽，半角（字母/数字/英文标点）占半个
+      function charAdvanceFactor(ch) {
+        return ch.codePointAt(0) > 0x2e7f ? 1 : 0.5;
+      }
+
+      function computeLayout() {
+        const s = getSettings();
+        const fontMm = s.fontSizePt * 0.3528;
+        const lineMm = fontMm * s.lineHeight;
+        const usableW = s.paperWidthMm - s.marginsMm.left - s.marginsMm.right;
+        const usableH = s.paperHeightMm - s.marginsMm.top - s.marginsMm.bottom;
+        const linesPerPage = usableH > 5 && lineMm > 0
+          ? Math.max(1, Math.floor(usableH / lineMm)) : 0;
+        const placements = [];
+        let line = 0;
+        let x = 0;
+        for (const ch of Array.from($("writeText").value)) {
+          if (ch === "\r") continue;
+          if (ch === "\n") { line += 1; x = 0; continue; }
+          if (ch === " " || ch === "\t" || ch === "　") {
+            x += ch === " " ? fontMm * 0.5 : fontMm;
+            if (usableW > 0 && x > usableW) { line += 1; x = 0; }
+            continue;
+          }
+          const w = fontMm * charAdvanceFactor(ch);
+          if (usableW > 0 && x > 0 && x + w > usableW + 0.001) { line += 1; x = 0; }
+          placements.push({
+            ch,
+            line,
+            page: linesPerPage ? Math.floor(line / linesPerPage) : 0,
+            cellLeft: s.marginsMm.left + x, // mm，距纸张左边缘
+            // 字形在行高内垂直居中；cellTop 为距纸张上边缘的 mm
+            cellTop: s.marginsMm.top + (line % Math.max(1, linesPerPage)) * lineMm
+              + (lineMm - fontMm) / 2,
+            cellW: w,
+            fontMm,
+          });
+          x += w;
+        }
+        return {
+          settings: s, fontMm, lineMm, usableW, usableH, linesPerPage,
+          placements,
+          totalLines: placements.length ? line + 1 : 0,
+        };
+      }
+
+      // 一笔中线点列 -> 纸面 mm 坐标：x 距左边缘，yTop 距上边缘（预览），
+      // y 距下边缘（G-code，GRBL 常规原点在左下）
+      function strokePointsMm(placement, stroke, paperHeightMm) {
+        return stroke.map((pt) => {
+          const x = placement.cellLeft + (pt[0] / GLYPH_GRID) * placement.fontMm;
+          const yTop = placement.cellTop
+            + (1 - (pt[1] + GLYPH_Y_OFFSET) / GLYPH_GRID) * placement.fontMm;
+          return { x, yTop, y: paperHeightMm - yTop };
+        });
+      }
+
+      /* ---------------- 轨迹预览（canvas） ---------------- */
+      function drawPreview(layout) {
+        const canvas = $("strokeCanvas");
+        const paper = $("paper");
+        if (!canvas || !paper) return;
+        layout = layout || computeLayout();
+        const s = layout.settings;
+        const rect = paper.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const wPx = Math.round(rect.width * dpr);
+        const hPx = Math.round(rect.height * dpr);
+        if (canvas.width !== wPx || canvas.height !== hPx) {
+          canvas.width = wPx;
+          canvas.height = hPx;
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, wPx, hPx);
+        const scale = wPx / s.paperWidthMm; // px per mm
+
+        // 行线（版心内每行底部）
+        if (layout.usableW > 5 && layout.usableH > 5) {
+          ctx.strokeStyle = "rgba(29, 95, 214, 0.14)";
+          ctx.lineWidth = Math.max(1, dpr * 0.6);
+          ctx.beginPath();
+          for (let i = 0; i < layout.linesPerPage; i++) {
+            const y = (s.marginsMm.top + (i + 1) * layout.lineMm) * scale;
+            ctx.moveTo(s.marginsMm.left * scale, y);
+            ctx.lineTo((s.paperWidthMm - s.marginsMm.right) * scale, y);
+          }
+          ctx.stroke();
+        }
+
+        const pagePlacements = layout.placements.filter((p) => p.page === 0);
+        if (!pagePlacements.length) {
+          ctx.fillStyle = "#9aa3b0";
+          ctx.font = Math.max(12, 4.2 * scale) + "px " + getComputedStyle(document.body).fontFamily;
+          ctx.textAlign = "center";
+          ctx.fillText("在左侧「书写文字」中输入要写的内容",
+            wPx / 2, (s.marginsMm.top + layout.lineMm) * scale);
+          $("statWrite").textContent = "0 字 · 0 笔";
+          return;
+        }
+
+        let writtenChars = 0;
+        let strokeCount = 0;
+        let loading = 0;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        for (const p of pagePlacements) {
+          const medians = strokeCache.get(p.ch);
+          if (medians === undefined) { loading += 1; continue; }
+          if (!medians) {
+            // 无笔画数据：虚线占位框 + 灰字，位置与生成时跳过的位置一致
+            ctx.save();
+            ctx.strokeStyle = "rgba(198, 47, 47, 0.45)";
+            ctx.setLineDash([4 * dpr, 3 * dpr]);
+            ctx.lineWidth = Math.max(1, dpr * 0.7);
+            ctx.strokeRect(p.cellLeft * scale, p.cellTop * scale,
+              p.cellW * scale, p.fontMm * scale);
+            ctx.setLineDash([]);
+            ctx.fillStyle = "rgba(120, 128, 140, 0.8)";
+            ctx.font = (p.fontMm * 0.72 * scale) + "px sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(p.ch, (p.cellLeft + p.cellW / 2) * scale,
+              (p.cellTop + p.fontMm / 2) * scale);
+            ctx.restore();
+            continue;
+          }
+          writtenChars += 1;
+          for (const stroke of medians) {
+            const pts = strokePointsMm(p, stroke, s.paperHeightMm);
+            if (!pts.length) continue;
+            strokeCount += 1;
+            ctx.strokeStyle = "#232a35";
+            ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x * scale, pts[0].yTop * scale);
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(pts[i].x * scale, pts[i].yTop * scale);
+            }
+            if (pts.length === 1) ctx.lineTo(pts[0].x * scale + 0.01, pts[0].yTop * scale);
+            ctx.stroke();
+            // 落笔点标记
+            ctx.fillStyle = "rgba(198, 47, 47, 0.85)";
+            ctx.beginPath();
+            ctx.arc(pts[0].x * scale, pts[0].yTop * scale,
+              Math.max(1.4 * dpr, 0.3 * scale), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        $("statWrite").textContent = loading
+          ? "笔画数据加载中…"
+          : writtenChars + " 字 · " + strokeCount + " 笔";
+      }
+
+      let strokeRefreshToken = 0;
+      async function refreshStrokes() {
+        const token = ++strokeRefreshToken;
+        const text = $("writeText").value;
+        drawPreview();
+        await ensureStrokes(text);
+        if (token !== strokeRefreshToken) return;
+        drawPreview();
+      }
+
+      /* ---------------- 前端生成 G-code ---------------- */
+      // 抬笔/落笔暂用 Z 轴写法（抬笔 Z5、落笔 Z0）；
+      // 若硬件改用舵机抬笔，确认后把这两处换成舵机指令（如 M3 S 角度）
+      const PEN_UP_Z = 5;
+      const PEN_DOWN_Z = 0;
+      const TRAVEL_FEED = 3000;
+      const WRITE_FEED = 1200;
+
+      async function generateGcode() {
+        const btn = $("btnGenerate");
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "正在生成…";
+        try {
+          await ensureStrokes($("writeText").value);
+          const layout = computeLayout();
+          const s = layout.settings;
+          if (layout.usableW <= 5 || layout.usableH <= 5) {
+            log("err", "边距过大，版心无可用空间，无法生成 G-code");
+            return;
+          }
+          const pagePlacements = layout.placements.filter((p) => p.page === 0);
+          if (!pagePlacements.length) {
+            log("warn", "「书写文字」为空，没有可生成的内容");
+            return;
+          }
+          const f = (v) => v.toFixed(2);
+          const lines = [
+            "; Writing machine G-code",
+            "; Stroke data: Make Me a Hanzi medians (Arphic Public License)",
+            "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm, font "
+              + s.fontSizePt + "pt, line height " + s.lineHeight,
+            "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
+              + "); replace with servo command if hardware uses a servo",
+            "G21 ; mm",
+            "G90 ; absolute",
+            "G0 Z" + PEN_UP_Z,
+          ];
+          let writtenChars = 0;
+          let strokeCount = 0;
+          const missing = [];
+          for (const p of pagePlacements) {
+            const medians = strokeCache.get(p.ch);
+            if (!medians) { missing.push(p.ch); continue; }
+            writtenChars += 1;
+            for (const stroke of medians) {
+              const pts = strokePointsMm(p, stroke, s.paperHeightMm);
+              if (!pts.length) continue;
+              strokeCount += 1;
+              lines.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + TRAVEL_FEED);
+              lines.push("G1 Z" + PEN_DOWN_Z + " F600");
+              for (let i = 1; i < pts.length; i++) {
+                lines.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
+              }
+              lines.push("G0 Z" + PEN_UP_Z);
+            }
+          }
+          if (!strokeCount) {
+            log("err", "没有可书写的笔画（文字均无笔画数据），未生成 G-code");
+            return;
+          }
+          lines.push("G0 X0 Y0", "M2");
+          const gcode = lines.join("\n") + "\n";
+          state.lastGcode = gcode;
+
+          const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "writing.nc";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+          drawPreview(layout);
+          log("ok", "G-code 已生成并下载 writing.nc：" + writtenChars + " 字，"
+            + strokeCount + " 笔，共 " + lines.length + " 行");
+          if (missing.length) {
+            log("warn", "以下字符无笔画数据，已跳过占位：" + [...new Set(missing)].join(" "));
+          }
+          if (layout.totalLines > layout.linesPerPage) {
+            log("warn", "文字超过一页（共 " + layout.totalLines + " 行，每页 "
+              + layout.linesPerPage + " 行），本次仅生成第一页");
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = originalText;
+        }
+      }
+
+      /* ---------------- 预览缩放 ---------------- */
+      function setZoom(z) {
+        state.zoom = clamp(Math.round(z * 4) / 4, 0.5, 2.5);
+        $("paper").style.setProperty("--zoom", String(state.zoom));
+        $("zoomVal").textContent = Math.round(state.zoom * 100) + "%";
+        requestAnimationFrame(() => drawPreview());
+      }
+      $("zoomIn").addEventListener("click", () => setZoom(state.zoom + 0.25));
+      $("zoomOut").addEventListener("click", () => setZoom(state.zoom - 0.25));
+
+      /* ---------------- 书写文字输入 ---------------- */
+      let writeTextTimer = null;
+      $("writeText").addEventListener("input", () => {
+        updatePreview();
+        clearTimeout(writeTextTimer);
+        writeTextTimer = setTimeout(refreshStrokes, 200);
+      });
+      if ("ResizeObserver" in window) {
+        new ResizeObserver(() => drawPreview()).observe($("paper"));
+      } else {
+        window.addEventListener("resize", () => drawPreview());
+      }
+
+      /* ---------------- 文件上传 ---------------- */
+      const dropzone = $("dropzone");
+      const fileInput = $("fileInput");
+
+      function formatSize(bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+        return (bytes / 1024 / 1024).toFixed(2) + " MB";
+      }
+
+      function acceptFile(file) {
+        if (!file) return;
+        const ext = (file.name.split(".").pop() || "").toLowerCase();
+        if (!["doc", "docx", "pdf"].includes(ext)) {
+          log("err", "不支持的文件类型：" + file.name + "（仅支持 .doc / .docx / .pdf）");
+          return;
+        }
+        state.file = file;
+        $("fileExt").textContent = ext;
+        $("fileName").textContent = file.name;
+        $("fileName").title = file.name;
+        $("fileSize").textContent = formatSize(file.size);
+        $("fileChip").classList.add("show");
+        dropzone.hidden = true;
+        log("info", "已选择文件：" + file.name + "（" + formatSize(file.size) + "）");
+        Backend.uploadFile(file);
+      }
+
+      dropzone.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        acceptFile(fileInput.files[0]);
+        fileInput.value = "";
+      });
+      ["dragenter", "dragover"].forEach((ev) =>
+        dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.add("dragging"); }));
+      ["dragleave", "drop"].forEach((ev) =>
+        dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.remove("dragging"); }));
+      dropzone.addEventListener("drop", (e) => acceptFile(e.dataTransfer.files[0]));
+      // 防止拖到页面其他位置时浏览器直接打开文件
+      ["dragover", "drop"].forEach((ev) =>
+        document.addEventListener(ev, (e) => e.preventDefault()));
+
+      $("fileRemove").addEventListener("click", () => {
+        if (state.file) log("info", "已移除文件：" + state.file.name);
+        state.file = null;
+        $("fileChip").classList.remove("show");
+        dropzone.hidden = false;
+      });
+
+      /* ---------------- 生成 / 开始书写 ---------------- */
+      // TODO: 后端接通后由固件回报驱动机器状态（空闲 / 书写中 / 暂停）
+      function setMachineStatus(status) {
+        const dotClass = { "空闲": "dot on", "书写中": "dot busy", "暂停": "dot" }[status] || "dot";
+        $("machineDot").className = dotClass;
+        $("machineText").textContent = "机器状态：" + status;
+      }
+
+      $("btnGenerate").addEventListener("click", () => { generateGcode(); });
+      $("btnStart").addEventListener("click", () => {
+        if (!state.lastGcode) {
+          log("warn", "尚未生成 G-code（或文字/设置已变更），请先点击「生成 G-code」");
+          return;
+        }
+        Backend.sendJob(state.lastGcode);
+      });
+
+      /* ---------------- 手动控制 ---------------- */
+      $("btnHome").addEventListener("click", () => {
+        log("info", "回零");
+        Backend.home();
+      });
+      document.querySelectorAll("[data-jog]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const axis = btn.dataset.jog[0];
+          const dir = btn.dataset.jog[1] === "+" ? 1 : -1;
+          const dist = dir * state.step;
+          log("info", "点动 " + axis + " " + (dist > 0 ? "+" : "") + dist + " mm");
+          Backend.jog(axis, dist);
+        });
+      });
+      $("btnPenUp").addEventListener("click", () => { log("info", "抬笔"); Backend.penUp(); });
+      $("btnPenDown").addEventListener("click", () => { log("info", "落笔"); Backend.penDown(); });
+      $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.emergencyStop(); });
+
+      /* ---------------- 初始化 ---------------- */
+      updatePreview();
+      setZoom(1);
+      setMachineStatus("空闲");
+      log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
+      log("info", "正在按字加载笔画数据，预览轨迹即实际书写轨迹");
+      refreshStrokes().then(() => {
+        const chars = uniqueTextChars($("writeText").value);
+        const loaded = chars.filter((c) => strokeCache.get(c)).length;
+        if (!loaded) {
+          log("err", "笔画数据未能加载（网络或数据源不可用），暂不可生成 G-code；恢复后重新编辑文字或点击生成即可重试");
+        } else if (loaded < chars.length) {
+          log("warn", "笔画数据部分就绪：示例文字 " + loaded + "/" + chars.length
+            + " 个字已加载，其余将跳过占位");
+        } else {
+          log("ok", "笔画数据就绪：示例文字 " + loaded + " 个字已加载，可生成 G-code");
+        }
+      });
+    </script>
+  </body>
+</html>
