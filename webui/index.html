@@ -484,7 +484,15 @@
         font-size: 13px; box-shadow: var(--shadow);
       }
       .font-status[hidden] { display: none; }
-      .font-status.error { color: var(--danger); border-color: var(--danger); }
+      .font-status.error {
+        color: var(--danger); border-color: var(--danger);
+        pointer-events: auto; /* 失败时要能点「重试」 */
+      }
+      .font-status button {
+        margin-left: 10px; padding: 3px 14px; border-radius: 999px;
+        border: 1px solid var(--danger); background: transparent;
+        color: var(--danger); font-size: 13px; cursor: pointer;
+      }
       .stats-bar {
         flex: none;
         display: flex;
@@ -2695,7 +2703,7 @@
           return this._cleanDocText(doc.body ? doc.body.textContent : "");
         },
         // 最小 zip 读取：定位中央目录找目标条目，支持 store(0) 与
-        // deflate(8，用 DecompressionStream 'deflate-raw') 两种压缩
+        // deflate(8，纯 JS inflate 主路径、原生兜底) 两种压缩
         // 方式，覆盖 Word/WPS 生成的 .docx。
         async _unzipEntry(buf, entryName) {
           const view = new DataView(buf);
@@ -2729,7 +2737,7 @@
               const comp = bytes.subarray(dataStart, dataStart + compSize);
               if (method === 0) return comp.slice();
               if (method === 8) {
-                // 原生 DecompressionStream 优先，不可用/失败自动纯 JS 兜底
+                // 纯 JS inflate 主路径（原生在手机 Edge 曾挂起），失败才试原生
                 const { data } = await decompressBytes(comp, "deflate-raw");
                 return data;
               }
@@ -3200,7 +3208,8 @@
          ----------------------------------------------------------------
          完整字体库（9574 字，{字: medians} 对象，medians 为每笔一条
          中线点列）gzip 压缩后 base64 内嵌为下方字符串常量，页面启动
-         时用 DecompressionStream('gzip') 解压、JSON.parse 后缓存；
+         时用纯 JS inflate 分片解压、JSON.parse 后缓存（原生解压在
+         手机 Edge 打开本地文件时曾挂起，故只作带超时的兜底）；
          预览绘制与 G-code 生成全部查内嵌数据，零网络依赖、完全断网
          可用（GitHub raw / jsdelivr 在用户网络下均不可达，远程加载
          曾导致全部文字缺字、生成不了 G-code，故不再 fetch 任何地址）。
@@ -3546,22 +3555,32 @@
       let fontData = null;             // 解压后的 {字: medians}
       let fontDataPromise = null;
 
-      /* ---------------- 解压（原生优先，纯 JS 兜底） ----------------
-         内嵌字体库是 gzip、.docx 条目是 deflate-raw。优先用浏览器原生
-         DecompressionStream；手机 Edge 旧版本等环境可能没有该 API，或
-         Blob.stream()/Response 流读取实现有差异导致抛错——此时自动退回
-         下方纯 JS inflate（RFC 1951）解压，不再静默空白。 */
-      function inflateRawBytes(input, startOffset) {
+      /* ---------------- 解压（纯 JS 主路径，原生仅兜底） ----------------
+         内嵌字体库是 gzip、.docx 条目是 deflate-raw。主路径直接用下方
+         纯 JS inflate（RFC 1951）分片异步解压：手机 Edge 打开本地文件时
+         原生 DecompressionStream 曾挂起永不 resolve（不抛错、兜底永不
+         触发，页面一直「正在加载笔画数据…」），故原生只在 JS 解压失败
+         时才尝试，且带 3 秒超时竞速，挂起也只多等 3 秒就明确报错。 */
+      const yieldToMain = () => new Promise((r) => setTimeout(r, 0));
+      // 生成器版 inflate：每解约 40ms 主动 yield 一次进度（0..1），
+      // 驱动方 await 让出主线程，手机上解 6.5MB 字体库不假死、
+      // 进度提示能刷新；同步版直接把生成器跑完。
+      function* inflateRawGen(input, startOffset, expectedSize) {
         let pos = startOffset || 0;
         let bitBuf = 0, bitCnt = 0;
-        const nextBit = () => {
-          if (bitCnt === 0) {
+        // 位缓冲：bits(n) 后 bitCnt<8，缓冲位只属于最后一个字节，
+        // 存储块对齐时丢弃 bitCnt 即可，pos 即下一字节。
+        const bits = (n) => {
+          if (n === 0) return 0;
+          while (bitCnt < n) {
             if (pos >= input.length) throw new Error("deflate 数据不完整");
-            bitBuf = input[pos++]; bitCnt = 8;
+            bitBuf |= input[pos++] << bitCnt; bitCnt += 8;
           }
-          const b = bitBuf & 1; bitBuf >>= 1; bitCnt--; return b;
+          const v = bitBuf & ((1 << n) - 1);
+          bitBuf >>>= n; bitCnt -= n;
+          return v;
         };
-        const bits = (n) => { let v = 0; for (let i = 0; i < n; i++) v |= nextBit() << i; return v; };
+        const nextBit = () => bits(1);
         const buildHuffman = (lengths) => {
           const counts = new Array(16).fill(0);
           for (const l of lengths) counts[l]++;
@@ -3584,11 +3603,16 @@
           }
           throw new Error("deflate 霍夫曼编码损坏");
         };
-        let out = new Uint8Array(1 << 16), outLen = 0;
-        const push = (b) => {
-          if (outLen === out.length) { const n = new Uint8Array(out.length * 2); n.set(out); out = n; }
-          out[outLen++] = b;
+        const hint = expectedSize > 0 && expectedSize <= 67108864
+          ? expectedSize : 0;
+        let out = new Uint8Array(Math.max(1 << 16, hint)), outLen = 0;
+        const ensure = (n) => {
+          if (outLen + n > out.length) {
+            const cap = Math.max(out.length * 2, outLen + n);
+            const next = new Uint8Array(cap); next.set(out); out = next;
+          }
         };
+        let symCount = 0, lastYieldAt = Date.now();
         const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
         const LEN_EXT = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
         const DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
@@ -3602,7 +3626,10 @@
             if (pos + 4 > input.length) throw new Error("deflate 存储块不完整");
             const len = input[pos] | (input[pos + 1] << 8);
             pos += 4;
-            for (let i = 0; i < len; i++) push(input[pos++]);
+            if (pos + len > input.length) throw new Error("deflate 存储块不完整");
+            ensure(len);
+            out.set(input.subarray(pos, pos + len), outLen);
+            outLen += len; pos += len;
             continue;
           }
           if (type === 3) throw new Error("deflate 块类型损坏");
@@ -3637,8 +3664,16 @@
             if (!litH) throw new Error("deflate 动态表损坏");
           }
           for (;;) {
+            // 分片让出：约每 40ms yield 一次输入进度，避免长任务假死
+            if ((++symCount & 8191) === 0) {
+              const now = Date.now();
+              if (now - lastYieldAt >= 40) {
+                lastYieldAt = now;
+                yield input.length ? pos / input.length : 1;
+              }
+            }
             const sym = decode(litH);
-            if (sym < 256) { push(sym); continue; }
+            if (sym < 256) { ensure(1); out[outLen++] = sym; continue; }
             if (sym === 256) break;
             const li = sym - 257;
             if (li >= 29) throw new Error("deflate 长度编码损坏");
@@ -3648,13 +3683,32 @@
             if (dsym >= 30) throw new Error("deflate 距离编码损坏");
             const dist = DIST_BASE[dsym] + bits(DIST_EXT[dsym]);
             if (dist > outLen) throw new Error("deflate 距离超出已解压数据");
+            ensure(length);
             let from = outLen - dist;
-            for (let k = 0; k < length; k++) push(out[from++]);
+            for (let k = 0; k < length; k++) out[outLen++] = out[from++];
           }
         }
         return out.slice(0, outLen);
       }
-      function gunzipBytes(input) {
+      function inflateRawBytes(input, startOffset, expectedSize) {
+        const gen = inflateRawGen(input, startOffset, expectedSize);
+        let r = gen.next();
+        while (!r.done) r = gen.next();
+        return r.value;
+      }
+      async function inflateRawBytesAsync(input, startOffset, expectedSize, onProgress) {
+        const gen = inflateRawGen(input, startOffset, expectedSize);
+        let r = gen.next();
+        while (!r.done) {
+          if (onProgress) onProgress(Math.min(1, Math.max(0, r.value || 0)));
+          await yieldToMain();
+          r = gen.next();
+        }
+        if (onProgress) onProgress(1);
+        return r.value;
+      }
+      // 解析 gzip 头，返回 deflate 数据起始偏移与尾部 ISIZE（解压后大小）
+      function gunzipInfo(input) {
         if (input.length < 18 || input[0] !== 0x1f || input[1] !== 0x8b || input[2] !== 8) {
           throw new Error("gzip 数据头损坏");
         }
@@ -3667,80 +3721,162 @@
         if (flags & 8) { while (pos < input.length && input[pos++] !== 0) {} } // FNAME
         if (flags & 16) { while (pos < input.length && input[pos++] !== 0) {} } // FCOMMENT
         if (flags & 2) pos += 2; // FHCRC
-        if (pos > input.length) throw new Error("gzip 数据不完整");
-        return inflateRawBytes(input, pos);
+        if (pos > input.length - 8) throw new Error("gzip 数据不完整");
+        const n = input.length;
+        const isize = (input[n - 4] | (input[n - 3] << 8)
+          | (input[n - 2] << 16) | (input[n - 1] << 24)) >>> 0;
+        return { offset: pos, isize };
+      }
+      function gunzipBytes(input) {
+        const info = gunzipInfo(input);
+        return inflateRawBytes(input, info.offset, info.isize);
+      }
+      function gunzipBytesAsync(input, onProgress) {
+        const info = gunzipInfo(input);
+        return inflateRawBytesAsync(input, info.offset, info.isize, onProgress);
       }
 
-      let decompressFallbackLogged = false;
-      // 返回 { data: Uint8Array, via: "native" | "js" }
-      async function decompressBytes(bytes, format) {
-        if ("DecompressionStream" in window
-            && typeof Blob !== "undefined" && Blob.prototype.stream) {
-          try {
-            const stream = new Blob([bytes]).stream()
-              .pipeThrough(new DecompressionStream(format));
-            const buf = await new Response(stream).arrayBuffer();
-            return { data: new Uint8Array(buf), via: "native" };
-          } catch (err) {
-            if (!decompressFallbackLogged) {
-              decompressFallbackLogged = true;
-              log("warn", "浏览器原生解压失败（" + err.message
-                + "），已自动切换纯 JS 解压兜底");
-            }
+      // 原生解压仅作兜底：3 秒超时竞速，挂起永不 resolve 也能脱身
+      function decompressNative(bytes, format) {
+        const native = (async () => {
+          const stream = new Blob([bytes]).stream()
+            .pipeThrough(new DecompressionStream(format));
+          const buf = await new Response(stream).arrayBuffer();
+          return new Uint8Array(buf);
+        })();
+        let timer = null;
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("原生解压超时（3 秒无响应）")), 3000);
+        });
+        return Promise.race([native, timeout])
+          .finally(() => clearTimeout(timer));
+      }
+      // 返回 { data: Uint8Array, via: "js" | "native" }
+      // 主路径纯 JS 分片异步 inflate（确定性完成）；JS 失败才试原生。
+      async function decompressBytes(bytes, format, onProgress) {
+        try {
+          const data = format === "gzip"
+            ? await gunzipBytesAsync(bytes, onProgress)
+            : await inflateRawBytesAsync(bytes, 0, 0, onProgress);
+          return { data, via: "js" };
+        } catch (jsErr) {
+          if (!("DecompressionStream" in window)
+              || typeof Blob === "undefined" || !Blob.prototype.stream) {
+            throw jsErr;
           }
-        } else if (!decompressFallbackLogged) {
-          decompressFallbackLogged = true;
-          log("warn", "当前浏览器不支持 DecompressionStream，已自动使用纯 JS 解压兜底");
+          log("warn", "纯 JS 解压失败（" + jsErr.message
+            + "），改试浏览器原生解压（3 秒超时）");
+          try {
+            const data = await decompressNative(bytes, format);
+            return { data, via: "native" };
+          } catch (nativeErr) {
+            throw new Error("纯 JS 解压失败（" + jsErr.message
+              + "）；原生解压也失败（" + nativeErr.message + "）");
+          }
         }
-        const data = format === "gzip"
-          ? gunzipBytes(bytes)
-          : inflateRawBytes(bytes, 0);
-        return { data, via: "js" };
       }
 
-      // 纸面上的笔画数据状态提示：加载中显示、就绪隐藏、失败常驻红字
-      function setFontStatus(text, isError) {
+      // 纸面上的笔画数据状态提示：加载中显示进度、就绪隐藏、
+      // 失败常驻红字并带「重试」按钮（不无限转圈）
+      function setFontStatus(text, isError, showRetry) {
         const el = $("fontStatus");
         if (!el) return;
-        if (!text) { el.hidden = true; return; }
+        if (!text) { el.hidden = true; el.textContent = ""; return; }
         el.hidden = false;
         el.classList.toggle("error", !!isError);
-        el.textContent = text;
+        if (!showRetry) { el.textContent = text; return; }
+        el.textContent = "";
+        const span = document.createElement("span");
+        span.textContent = text;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "重试";
+        btn.addEventListener("click", () => {
+          // 清掉失败标记后重新走完整加载 + 排版
+          for (const [ch, v] of strokeCache) {
+            if (v === false) strokeCache.delete(ch);
+          }
+          fontDataPromise = null;
+          log("info", "手动重试加载笔画数据…");
+          refreshStrokes().catch((err) => {
+            log("err", "笔画数据重试失败："
+              + (err && err.message ? err.message : err));
+          });
+        });
+        el.appendChild(span);
+        el.appendChild(btn);
       }
 
-      // 解压内嵌字体库（只做一次）；失败在日志与纸面明确报错
+      // 解压内嵌字体库（成功只做一次）；分阶段日志 + 15 秒看门狗：
+      // base64 解码 → 纯 JS 解压（进度）→ 解析 → 排版，任一阶段
+      // 失败/超时都在日志与纸面红字报具体错误并给出重试按钮。
+      let fontLoadSeq = 0;
       function loadFontData() {
         if (fontData) return Promise.resolve(fontData);
         if (fontDataPromise) return fontDataPromise;
-        fontDataPromise = (async () => {
-          try {
-            setFontStatus("正在加载笔画数据…");
-            const bin = atob(FONT_DATA_B64);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            const { data: raw, via } = await decompressBytes(bytes, "gzip");
-            const data = JSON.parse(new TextDecoder("utf-8").decode(raw));
-            if (!data || typeof data !== "object" || Array.isArray(data)) {
-              throw new Error("内嵌笔画数据格式不对（应为 {字: medians} 对象）");
+        const seq = ++fontLoadSeq;
+        const t0 = Date.now();
+        const work = (async () => {
+          setFontStatus("正在加载笔画数据…（解码中）");
+          log("info", "开始加载内嵌笔画数据（纯 JS 解压）…");
+          const bin = atob(FONT_DATA_B64);
+          const bytes = new Uint8Array(bin.length);
+          const CHUNK = 262144;
+          for (let i = 0; i < bin.length; i += CHUNK) {
+            const end = Math.min(bin.length, i + CHUNK);
+            for (let j = i; j < end; j++) bytes[j] = bin.charCodeAt(j);
+            if (end < bin.length) {
+              setFontStatus("正在加载笔画数据…（解码 "
+                + Math.round(end / bin.length * 100) + "%）");
+              await yieldToMain();
             }
-            fontData = data;
-            setFontStatus(null);
-            if (via === "js") {
-              log("ok", "笔画数据已用纯 JS 解压兜底加载完成（"
-                + Object.keys(data).length + " 字）");
-            }
-            // 字体就绪后强制重排重绘：加载期间纸面只有灰字占位，
-            // 就绪后立即换成真实笔画轨迹并刷新统计
-            drawPreview();
-            return data;
-          } catch (err) {
-            log("err", "内嵌笔画数据解压失败：" + err.message
-              + "，无法预览轨迹与生成 G-code");
-            setFontStatus("笔画数据加载失败：" + err.message
-              + "，请刷新页面重试", true);
-            return null;
           }
+          log("info", "笔画数据 base64 解码完成（"
+            + (bytes.length / 1048576).toFixed(2) + " MB），开始解压");
+          setFontStatus("正在加载笔画数据…（解压中 0%）");
+          const { data: raw, via } = await decompressBytes(bytes, "gzip",
+            (p) => setFontStatus("正在加载笔画数据…（解压中 "
+              + Math.round(p * 100) + "%）"));
+          log("info", "笔画数据解压完成（"
+            + (via === "js" ? "纯 JS" : "原生兜底") + "，"
+            + (raw.length / 1048576).toFixed(2) + " MB），正在解析");
+          setFontStatus("正在加载笔画数据…（解析中）");
+          await yieldToMain(); // 先让状态提示画出来，再进同步 JSON.parse
+          const data = JSON.parse(new TextDecoder("utf-8").decode(raw));
+          if (!data || typeof data !== "object" || Array.isArray(data)) {
+            throw new Error("内嵌笔画数据格式不对（应为 {字: medians} 对象）");
+          }
+          fontData = data;
+          log("ok", "笔画数据加载完成：" + Object.keys(data).length
+            + " 字（耗时 " + ((Date.now() - t0) / 1000).toFixed(1)
+            + " 秒），正在排版");
+          setFontStatus(null);
+          // 字体就绪后强制重排重绘：加载期间纸面只有灰字占位，
+          // 就绪后立即换成真实笔画轨迹并刷新统计
+          drawPreview();
+          log("ok", "笔画数据排版完成，预览已更新");
+          return data;
         })();
+        let watchdogTimer = null;
+        const watchdog = new Promise((_, reject) => {
+          watchdogTimer = setTimeout(() => reject(new Error(
+            "加载超时（超过 15 秒未完成）")), 15000);
+        });
+        fontDataPromise = Promise.race([work, watchdog])
+          .then((data) => { clearTimeout(watchdogTimer); return data; })
+          .catch((err) => {
+            clearTimeout(watchdogTimer);
+            // 超时后原任务若最终成功会在 work 内自行就绪并隐藏提示；
+            // 这里先报红字 + 重试，不让页面无限转圈
+            if (seq === fontLoadSeq && !fontData) {
+              fontDataPromise = null;
+              log("err", "内嵌笔画数据加载失败：" + err.message
+                + "，无法预览轨迹与生成 G-code");
+              setFontStatus("笔画数据加载失败：" + err.message, true, true);
+            }
+            return null;
+          });
         return fontDataPromise;
       }
 
