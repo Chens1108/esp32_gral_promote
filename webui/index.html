@@ -248,6 +248,13 @@
         font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums;
       }
       .stack { display: flex; flex-direction: column; gap: 12px; }
+      .style-scope {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        border: 1px solid var(--line); background: var(--panel-2);
+        border-radius: 8px; padding: 8px 10px; font-size: 12.5px; color: var(--ink-2);
+      }
+      .style-scope b { color: var(--ink); }
+      .style-scope .btn { min-height: 30px; padding: 3px 10px; font-size: 12.5px; margin-left: auto; }
       [hidden] { display: none !important; }
 
       /* G-code 查看区 */
@@ -340,11 +347,13 @@
         border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
         height: 36px; display: grid; place-items: center; background: var(--panel);
       }
-      .preview-scroll { flex: 1; overflow: auto; padding: 30px 20px 36px; }
+      .preview-scroll { flex: 1; min-height: 0; overflow: auto; padding: 22px 20px 26px; scrollbar-gutter: stable; }
       .paper {
         --zoom: 1;
         position: relative;
-        width: calc(min(540px, 100%) * var(--zoom));
+        overflow: hidden;
+        /* 宽度由脚本按预览区可用宽高适配整页（fitPaper），此处为兜底 */
+        width: calc(min(640px, 100%) * var(--zoom));
         margin: 0 auto;
         background: var(--paper);
         color: var(--paper-ink);
@@ -367,7 +376,7 @@
         width: 100%; height: 100%; min-height: 0;
         margin: 0; padding: 0; border: 0; border-radius: 0;
         background: transparent; resize: none; overflow: hidden;
-        color: transparent; caret-color: transparent; outline: none;
+        color: transparent; -webkit-text-fill-color: transparent; caret-color: transparent; outline: none;
         white-space: pre-wrap; word-break: break-all;
         cursor: text; -webkit-tap-highlight-color: transparent;
       }
@@ -416,10 +425,11 @@
       .bottom {
         grid-area: log;
         display: grid;
-        grid-template-columns: 352px minmax(0, 1fr);
+        grid-template-columns: 300px minmax(0, 1fr);
         border-top: 1px solid var(--line);
         background: var(--panel);
-        height: 176px;
+        /* 底部日志条固定高度、内部滚动，把纵向空间让给纸面预览 */
+        height: 138px;
       }
       .task-status {
         padding: 12px 16px;
@@ -497,10 +507,10 @@
         .preview { order: 1; }
         .side { order: 2; overflow: visible; border-right: 0; border-top: 1px solid var(--line); }
         .bottom { order: 3; grid-template-columns: 1fr; height: auto; }
-        .preview-scroll { padding: 18px 12px 22px; overflow: visible; }
+        .preview-scroll { padding: 16px 12px 20px; overflow: visible; }
         .paper { width: calc(min(540px, 100%) * var(--zoom)); }
         .task-status { border-right: 0; border-bottom: 1px solid var(--line); }
-        .log-body { height: 190px; flex: none; }
+        .log-body { height: 150px; flex: none; }
         .grid-4 { grid-template-columns: repeat(2, 1fr); }
         .jog-wrap { flex-wrap: wrap; }
       }
@@ -577,7 +587,7 @@
               </div>
             </div>
             <div>
-              <div class="font-fixed">字体：标准楷体笔画（Make Me a Hanzi）<span>笔画中线数据，预览轨迹即实际书写轨迹</span></div>
+              <div class="font-fixed">字体：标准楷体笔画 + 内置单线字形<span>汉字为 Make Me a Hanzi 笔画中线；字母、数字、标点与数学符号为内置单线笔画，预览轨迹即实际书写轨迹</span></div>
             </div>
             <div>
               <label class="field-label" for="fontSize">字号</label>
@@ -599,6 +609,10 @@
                 <input type="range" id="lineHeight" min="1" max="2.5" step="0.05" value="1.6" />
                 <span class="slider-val" id="lineHeightVal">1.60</span>
               </div>
+            </div>
+            <div class="style-scope">
+              <span id="styleScopeText">滑杆作用范围：<b>全文</b>（在纸面上拖拽框选文字后，只改选中部分）</span>
+              <button type="button" class="btn" id="btnClearSelStyle" disabled>清除选区样式</button>
             </div>
           </div>
         </section>
@@ -684,7 +698,7 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点击纸面直接打字，回车换行，写满自动进下一页</span>
+          <span class="paper-hint">点击纸面直接打字，回车换行，Ctrl+Enter 分页，拖拽框选可局部调字号/间距/行距</span>
           <span class="spacer"></span>
           <div class="page-ctl" role="group" aria-label="分页">
             <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
@@ -710,7 +724,7 @@
           </div>
         </div>
         <div class="stats-bar" id="statsBar">
-          <span>字体 <b>标准楷体笔画</b></span>
+          <span>字体 <b>楷体笔画 + 单线字母数字</b></span>
           <span>书写 <b id="statWrite">—</b></span>
           <span>版心 <b id="statArea">—</b></span>
           <span>每行约 <b id="statChars">—</b> 字</span>
@@ -1023,12 +1037,20 @@
         // 纸面，之后照常排版/生成 G-code。.txt 直接读文本；.docx
         // 是 zip 包，解 word/document.xml 取段落文字；.doc 是 OLE2
         // 复合文档，解析 piece table 取正文；.pdf 暂未接入。
+        // 返回 {ok, text, layout?}：layout 为文档自带的页面设置
+        // （纸宽高/方向/边距/主要字号/行距），导入时自动匹配到排版设置
         async parseDocument(file) {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           try {
             if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
-            if (ext === "docx") return { ok: true, text: await this._readDocx(file) };
-            if (ext === "doc") return { ok: true, text: await this._readDoc(file) };
+            if (ext === "docx") {
+              const r = await this._readDocx(file);
+              return { ok: true, text: r.text, layout: r.layout || null };
+            }
+            if (ext === "doc") {
+              const r = await this._readDoc(file);
+              return { ok: true, text: r.text, layout: r.layout || null };
+            }
             if (ext === "pdf") {
               log("warn", "PDF 解析待接入：暂无法提取「" + file.name
                 + "」的文字，请先转成 .docx / .txt，或直接在纸面打字");
@@ -1065,17 +1087,131 @@
           }
           const paragraphs = [];
           // w:p 为段落，段内 w:t 为文字、w:tab 制表、w:br/w:cr 换行；
-          // 用命名空间通配匹配，不依赖 w 前缀写法。页眉页脚不导入。
+          // 分页符（w:br w:type="page"、w:lastRenderedPageBreak、
+          // 段落 w:pageBreakBefore）转成 \f，排版时强制分页，
+          // 这一页不出现下一页的文字。页眉页脚不导入。
+          const attr = (node, name) =>
+            node.getAttribute("w:" + name) || node.getAttribute(name);
           for (const p of doc.getElementsByTagNameNS("*", "p")) {
             let line = "";
+            if (paragraphs.length
+              && p.getElementsByTagNameNS("*", "pageBreakBefore").length) {
+              line += "\f";
+            }
             for (const node of p.getElementsByTagNameNS("*", "*")) {
               if (node.localName === "t") line += node.textContent;
               else if (node.localName === "tab") line += "\t";
-              else if (node.localName === "br" || node.localName === "cr") line += "\n";
+              else if (node.localName === "lastRenderedPageBreak") line += "\f";
+              else if (node.localName === "br" || node.localName === "cr") {
+                line += attr(node, "type") === "page" ? "\f" : "\n";
+              }
             }
             paragraphs.push(line);
           }
-          return paragraphs.join("\n").replace(/\n+$/, "");
+          const text = paragraphs.join("\n").replace(/\n+$/, "");
+          let stylesXml = null;
+          try {
+            const stylesBytes = await this._unzipEntry(buf, "word/styles.xml");
+            if (stylesBytes) stylesXml = new TextDecoder("utf-8").decode(stylesBytes);
+          } catch (e) { /* styles.xml 缺失不影响正文与页面设置 */ }
+          return { text, layout: this._docxLayout(doc, stylesXml) };
+        },
+
+        // .docx 页面设置：sectPr 的 pgSz（纸宽高/方向）与 pgMar（四边
+        // 边距）单位为 twips（1/1440 英寸）；字号取正文 w:sz（半磅）
+        // 按文字量加权的众数，行距取 w:spacing w:line（auto 时 /240
+        // 为倍数，exact/atLeast 时为 twips 换算磅再除以字号）。
+        _docxLayout(doc, stylesXml) {
+          const attr = (node, name) => node
+            ? (node.getAttribute("w:" + name) || node.getAttribute(name)) : null;
+          const twipsMm = (v) => {
+            const n = parseFloat(v);
+            return Number.isFinite(n) ? n * 25.4 / 1440 : null;
+          };
+          const layout = {};
+          const sectPrs = doc.getElementsByTagNameNS("*", "sectPr");
+          const sectPr = sectPrs.length ? sectPrs[sectPrs.length - 1] : null;
+          if (sectPr) {
+            const pgSz = sectPr.getElementsByTagNameNS("*", "pgSz")[0];
+            if (pgSz) {
+              layout.paperWidthMm = twipsMm(attr(pgSz, "w"));
+              layout.paperHeightMm = twipsMm(attr(pgSz, "h"));
+              const orient = attr(pgSz, "orient");
+              if (orient === "landscape" || orient === "portrait") {
+                layout.orientation = orient;
+              }
+            }
+            const pgMar = sectPr.getElementsByTagNameNS("*", "pgMar")[0];
+            if (pgMar) {
+              layout.marginsMm = {
+                top: twipsMm(attr(pgMar, "top")),
+                right: twipsMm(attr(pgMar, "right")),
+                bottom: twipsMm(attr(pgMar, "bottom")),
+                left: twipsMm(attr(pgMar, "left")),
+              };
+            }
+            const docGrid = sectPr.getElementsByTagNameNS("*", "docGrid")[0];
+            if (docGrid) layout._linePitchTwips = parseFloat(attr(docGrid, "linePitch"));
+          }
+          // 按文字量加权取众数（封面大标题字少，不会盖过正文字号）
+          const weightedMode = (weights) => {
+            let best = null, bestW = 0;
+            for (const [value, w] of weights) {
+              if (w > bestW) { best = value; bestW = w; }
+            }
+            return best;
+          };
+          const szWeights = new Map();
+          for (const r of doc.getElementsByTagNameNS("*", "r")) {
+            const sz = r.getElementsByTagNameNS("*", "sz")[0];
+            if (!sz) continue;
+            const halfPt = parseFloat(attr(sz, "val"));
+            if (!Number.isFinite(halfPt) || halfPt <= 0) continue;
+            let len = 0;
+            for (const tn of r.getElementsByTagNameNS("*", "t")) {
+              len += tn.textContent.length;
+            }
+            if (len > 0) {
+              const pt = halfPt / 2;
+              szWeights.set(pt, (szWeights.get(pt) || 0) + len);
+            }
+          }
+          let fontSizePt = weightedMode(szWeights);
+          if (!fontSizePt && stylesXml) {
+            // 正文 run 未写字号时退到 styles.xml 的文档默认/Normal 样式
+            const m = stylesXml.match(/<w:docDefaults>[\s\S]*?<w:sz w:val="(\d+)"/)
+              || stylesXml.match(/w:styleId="Normal"[\s\S]*?<w:sz w:val="(\d+)"/);
+            if (m) fontSizePt = parseFloat(m[1]) / 2;
+          }
+          if (fontSizePt) layout.fontSizePt = fontSizePt;
+          const lineWeights = new Map();
+          for (const p of doc.getElementsByTagNameNS("*", "p")) {
+            const spacing = p.getElementsByTagNameNS("*", "spacing")[0];
+            if (!spacing) continue;
+            const line = parseFloat(attr(spacing, "line"));
+            if (!Number.isFinite(line) || line <= 0) continue;
+            const rule = attr(spacing, "lineRule") || "auto";
+            const multiple = rule === "auto"
+              ? line / 240
+              : (line / 20) / (fontSizePt || 12);
+            if (multiple < 0.5 || multiple > 3) continue; // 封面大行距不算正文
+            let len = 0;
+            for (const tn of p.getElementsByTagNameNS("*", "t")) {
+              len += tn.textContent.length;
+            }
+            if (len > 0) {
+              const key = Math.round(multiple * 20) / 20;
+              lineWeights.set(key, (lineWeights.get(key) || 0) + len);
+            }
+          }
+          let lineHeight = weightedMode(lineWeights);
+          if (!lineHeight && layout._linePitchTwips > 0 && fontSizePt) {
+            lineHeight = (layout._linePitchTwips / 20) / fontSizePt;
+            if (lineHeight < 0.8 || lineHeight > 2.5) lineHeight = null;
+          }
+          delete layout._linePitchTwips;
+          if (lineHeight) layout.lineHeight = Math.round(lineHeight * 100) / 100;
+          return Object.keys(layout).length ? layout : null;
         },
         // 旧版 .doc：OLE2/CFB 复合文档，正文在 WordDocument 流中
         // 按 piece table 分段存放（MS-DOC 规范）。纯前端解析、不依赖
@@ -1088,7 +1224,7 @@
           if (bytes[0] === 0x50 && bytes[1] === 0x4b) return this._readDocx(file);
           const head = new TextDecoder("latin1").decode(bytes.subarray(0, 512));
           if (/^\s*\{\\rtf/.test(head)) return this._readRtf(bytes);
-          if (/^\s*</.test(head)) return this._readHtmlDoc(bytes);
+          if (/^\s*</.test(head)) return { text: this._readHtmlDoc(bytes), layout: null };
           const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
           if (!OLE2.every((b, i) => bytes[i] === b)) {
             throw new Error("不是有效的 .doc 文件（无 OLE2 文件头），请确认文件未损坏");
@@ -1096,9 +1232,10 @@
           const streams = this._cfbStreams(bytes);
           const word = streams.get("WordDocument");
           if (!word) throw new Error(".doc 内无 WordDocument 流，文件可能已损坏");
+          const layout = this._docLayout(word);
           try {
             const text = this._docPieceText(word, streams);
-            if (text.trim()) return text;
+            if (text.trim()) return { text, layout };
             throw new Error("piece table 未提取到正文");
           } catch (err) {
             if (err.noFallback) throw err;
@@ -1106,10 +1243,55 @@
             if (text.trim()) {
               log("warn", ".doc 结构解析失败（" + err.message
                 + "），已降级为文本段扫描提取，请核对纸面内容");
-              return text;
+              return { text, layout };
             }
             throw new Error("无法解析该 .doc（" + err.message
               + "），请用 Word/WPS 另存为 .docx 后再导入");
+          }
+        },
+
+        // .doc 页面设置尽力读取：FIB 中 fcDop（偏移 402）指向 DOP
+        // （文档属性）区，在其中扫描与常见纸张尺寸吻合的连续
+        // dxaPage/dyaPage（twips）及随后的四边边距；校验不过则
+        // 返回 null，导入时保持当前设置并在日志说明
+        _docLayout(word) {
+          try {
+            if (word.length < 410) return null;
+            const view = new DataView(word.buffer, word.byteOffset, word.byteLength);
+            const fcDop = view.getUint32(402, true);
+            const lcbDop = view.getUint32(406, true);
+            if (!fcDop || !lcbDop || fcDop + 24 > word.length) return null;
+            const end = Math.min(word.length - 24, fcDop + lcbDop);
+            const papers = [ // 常见纸张 twips（宽, 高）
+              [11906, 16838], [16838, 11906], // A4
+              [9978, 14173], [14173, 9978],   // B5
+              [8391, 11906], [11906, 8391],   // A5
+              [12240, 15840], [15840, 12240], // Letter
+            ];
+            for (let off = fcDop; off <= end; off += 2) {
+              const w = view.getInt32(off, true);
+              const h = view.getInt32(off + 4, true);
+              const hit = papers.some(([pw, ph]) =>
+                Math.abs(w - pw) <= 80 && Math.abs(h - ph) <= 80);
+              if (!hit) continue;
+              const layout = {
+                paperWidthMm: w * 25.4 / 1440,
+                paperHeightMm: h * 25.4 / 1440,
+                orientation: w > h ? "landscape" : "portrait",
+              };
+              const m = [8, 12, 16, 20].map((d) => view.getInt32(off + d, true));
+              if (m.every((v) => v >= 0 && v <= 4320)
+                && m.filter((v) => v > 0).length >= 2) {
+                layout.marginsMm = {
+                  left: m[0] * 25.4 / 1440, right: m[1] * 25.4 / 1440,
+                  top: m[2] * 25.4 / 1440, bottom: m[3] * 25.4 / 1440,
+                };
+              }
+              return layout;
+            }
+            return null;
+          } catch (e) {
+            return null;
           }
         },
         // OLE2/CFB 容器解析：读文件头与 FAT（经 DIFAT 收集 FAT 扇区），
@@ -1313,7 +1495,8 @@
             }
             if (c === 0x15) { fieldStack.pop(); continue; }
             if (fieldStack.some(Boolean)) continue; // 域指令不显示
-            if (c === 0x0d || c === 0x0b || c === 0x0c) { out += "\n"; continue; }
+            if (c === 0x0c) { out += "\f"; continue; } // 分页符，强制分页
+            if (c === 0x0d || c === 0x0b) { out += "\n"; continue; }
             if (c === 0x07) { out += "\t"; continue; } // 表格单元格标记
             if (c === 0x1e) { out += "-"; continue; }
             if (c === 0xa0) { out += " "; continue; }
@@ -1326,13 +1509,15 @@
             .replace(/\t+\n/g, "\n") // 表格行尾的单元格标记
             .replace(/[ \t]+$/gm, "")
             .replace(/\n{3,}/g, "\n\n")
-            .replace(/^\n+|\n+$/g, "");
+            .replace(/[ \n\t]*\f[ \n\t]*/g, "\f") // 分页符前后不留空行
+            .replace(/\f{2,}/g, "\f")
+            .replace(/^[\n\f]+|[\n\f]+$/g, "");
         },
         // 降级提取：扫描 WordDocument 流中的 UTF-16LE 可读文本段
         // （两种字节对齐都试，取可读字数多的一组）。
         _docHeuristicText(word) {
           const readable = (c) =>
-            (c >= 0x20 && c <= 0x7e) || c === 0x09 || c === 0x0d
+            (c >= 0x20 && c <= 0x7e) || c === 0x09 || c === 0x0d || c === 0x0c
             || (c >= 0xc0 && c <= 0x24f)
             || (c >= 0x2000 && c <= 0x206f)
             || (c >= 0x3000 && c <= 0x30ff)
@@ -1416,6 +1601,7 @@
                 }
                 if (!skipping()) {
                   if (m[1] === "par" || m[1] === "line") out += "\n";
+                  else if (m[1] === "page") out += "\f";
                   else if (m[1] === "tab") out += "\t";
                 }
                 i += 1 + m[0].length; continue;
@@ -1430,7 +1616,26 @@
             i++;
           }
           flushGbk();
-          return this._cleanDocText(out);
+          // RTF 页眉的纸张/边距控制字（twips）同样自动匹配
+          const tw = (name) => {
+            const mm = s.match(new RegExp("\\\\" + name + "(\\d+)"));
+            return mm ? parseFloat(mm[1]) * 25.4 / 1440 : null;
+          };
+          const layout = {};
+          if (tw("paperw")) layout.paperWidthMm = tw("paperw");
+          if (tw("paperh")) layout.paperHeightMm = tw("paperh");
+          if (/\\landscape/.test(s)) layout.orientation = "landscape";
+          const margins = {
+            top: tw("margt"), right: tw("margr"),
+            bottom: tw("margb"), left: tw("margl"),
+          };
+          if (Object.values(margins).some((v) => v != null)) {
+            layout.marginsMm = margins;
+          }
+          return {
+            text: this._cleanDocText(out),
+            layout: Object.keys(layout).length ? layout : null,
+          };
         },
         // 极少数 .doc 实为 HTML 改名（Word 另存网页）：取 body 文字
         _readHtmlDoc(bytes) {
@@ -1536,6 +1741,13 @@
         zoom: 1,
         currentPage: 0, // 预览当前页（0 起），一次只显示一页
         lastGcode: null, // 最近一次前端生成的 G-code，设置或文字变更后失效
+        // 全文默认字号/字间距/行距；有选区时滑杆改的是选区覆盖样式，
+        // 不动这里，取消选区后滑杆恢复显示全文值
+        globalType: { fontSizePt: 16, letterSpacingMm: 2, lineHeight: 1.6 },
+        // 选区样式覆盖区间（下标按码点计，与纸面文字对应）：
+        // [{start, end, fontSizePt?, letterSpacingMm?, lineHeight?}]
+        styleRuns: [],
+        selRange: null, // 当前选区 {start, end}（码点），无选区为 null
       };
 
       function num(id, fallback) {
@@ -1563,10 +1775,10 @@
             bottom: clamp(num("marginBottom", 25), 0, 100),
             left: clamp(num("marginLeft", 20), 0, 100),
           },
-          fontName: "标准楷体笔画（Make Me a Hanzi）",
-          fontSizePt: num("fontSize", 16),
-          letterSpacingMm: clamp(num("letterSpacing", 2), 0, 20),
-          lineHeight: num("lineHeight", 1.6),
+          fontName: "标准楷体笔画（Make Me a Hanzi）+ 内置单线字形",
+          fontSizePt: state.globalType.fontSizePt,
+          letterSpacingMm: clamp(state.globalType.letterSpacingMm, 0, 20),
+          lineHeight: state.globalType.lineHeight,
           fileName: state.file ? state.file.name : null,
         };
       }
@@ -1609,9 +1821,7 @@
         $("paperInfo").textContent = name + " · " + W + " × " + H + " mm" +
           (state.orientation === "landscape" ? " · 横向" : "");
         $("paperCorner").textContent = W + " × " + H + " mm";
-        $("fontSizeVal").textContent = s.fontSizePt + " pt";
-        $("letterSpacingVal").textContent = s.letterSpacingMm.toFixed(1) + " mm";
-        $("lineHeightVal").textContent = s.lineHeight.toFixed(2);
+        syncTypeLabels();
 
         const layout = computeLayout();
         if (opts && opts.followCursor) followCursorPage(layout);
@@ -1642,10 +1852,165 @@
       bindSeg("orientSeg", "orient", (v) => { state.orientation = v; updatePreview(); });
       bindSeg("stepSeg", "step", (v) => { state.step = parseFloat(v); });
 
-      ["customW", "customH", "marginTop", "marginRight", "marginBottom", "marginLeft",
-       "fontSize", "letterSpacing", "lineHeight"].forEach((id) => {
-        $(id).addEventListener("input", updatePreview);
+      ["customW", "customH", "marginTop", "marginRight", "marginBottom", "marginLeft"]
+        .forEach((id) => { $(id).addEventListener("input", updatePreview); });
+      // 字号/字间距/行距滑杆：无选区改全文默认，有选区只改选中文字的
+      // 覆盖样式（其余属性保持原值），与 Word 选中文字改格式一致
+      [["fontSize", "fontSizePt"], ["letterSpacing", "letterSpacingMm"],
+       ["lineHeight", "lineHeight"]].forEach(([id, prop]) => {
+        $(id).addEventListener("input", () => {
+          const v = parseFloat($(id).value);
+          if (!Number.isFinite(v)) return;
+          if (state.selRange) {
+            upsertStyleRun(state.selRange.start, state.selRange.end, prop, v);
+          } else {
+            state.globalType[prop] = v;
+          }
+          updatePreview();
+          updateScopeUI();
+        });
       });
+      $("btnClearSelStyle").addEventListener("click", () => {
+        if (state.selRange) {
+          clearStyleRange(state.selRange.start, state.selRange.end);
+          log("info", "已清除选中文字的局部样式，恢复全文默认");
+        } else if (state.styleRuns.length) {
+          state.styleRuns = [];
+          log("info", "已清除全部局部样式，恢复全文默认");
+        }
+        syncTypeSliders();
+        updatePreview();
+        updateScopeUI();
+      });
+
+
+      /* ---------------- 选区局部样式 ---------------- */
+      // styleRuns 为互不重叠的区间段；增删覆盖时先在边界处切分，
+      // 再合并相邻同样式段，避免区间无限碎片化
+      function splitStyleRunsAt(pos) {
+        const out = [];
+        for (const r of state.styleRuns) {
+          if (pos > r.start && pos < r.end) {
+            out.push({ ...r, end: pos }, { ...r, start: pos });
+          } else out.push(r);
+        }
+        state.styleRuns = out;
+      }
+      function mergeStyleRuns() {
+        state.styleRuns = state.styleRuns
+          .filter((r) => r.end > r.start)
+          .sort((a, b) => a.start - b.start);
+        const out = [];
+        for (const r of state.styleRuns) {
+          const last = out[out.length - 1];
+          const same = last && last.end === r.start
+            && last.fontSizePt === r.fontSizePt
+            && last.letterSpacingMm === r.letterSpacingMm
+            && last.lineHeight === r.lineHeight;
+          if (same) last.end = r.end;
+          else out.push({ ...r });
+        }
+        state.styleRuns = out;
+      }
+      function upsertStyleRun(start, end, prop, value) {
+        if (end <= start) return;
+        splitStyleRunsAt(start);
+        splitStyleRunsAt(end);
+        let cursor = start;
+        const gaps = [];
+        for (const r of state.styleRuns) {
+          if (r.start >= start && r.end <= end) {
+            if (r.start > cursor) gaps.push({ start: cursor, end: r.start });
+            r[prop] = value;
+            cursor = r.end;
+          }
+        }
+        if (cursor < end) gaps.push({ start: cursor, end });
+        for (const g of gaps) state.styleRuns.push({ ...g, [prop]: value });
+        mergeStyleRuns();
+      }
+      function clearStyleRange(start, end) {
+        splitStyleRunsAt(start);
+        splitStyleRunsAt(end);
+        state.styleRuns = state.styleRuns
+          .filter((r) => !(r.start >= start && r.end <= end));
+        mergeStyleRuns();
+      }
+      // 某字实际生效的字号/字间距/行距：全文默认叠加覆盖区间
+      function effectiveTypeAt(index) {
+        const type = { ...state.globalType };
+        for (const r of state.styleRuns) {
+          if (index >= r.start && index < r.end) {
+            if (r.fontSizePt != null) type.fontSizePt = r.fontSizePt;
+            if (r.letterSpacingMm != null) type.letterSpacingMm = r.letterSpacingMm;
+            if (r.lineHeight != null) type.lineHeight = r.lineHeight;
+          }
+        }
+        return type;
+      }
+      // 文字增删后平移/收缩样式区间：按新旧文本公共前后缀定位编辑区，
+      // 区间内打字使新字继承该区间样式，删除则区间相应收缩
+      function adjustStyleRunsForEdit(oldText, newText) {
+        if (!state.styleRuns.length || oldText === newText) return;
+        const a = Array.from(oldText), b = Array.from(newText);
+        let pre = 0;
+        while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+        let suf = 0;
+        while (suf < a.length - pre && suf < b.length - pre
+          && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+        const oldEnd = a.length - suf;
+        const delta = b.length - a.length;
+        const insertLen = b.length - pre - suf;
+        const out = [];
+        for (const r of state.styleRuns) {
+          if (insertLen > 0 && oldEnd === pre) { // 纯插入
+            if (pre > r.start && pre <= r.end) out.push({ ...r, end: r.end + delta });
+            else if (r.start >= pre) out.push({ ...r, start: r.start + delta, end: r.end + delta });
+            else out.push(r);
+            continue;
+          }
+          if (r.end <= pre) { out.push(r); continue; }
+          if (r.start >= oldEnd) {
+            out.push({ ...r, start: r.start + delta, end: r.end + delta });
+            continue;
+          }
+          if (r.start < pre) out.push({ ...r, end: pre });
+          if (r.end > oldEnd) {
+            out.push({ ...r, start: Math.max(r.start, oldEnd) + delta, end: r.end + delta });
+          }
+        }
+        state.styleRuns = out;
+        mergeStyleRuns();
+      }
+      function syncTypeLabels() {
+        $("fontSizeVal").textContent = num("fontSize", 16) + " pt";
+        $("letterSpacingVal").textContent = num("letterSpacing", 2).toFixed(1) + " mm";
+        $("lineHeightVal").textContent = num("lineHeight", 1.6).toFixed(2);
+      }
+      // 滑杆显示当前作用范围的值：有选区显示选中首字的实际值，
+      // 无选区显示全文默认
+      function syncTypeSliders() {
+        const type = state.selRange
+          ? effectiveTypeAt(state.selRange.start) : state.globalType;
+        $("fontSize").value = type.fontSizePt;
+        $("letterSpacing").value = type.letterSpacingMm;
+        $("lineHeight").value = type.lineHeight;
+        syncTypeLabels();
+      }
+      function updateScopeUI() {
+        const el = $("styleScopeText");
+        if (state.selRange) {
+          const n = state.selRange.end - state.selRange.start;
+          el.innerHTML = "滑杆作用范围：<b>已选 " + n
+            + " 字</b>（只改选中文字，点纸面空白处取消选区）";
+        } else {
+          el.innerHTML = "滑杆作用范围：<b>全文</b>"
+            + "（在纸面上拖拽框选文字后，只改选中部分）";
+        }
+        $("btnClearSelStyle").disabled = !state.styleRuns.length;
+        $("btnClearSelStyle").textContent = state.selRange
+          ? "清除选区样式" : "清除全部局部样式";
+      }
 
       /* ================================================================
          笔画中线数据（Make Me a Hanzi，Arphic Public License）
@@ -1656,8 +2021,9 @@
          预览绘制与 G-code 生成全部查内嵌数据，零网络依赖、完全断网
          可用（GitHub raw / jsdelivr 在用户网络下均不可达，远程加载
          曾导致全部文字缺字、生成不了 G-code，故不再 fetch 任何地址）。
-         覆盖范围为码点高位十六进制数字 2..9 的常用汉字区；其余字符
-         （英文字母、数字、标点等）无笔画数据。
+         覆盖范围为码点高位十六进制数字 2..9 的常用汉字区；英文字母、
+         数字、标点与数学符号由下方内置单线字形（BUILTIN_GLYPHS）补齐，
+         两者统一成 medians 格式，预览与 G-code 走同一条路径。
          嵌入 ESP32 时可改为从 SD 卡 fontdata/medians/ 分片读取
          （按 (codePoint >> 12).toString(16) 选分片文件），以减小
          页面体积；分片文件已在仓库 fontdata/medians/ 中。
@@ -1717,9 +2083,259 @@
       ].join("");
       const GLYPH_GRID = 1024;
       const GLYPH_Y_OFFSET = 124;
+
+      /* ================================================================
+         内置单线字形（字母 / 数字 / 标点 / 数学符号）
+         ----------------------------------------------------------------
+         汉字笔画库不含这些字符，故手写折线定义补齐：坐标归一化到
+         字格 0..100（x 向右、y 向下，0 为字格顶、100 为字格底；
+         大写字母顶约 18、基线约 82，小写 x 高顶约 42）。
+         运行时换算成与汉字相同的 medians 格式（1024 网格、y 向上、
+         基线偏移 124），预览轨迹与 G-code 坐标走同一条路径。
+         半角字符字格宽为半个字号，全角标点为一个字号宽，
+         坐标都按各自字格归一化（strokePointsMm 按 cellW 缩放 x）。
+         ================================================================ */
+      const arcPts = (cx, cy, rx, ry, a0, a1, n) => {
+        n = n || 16;
+        const pts = [];
+        for (let i = 0; i <= n; i++) {
+          const a = (a0 + (a1 - a0) * i / n) * Math.PI / 180;
+          pts.push([+(cx + rx * Math.cos(a)).toFixed(1),
+            +(cy + ry * Math.sin(a)).toFixed(1)]);
+        }
+        return pts;
+      };
+      const dotPts = (cx, cy, r) => arcPts(cx, cy, r || 3.4, r || 3.4, -90, 270, 10);
+      const wavePts = (y, amp) => {
+        const pts = [];
+        for (let i = 0; i <= 16; i++) {
+          pts.push([10 + i * 5, +(y + amp * Math.sin(i / 16 * Math.PI * 2)).toFixed(1)]);
+        }
+        return pts;
+      };
+      const infPts = () => {
+        const pts = [];
+        for (let i = 0; i <= 36; i++) {
+          const a = i / 36 * Math.PI * 2;
+          const d = 1 + Math.sin(a) * Math.sin(a);
+          pts.push([+(50 + 40 * Math.cos(a) / d).toFixed(1),
+            +(50 + 34 * Math.sin(a) * Math.cos(a) / d).toFixed(1)]);
+        }
+        return pts;
+      };
+      const BUILTIN_GLYPHS = {
+        // ---- 大写字母 ----
+        A: [[[12, 82], [50, 18], [88, 82]], [[29, 58], [71, 58]]],
+        B: [[[28, 18], [28, 82]],
+          [[28, 18], [56, 18], ...arcPts(56, 34, 23, 16, -90, 90), [28, 50]],
+          [[28, 50], [60, 50], ...arcPts(60, 66, 25, 16, -90, 90), [28, 82]]],
+        C: [arcPts(54, 50, 36, 32, -48, -312, 20)],
+        D: [[[28, 18], [28, 82]],
+          [[28, 18], [50, 18], ...arcPts(50, 50, 35, 32, -90, 90), [28, 82]]],
+        E: [[[76, 18], [30, 18], [30, 82], [78, 82]], [[30, 50], [64, 50]]],
+        F: [[[76, 18], [30, 18], [30, 82]], [[30, 50], [62, 50]]],
+        G: [[...arcPts(54, 50, 36, 32, -48, -330, 22), [86, 58], [58, 58]]],
+        H: [[[28, 18], [28, 82]], [[72, 18], [72, 82]], [[28, 50], [72, 50]]],
+        I: [[[50, 18], [50, 82]], [[30, 18], [70, 18]], [[30, 82], [70, 82]]],
+        J: [[[46, 18], [80, 18]], [[72, 18], [72, 60], ...arcPts(44, 60, 28, 22, 0, 165)]],
+        K: [[[30, 18], [30, 82]], [[76, 18], [34, 52], [78, 82]]],
+        L: [[[30, 18], [30, 82], [78, 82]]],
+        M: [[[14, 82], [14, 18], [50, 58], [86, 18], [86, 82]]],
+        N: [[[20, 82], [20, 18], [80, 82], [80, 18]]],
+        O: [arcPts(50, 50, 37, 32, -90, 270, 24)],
+        P: [[[28, 82], [28, 18], [56, 18], ...arcPts(56, 35, 25, 17, -90, 90), [28, 52]]],
+        Q: [arcPts(50, 50, 37, 32, -90, 270, 24), [[60, 64], [88, 90]]],
+        R: [[[28, 82], [28, 18], [56, 18], ...arcPts(56, 35, 25, 17, -90, 90), [28, 52]],
+          [[52, 52], [80, 82]]],
+        S: [[...arcPts(50, 35, 31, 17, -45, -270, 16),
+          ...arcPts(50, 66, 31, 17, -90, 145, 16)]],
+        T: [[[12, 18], [88, 18]], [[50, 18], [50, 82]]],
+        U: [[[23, 18], [23, 55], ...arcPts(50, 55, 27, 27, 180, 0, 16), [77, 18]]],
+        V: [[[12, 18], [50, 82], [88, 18]]],
+        W: [[[6, 18], [24, 82], [50, 32], [76, 82], [94, 18]]],
+        X: [[[18, 18], [82, 82]], [[82, 18], [18, 82]]],
+        Y: [[[14, 18], [50, 50], [86, 18]], [[50, 50], [50, 82]]],
+        Z: [[[16, 18], [84, 18], [16, 82], [84, 82]]],
+        // ---- 小写字母 ----
+        a: [arcPts(45, 62, 26, 20, -90, 270, 20), [[71, 42], [71, 82]]],
+        b: [[[27, 16], [27, 82]], arcPts(53, 62, 26, 20, -90, 270, 20)],
+        c: [arcPts(53, 62, 28, 20, -48, -312, 18)],
+        d: [arcPts(45, 62, 26, 20, -90, 270, 20), [[71, 16], [71, 82]]],
+        e: [[[23, 60], [78, 60]], arcPts(50, 63, 28, 19, -45, -315, 18)],
+        f: [[[66, 28], [52, 16], [42, 28], [42, 82]], [[25, 48], [65, 48]]],
+        g: [arcPts(45, 60, 26, 19, -90, 270, 20),
+          [[71, 42], [71, 82], ...arcPts(47, 82, 24, 15, 0, 175, 12)]],
+        h: [[[27, 16], [27, 82]],
+          [[27, 58], [35, 44], [54, 42], [69, 53], [69, 82]]],
+        i: [dotPts(50, 25), [[50, 44], [50, 82]]],
+        j: [dotPts(62, 25), [[62, 44], [62, 82], ...arcPts(40, 82, 22, 15, 0, 170, 12)]],
+        k: [[[27, 16], [27, 82]], [[69, 44], [33, 65], [73, 82]]],
+        l: [[[50, 16], [50, 76], [63, 82]]],
+        m: [[[16, 82], [16, 44]],
+          [[16, 57], [24, 44], [40, 44], [48, 57], [48, 82]],
+          [[48, 57], [56, 44], [72, 44], [80, 57], [80, 82]]],
+        n: [[[23, 82], [23, 44]],
+          [[23, 57], [33, 44], [54, 44], [69, 57], [69, 82]]],
+        o: [arcPts(50, 62, 28, 20, -90, 270, 20)],
+        p: [[[27, 97], [27, 44]], arcPts(53, 62, 26, 19, -90, 270, 20)],
+        q: [arcPts(45, 62, 26, 19, -90, 270, 20), [[71, 44], [71, 97], [58, 91]]],
+        r: [[[27, 82], [27, 44]], [[27, 57], [39, 44], [59, 44], [70, 55]]],
+        s: [[...arcPts(50, 52, 24, 11, -45, -270, 12),
+          ...arcPts(50, 72, 24, 11, -90, 145, 12)]],
+        t: [[[50, 24], [50, 73], [58, 82], [71, 80]], [[27, 48], [73, 48]]],
+        u: [[[23, 44], [23, 65], ...arcPts(47, 65, 24, 17, 180, 0, 14), [71, 44]],
+          [[71, 44], [71, 82]]],
+        v: [[[16, 44], [50, 82], [84, 44]]],
+        w: [[[5, 44], [23, 82], [46, 50], [68, 82], [91, 44]]],
+        x: [[[20, 44], [80, 82]], [[80, 44], [20, 82]]],
+        y: [[[16, 44], [50, 74], [84, 44]], [[50, 74], [37, 96], [23, 94]]],
+        z: [[[18, 44], [82, 44], [18, 82], [82, 82]]],
+        // ---- 数字 ----
+        "0": [arcPts(50, 50, 31, 32, -90, 270, 24)],
+        "1": [[[35, 35], [56, 18], [56, 82]], [[33, 82], [77, 82]]],
+        "2": [[...arcPts(50, 38, 30, 20, -180, 32, 16), [23, 82], [80, 82]]],
+        "3": [[...arcPts(47, 35, 28, 17, -140, 90, 16),
+          ...arcPts(47, 66, 30, 17, -90, 142, 16)]],
+        "4": [[[63, 82], [63, 16], [16, 64], [87, 64]]],
+        "5": [[[77, 18], [32, 18], [30, 45], [50, 40],
+          ...arcPts(51, 62, 28, 20, -105, 150, 16)]],
+        "6": [[[73, 23], [48, 33], [30, 55], [27, 71]],
+          arcPts(51, 66, 25, 17, -90, 270, 20)],
+        "7": [[[16, 18], [85, 18], [43, 82]]],
+        "8": [arcPts(50, 35, 24, 17, -90, 270, 18),
+          arcPts(50, 66, 29, 17, -90, 270, 20)],
+        "9": [arcPts(50, 37, 27, 19, -90, 270, 20),
+          [[77, 37], [70, 70], [45, 85], [25, 82]]],
+        // ---- 半角标点与符号 ----
+        ".": [dotPts(50, 78)],
+        ",": [[[57, 66], [49, 85], [35, 90]]],
+        ":": [dotPts(50, 37), dotPts(50, 69)],
+        ";": [dotPts(50, 33), [[57, 57], [49, 80], [35, 86]]],
+        "!": [[[50, 18], [50, 60]], dotPts(50, 78)],
+        "?": [[...arcPts(50, 36, 26, 18, -170, 62, 16), [50, 62]], dotPts(50, 80)],
+        "'": [[[57, 18], [46, 38]]],
+        '"': [[[37, 18], [31, 38]], [[67, 18], [61, 38]]],
+        "`": [[[41, 18], [59, 36]]],
+        "(": [arcPts(73, 50, 37, 34, -115, -245, 16)],
+        ")": [arcPts(27, 50, 37, 34, -65, 65, 16)],
+        "[": [[[71, 16], [35, 16], [35, 84], [71, 84]]],
+        "]": [[[29, 16], [65, 16], [65, 84], [29, 84]]],
+        "{": [[[67, 16], [48, 23], [45, 39], [29, 50], [45, 61], [48, 77], [67, 84]]],
+        "}": [[[33, 16], [52, 23], [55, 39], [71, 50], [55, 61], [52, 77], [33, 84]]],
+        "<": [[[79, 25], [24, 50], [79, 75]]],
+        ">": [[[21, 25], [76, 50], [21, 75]]],
+        "/": [[[79, 13], [21, 89]]],
+        "\\": [[[21, 13], [79, 89]]],
+        "|": [[[50, 13], [50, 89]]],
+        "-": [[[17, 50], [83, 50]]],
+        "_": [[[13, 89], [87, 89]]],
+        "=": [[[17, 37], [83, 37]], [[17, 63], [83, 63]]],
+        "+": [[[50, 23], [50, 77]], [[23, 50], [77, 50]]],
+        "*": [[[50, 21], [50, 79]], [[25, 33], [75, 67]], [[75, 33], [25, 67]]],
+        "%": [arcPts(31, 31, 17, 14, -90, 270, 16), [[81, 15], [19, 87]],
+          arcPts(69, 71, 17, 14, -90, 270, 16)],
+        "@": [[...arcPts(50, 52, 38, 34, -38, -338, 22)],
+          arcPts(49, 56, 18, 15, -90, 270, 16), [[67, 43], [67, 72], [83, 65]]],
+        "#": [[[39, 15], [30, 87]], [[69, 15], [60, 87]],
+          [[15, 39], [87, 39]], [[13, 64], [85, 64]]],
+        "&": [[[77, 79], [41, 41], ...arcPts(45, 31, 20, 14, -25, -305, 14),
+          [29, 58], [77, 85]]],
+        "~": [wavePts(52, 10)],
+        "^": [[[21, 63], [50, 31], [79, 63]]],
+        "$": [[...arcPts(50, 35, 29, 17, -45, -270, 14),
+          ...arcPts(50, 66, 29, 17, -90, 145, 14)], [[50, 11], [50, 91]]],
+        "×": [[[23, 27], [77, 73]], [[77, 27], [23, 73]]],
+        "÷": [dotPts(50, 29), [[17, 50], [83, 50]], dotPts(50, 71)],
+        "±": [[[50, 16], [50, 52]], [[29, 34], [71, 34]], [[23, 73], [77, 73]]],
+        "¥": [[[21, 18], [50, 47], [79, 18]], [[50, 47], [50, 85]],
+          [[27, 56], [73, 56]], [[27, 68], [73, 68]]],
+        "￥": [[[21, 18], [50, 47], [79, 18]], [[50, 47], [50, 85]],
+          [[27, 56], [73, 56]], [[27, 68], [73, 68]]],
+        "−": [[[17, 50], [83, 50]]],
+        "–": [[[21, 50], [79, 50]]],
+        "•": [dotPts(50, 50, 5)],
+        // ---- 全角 / 中文标点（字格为一个字号宽） ----
+        "。": [arcPts(33, 69, 15, 13, -90, 270, 16)],
+        "，": [[[39, 60], [33, 79], [19, 85]]],
+        "、": [[[21, 52], [31, 67], [47, 80]]],
+        "！": [[[33, 16], [33, 58]], dotPts(33, 77)],
+        "？": [[...arcPts(35, 35, 23, 18, -170, 62, 16), [35, 60]], dotPts(35, 79)],
+        "；": [dotPts(33, 32), [[40, 55], [32, 79], [18, 85]]],
+        "：": [dotPts(33, 35), dotPts(33, 68)],
+        "·": [dotPts(50, 50, 3.8)],
+        "…": [dotPts(21, 66), dotPts(50, 66), dotPts(79, 66)],
+        "—": [[[5, 50], [95, 50]]],
+        "「": [[[79, 19], [33, 19], [33, 65]]],
+        "」": [[[67, 35], [67, 83], [21, 83]]],
+        "『": [[[83, 15], [25, 15], [25, 69]], [[69, 29], [41, 29], [41, 57]]],
+        "』": [[[75, 31], [75, 87], [17, 87]], [[59, 45], [59, 73], [31, 73]]],
+        "（": [arcPts(79, 50, 43, 36, -115, -245, 16)],
+        "）": [arcPts(21, 50, 43, 36, -65, 65, 16)],
+        "《": [[[85, 23], [39, 50], [85, 77]], [[61, 23], [15, 50], [61, 77]]],
+        "》": [[[15, 23], [61, 50], [15, 77]], [[39, 23], [85, 50], [39, 77]]],
+        "〈": [[[77, 23], [29, 50], [77, 77]]],
+        "〉": [[[23, 23], [71, 50], [23, 77]]],
+        "“": [[[63, 22], [48, 42]], [[87, 22], [72, 42]]],
+        "”": [[[29, 22], [14, 42]], [[53, 22], [38, 42]]],
+        "‘": [[[69, 22], [53, 42]]],
+        "’": [[[37, 22], [21, 42]]],
+        // ---- 数学符号与希腊字母 ----
+        "≤": [[[81, 27], [23, 50], [81, 73]], [[21, 85], [83, 85]]],
+        "≥": [[[19, 27], [77, 50], [19, 73]], [[17, 85], [79, 85]]],
+        "≠": [[[17, 35], [83, 35]], [[17, 65], [83, 65]], [[73, 14], [27, 88]]],
+        "≈": [wavePts(37, 9), wavePts(63, 9)],
+        "∈": [arcPts(59, 50, 35, 30, -50, -310, 18), [[29, 50], [73, 50]]],
+        "∉": [arcPts(59, 50, 35, 30, -50, -310, 18), [[29, 50], [73, 50]],
+          [[79, 13], [21, 89]]],
+        "⊂": [arcPts(59, 50, 35, 30, -50, -310, 18)],
+        "⊃": [arcPts(41, 50, 35, 30, -130, 130, 18)],
+        "∪": [[[23, 21], [23, 57], ...arcPts(50, 57, 27, 25, 180, 0, 16), [77, 21]]],
+        "∩": [[[23, 81], [23, 47], ...arcPts(50, 47, 27, 25, 180, 360, 16), [77, 81]]],
+        "∞": [infPts()],
+        "√": [[[13, 55], [33, 55], [47, 85], [65, 21], [93, 21]]],
+        "∑": [[[83, 19], [29, 19], [59, 50], [29, 83], [83, 83]]],
+        "∏": [[[17, 19], [85, 19]], [[33, 19], [33, 83]], [[69, 19], [69, 83]]],
+        "∫": [[[69, 15], [52, 19], [43, 40], [57, 62], [48, 84], [31, 87]]],
+        "°": [arcPts(50, 29, 16, 14, -90, 270, 16)],
+        "℃": [arcPts(27, 29, 15, 13, -90, 270, 14),
+          arcPts(71, 57, 24, 26, -48, -312, 18)],
+        "α": [[...arcPts(45, 62, 26, 20, 35, -305, 18), [79, 43], [61, 83]]],
+        "β": [[[29, 15], [29, 88]],
+          [[29, 43], [53, 43], ...arcPts(53, 53, 22, 10, -90, 90, 12), [29, 63]],
+          [[29, 63], [57, 63], ...arcPts(57, 74, 24, 11, -90, 90, 12), [29, 85]]],
+        "γ": [[[25, 44], [59, 42], [45, 84], [29, 88]], [[59, 42], [81, 53]]],
+        "θ": [arcPts(50, 54, 30, 28, -90, 270, 20), [[23, 54], [77, 54]]],
+        "λ": [[[73, 19], [33, 83]], [[43, 51], [79, 83]]],
+        "μ": [[[23, 95], [23, 60], ...arcPts(46, 62, 23, 20, 180, 0, 14), [69, 44]],
+          [[69, 44], [69, 82]]],
+        "π": [[[15, 40], [85, 40]], [[31, 40], [27, 82]], [[69, 40], [73, 82]]],
+        "σ": [[[83, 37], [58, 44], ...arcPts(47, 64, 27, 19, -72, -342, 18)]],
+        "φ": [arcPts(50, 57, 26, 22, -90, 270, 18), [[50, 15], [50, 97]]],
+        "Ω": [arcPts(50, 47, 34, 30, 55, -235, 20),
+          [[71, 72], [87, 83], [59, 83]], [[29, 72], [13, 83], [41, 83]]],
+      };
+      const builtinCache = new Map();
+      // 内置字形 -> medians；全角 ASCII（！＂＃…～）映射到对应半角字形
+      function builtinMedians(ch) {
+        if (builtinCache.has(ch)) return builtinCache.get(ch);
+        let raw = BUILTIN_GLYPHS[ch];
+        if (!raw) {
+          const code = ch.codePointAt(0);
+          if (code >= 0xff01 && code <= 0xff5e) {
+            raw = BUILTIN_GLYPHS[String.fromCharCode(code - 0xfee0)];
+          }
+        }
+        const medians = raw ? raw.map((stroke) => stroke.map(([x, y]) => [
+          Math.round(x / 100 * GLYPH_GRID),
+          Math.round((1 - y / 100) * GLYPH_GRID - GLYPH_Y_OFFSET),
+        ])) : null;
+        builtinCache.set(ch, medians);
+        return medians;
+      }
+
       const strokeCache = new Map();   // 字 -> medians | null（null = 无数据）
       const strokePending = new Map(); // 字 -> Promise
-      const reportedMissing = new Set();
+      let lastMissingSummaryKey = ""; // 缺字汇总去重，避免逐字刷屏
       let fontData = null;             // 解压后的 {字: medians}
       let fontDataPromise = null;
 
@@ -1759,14 +2375,16 @@
           return Promise.resolve(strokeCache.get(ch));
         }
         if (strokePending.has(ch)) return strokePending.get(ch);
+        const builtin = builtinMedians(ch);
+        if (builtin) {
+          strokeCache.set(ch, builtin);
+          return Promise.resolve(builtin);
+        }
         const shardName = (ch.codePointAt(0) >> 12).toString(16);
         if (!/^[2-9]$/.test(shardName)) {
-          // 字体库只覆盖 2..9（常用汉字区）；其余字符无笔画数据
+          // 汉字库只覆盖 2..9（常用汉字区），内置字形也未覆盖的字符
+          // 记为缺字；不在这里逐字打日志，由 reportMissingSummary 汇总一行
           strokeCache.set(ch, null);
-          if (!reportedMissing.has(ch)) {
-            reportedMissing.add(ch);
-            log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
-          }
           return Promise.resolve(null);
         }
         const p = loadFontData()
@@ -1777,11 +2395,7 @@
             }
             const medians = data[ch];
             if (!Array.isArray(medians)) {
-              strokeCache.set(ch, null);
-              if (!reportedMissing.has(ch)) {
-                reportedMissing.add(ch);
-                log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
-              }
+              strokeCache.set(ch, null); // 缺字，汇总提示见 reportMissingSummary
               return null;
             }
             strokeCache.set(ch, medians);
@@ -1798,93 +2412,283 @@
       function ensureStrokes(text) {
         return Promise.all(uniqueTextChars(text).map(loadCharStrokes));
       }
+      // 真正无笔画数据的字符汇总成一行提示（集合变化时才打，不逐字刷屏）
+      function reportMissingSummary(text) {
+        const missing = uniqueTextChars(text)
+          .filter((c) => strokeCache.get(c) === null);
+        const key = missing.join("");
+        if (key === lastMissingSummaryKey) return;
+        lastMissingSummaryKey = key;
+        if (missing.length) {
+          log("warn", "以下字符暂无笔画数据，预览以灰字显示、生成 G-code 时跳过："
+            + missing.join(" "));
+        }
+      }
 
       /* ---------------- 排版计算（预览与 G-code 共用） ---------------- */
-      // 全角字占一个字号宽，半角（字母/数字/英文标点）占半个；
-      // 每个字之后再加字间距，即横向步进 = 字宽 + 字间距（行尾的
-      // 字间距不占版心，换行判断只看字本身是否放得下）
+      // 全角字占一个字号宽，半角（字母/数字/英文标点）占半个，
+      // 数学符号占 0.75 个；每个字之后再加该字的字间距（选区可单独
+      // 设置），即横向步进 = 字宽 + 字间距，行尾字间距不占版心。
+      // 排版规则：文本规范化（空格折叠/行首尾修剪/空行最多一个）、
+      // 避头尾（，。！？；：、）」』% 等不出现在行首，挤到上一行行尾；
+      // （「『《 等不出现在行尾，随下一字一起换行）、英文单词/数字串
+      // 整词换行（放不下整行才拆）、\f 为强制分页（文档分页符/Ctrl+Enter）。
+      const NO_LINE_START = "，。！？；：、）」』》〉”’％%.,:;!?)]}\u2026";
+      const NO_LINE_END = "（「『《〈“‘([{<";
+      const WIDE_MATH = "≤≥≠≈∈∉⊂⊃∪∩∞√∑∏∫Ω";
       function charAdvanceFactor(ch) {
+        if (ch === "℃" || ch === "…" || ch === "—") return 1;
+        if (WIDE_MATH.includes(ch)) return 0.75;
         return ch.codePointAt(0) > 0x2e7f ? 1 : 0.5;
+      }
+      const isCjkChar = (ch) => /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(ch);
+      const isFullPunct = (ch) =>
+        "，。！？；：、·…—「」『』（）《》〈〉“”‘’％".includes(ch);
+      // 两字之间的空格是否应去掉：汉字/全角标点旁不留空格（文档表格
+      // 提取常带空格，如「学 院 ：」应排成「学号：」），数字串中间
+      // 的空格也去掉（学号「2 0 2 5」应连排）；英文词间空格保留
+      function removeSpaceBetween(a, b) {
+        if (!a || !b) return true;
+        if (isCjkChar(a) || isCjkChar(b)) return true;
+        if (isFullPunct(a) || isFullPunct(b)) return true;
+        if (/\d/.test(a) && /\d/.test(b)) return true;
+        if (NO_LINE_END.includes(a) || NO_LINE_START.includes(b)) return true;
+        return false;
+      }
+      // 导入文本规范化：行首行尾空格修剪、连续空格（含全角空格/制表符）
+      // 折叠为一个、空行最多保留一个、分页符前后不留空行。
+      // 纸面手打文本不直接改写（避免打扰光标/输入法），computeLayout
+      // 按同一规则逻辑排版，预览与 G-code 结果一致。
+      function normalizeText(text) {
+        // 分页符先换成占位符，避免 trim 把 \f 当空白删掉
+        let out = String(text == null ? "" : text)
+          .replace(/\r\n?/g, "\n").replace(/[\t\u00a0]/g, " ")
+          .replace(/\f/g, "\uE000");
+        out = out.split("\n").map((line) => {
+          const collapsed = line.replace(/[ \u3000]+/g, " ").trim();
+          return collapsed.replace(/ /g, (m, off, str) =>
+            removeSpaceBetween(str[off - 1], str[off + 1]) ? "" : " ");
+        }).join("\n").replace(/\uE000/g, "\f");
+        out = out.replace(/\n{3,}/g, "\n\n")
+          .replace(/[ \n]*\f[ \n]*/g, "\f")
+          .replace(/\f{2,}/g, "\f")
+          .replace(/^[\n\f]+|[\n\f]+$/g, "");
+        return out;
       }
 
       function computeLayout() {
         const s = getSettings();
-        const fontMm = s.fontSizePt * 0.3528;
-        const spacingMm = s.letterSpacingMm;
-        const lineMm = fontMm * s.lineHeight;
+        const globalFontMm = s.fontSizePt * 0.3528;
+        const globalLineMm = globalFontMm * s.lineHeight;
         const usableW = s.paperWidthMm - s.marginsMm.left - s.marginsMm.right;
         const usableH = s.paperHeightMm - s.marginsMm.top - s.marginsMm.bottom;
-        const linesPerPage = usableH > 5 && lineMm > 0
-          ? Math.max(1, Math.floor(usableH / lineMm)) : 0;
-        const placements = [];
-        // posByIndex[i] = 光标位于第 i 个字符之前时的纸面位置（mm），
-        // 供纸面自绘光标与点击定位使用；下标按码点计
-        const posByIndex = [];
-        const topForLine = (ln) => s.marginsMm.top
-          + (ln % Math.max(1, linesPerPage)) * lineMm + (lineMm - fontMm) / 2;
-        const pageForLine = (ln) => linesPerPage ? Math.floor(ln / linesPerPage) : 0;
         const chars = Array.from($("writeText").value);
-        let line = 0;
-        let x = 0;
-        const markPos = (i) => {
-          posByIndex[i] = {
-            x: s.marginsMm.left + x, top: topForLine(line),
-            line, page: pageForLine(line),
+        // 每字实际字号/间距/行距（全文默认 + 选区覆盖）
+        const types = chars.map((_, i) => effectiveTypeAt(i));
+        const fontMmAt = (i) => (types[i] ? types[i].fontSizePt : s.fontSizePt) * 0.3528;
+        const spacingAt = (i) => types[i] ? types[i].letterSpacingMm : s.letterSpacingMm;
+        const widthAt = (i) => fontMmAt(i) * charAdvanceFactor(chars[i]);
+
+        // ---- 第一步：断行（只看版心宽度，与分页无关） ----
+        const lines = [{ items: [], height: 0, breakBefore: false, page: 0, top: 0 }];
+        const placements = [];
+        const posRaw = new Array(chars.length + 1).fill(null);
+        let lineIdx = 0;
+        let x = 0; // 当前行已用宽度（mm，相对版心左边缘）
+        let pendingSpaceWidth = 0; // 待定空格宽（下一字放下才计入，行尾自动丢弃）
+        let newlineStreak = 0;
+        let squeezedGroup = []; // 本行行尾挤排的避头标点
+        const markPos = (i, xOverride) => {
+          posRaw[i] = {
+            x: xOverride == null ? x : xOverride,
+            line: lineIdx,
+            fontMm: fontMmAt(Math.min(i, Math.max(0, chars.length - 1))),
           };
         };
+        const newLine = (breakBefore) => {
+          lines.push({ items: [], height: 0, breakBefore: !!breakBefore, page: 0, top: 0 });
+          lineIdx += 1;
+          x = 0;
+          pendingSpaceWidth = 0;
+          squeezedGroup = [];
+        };
+        const place = (i, placeX) => {
+          const fm = fontMmAt(i);
+          const p = {
+            ch: chars[i], index: i, line: lineIdx, page: 0,
+            cellLeft: s.marginsMm.left + placeX, // mm，距纸张左边缘
+            cellTop: 0, // 分页后按行高算出
+            cellW: widthAt(i), fontMm: fm,
+          };
+          placements.push(p);
+          lines[lineIdx].items.push(p);
+          // 行高取该行内最大行距（字号 × 行距倍数）
+          lines[lineIdx].height = Math.max(lines[lineIdx].height,
+            fm * (types[i] ? types[i].lineHeight : s.lineHeight));
+          return p;
+        };
+        const isAlnum = (ch) => /[A-Za-z0-9]/.test(ch);
+        // 英文单词/数字串的结束下标（内部 .' - 连接的也算一词，如 3.14）
+        const tokenEnd = (i) => {
+          let j = i;
+          while (j < chars.length) {
+            if (isAlnum(chars[j])) { j++; continue; }
+            if ("'.-".includes(chars[j]) && j + 1 < chars.length
+              && isAlnum(chars[j + 1]) && j > i) { j++; continue; }
+            break;
+          }
+          return j;
+        };
+        const spanWidth = (from, to) => { // [from,to) 的总宽（不含末字间距）
+          let w = 0;
+          for (let k = from; k < to; k++) w += widthAt(k) + spacingAt(k);
+          return to > from ? w - spacingAt(to - 1) : 0;
+        };
+        const keepSpaceAt = (i) => {
+          let a = null, b = null;
+          for (let k = i - 1; k >= 0; k--) {
+            if (!/[ \t\u3000\u00a0]/.test(chars[k])) { a = chars[k]; break; }
+          }
+          for (let k = i + 1; k < chars.length; k++) {
+            if (!/[ \t\u3000\u00a0]/.test(chars[k])) { b = chars[k]; break; }
+          }
+          if (!a || !b || b === "\n" || b === "\f") return false;
+          return !removeSpaceBetween(a, b);
+        };
+
         for (let i = 0; i < chars.length; i++) {
           const ch = chars[i];
-          if (ch === "\r") { markPos(i); posByIndex[i + 1] = posByIndex[i]; continue; }
+          if (ch === "\r") { markPos(i); continue; }
           if (ch === "\n") {
             markPos(i);
-            line += 1; x = 0;
-            markPos(i + 1);
+            pendingSpaceWidth = 0;
+            newlineStreak += 1;
+            if (newlineStreak <= 2) newLine(); // 空行最多保留一个
             continue;
           }
-          if (ch === " " || ch === "\t" || ch === "　") {
+          if (ch === "\f") { // 强制分页：下一行从新页开始
             markPos(i);
-            x += (ch === " " ? fontMm * 0.5 : fontMm) + spacingMm;
-            if (usableW > 0 && x > usableW) { line += 1; x = 0; }
-            markPos(i + 1);
+            pendingSpaceWidth = 0;
+            newlineStreak = 0;
+            if (!(lineIdx === 0 && x === 0 && placements.length === 0)) {
+              newLine(true);
+            }
             continue;
           }
-          const w = fontMm * charAdvanceFactor(ch);
-          if (usableW > 0 && x > 0 && x + w > usableW + 0.001) { line += 1; x = 0; }
-          markPos(i);
-          placements.push({
-            ch,
-            index: i,
-            line,
-            page: pageForLine(line),
-            cellLeft: s.marginsMm.left + x, // mm，距纸张左边缘
-            // 字形在行高内垂直居中；cellTop 为距纸张上边缘的 mm
-            cellTop: topForLine(line),
-            cellW: w,
-            fontMm,
-          });
-          x += w + spacingMm;
-          markPos(i + 1);
+          if (ch === " " || ch === "\t" || ch === "　" || ch === "\u00a0") {
+            markPos(i);
+            // 连续空格折叠为一个；行首/汉字旁等该去掉的直接丢弃
+            if (!pendingSpaceWidth && x > 0 && keepSpaceAt(i)) {
+              pendingSpaceWidth = fontMmAt(i) * 0.5 + spacingAt(i);
+            }
+            continue;
+          }
+          newlineStreak = 0;
+          const w = widthAt(i);
+          let spaceW = x > 0 ? pendingSpaceWidth : 0;
+          if (x > 0 && usableW > 0 && !NO_LINE_START.includes(ch)) {
+            // 整词/开括号组放不下就整组换行（组宽超过整行则退回逐字拆）
+            let need = w;
+            if (isAlnum(ch) && (i === 0 || !isAlnum(chars[i - 1]))) {
+              need = Math.max(need, spanWidth(i, tokenEnd(i)));
+            }
+            if (NO_LINE_END.includes(ch)) {
+              let j = i;
+              while (j < chars.length && NO_LINE_END.includes(chars[j])) j++;
+              let groupEnd = j;
+              if (j < chars.length && isAlnum(chars[j])) groupEnd = tokenEnd(j);
+              else if (j < chars.length && !/\s/.test(chars[j])) groupEnd = j + 1;
+              need = Math.max(need, spanWidth(i, groupEnd));
+            }
+            if (x + spaceW + need > usableW + 0.001 && need <= usableW + 0.001) {
+              newLine();
+              spaceW = 0;
+            }
+          }
+          if (x > 0 && usableW > 0 && x + spaceW + w > usableW + 0.001) {
+            if (NO_LINE_START.includes(ch)) {
+              // 避头：标点不落行首，挤到本行行尾（左移贴齐版心右缘，
+              // 连续多个时整组压缩重排，绝不溢出版心）
+              const placeX = Math.max(0, Math.min(x + spaceW, usableW - w));
+              markPos(i, placeX);
+              squeezedGroup.push(place(i, placeX));
+              const total = squeezedGroup.reduce((sum, q) => sum + q.cellW, 0);
+              let gx = Math.max(0, usableW - total);
+              for (const q of squeezedGroup) {
+                q.cellLeft = s.marginsMm.left + gx;
+                if (posRaw[q.index]) posRaw[q.index].x = gx;
+                gx += q.cellW;
+              }
+              x = usableW + spacingAt(i); // 下一字必然换行（除非也是避头标点）
+              pendingSpaceWidth = 0;
+              continue;
+            }
+            newLine();
+            spaceW = 0;
+          }
+          const placeX = x + spaceW;
+          markPos(i, placeX);
+          place(i, placeX);
+          squeezedGroup = [];
+          x = placeX + w + spacingAt(i);
+          pendingSpaceWidth = 0;
         }
-        if (!posByIndex.length) markPos(0);
+        markPos(chars.length, x + (x > 0 ? pendingSpaceWidth : 0));
+        for (let i = 0; i < posRaw.length; i++) {
+          if (!posRaw[i]) posRaw[i] = posRaw[i - 1] || { x: 0, line: 0, fontMm: globalFontMm };
+        }
+
+        // ---- 第二步：分页（按每行实际行高累计，超出版心进下一页） ----
+        let page = 0;
+        let y = 0; // 当前页已用高度（mm，相对版心上边缘）
+        const lineBoxes = [];
+        lines.forEach((ln, idx) => {
+          if (!ln.height) ln.height = globalLineMm; // 空行按全文行距
+          if (ln.breakBefore && idx > 0) { page += 1; y = 0; }
+          if (y > 0 && usableH > 0 && y + ln.height > usableH + 0.001) {
+            page += 1; y = 0;
+          }
+          ln.page = page;
+          ln.top = s.marginsMm.top + y;
+          y += ln.height;
+          lineBoxes.push({ line: idx, page, top: ln.top, height: ln.height });
+          for (const p of ln.items) {
+            p.page = page;
+            p.cellTop = ln.top + (ln.height - p.fontMm) / 2; // 字形在行高内居中
+          }
+        });
+        // posByIndex[i] = 光标位于第 i 个字符之前时的纸面位置（mm），
+        // 供纸面自绘光标与点击定位使用；下标按码点计，x 钳制在版心内
+        const posByIndex = posRaw.map((raw) => {
+          const ln = lines[raw.line] || lines[0];
+          return {
+            x: s.marginsMm.left + clamp(raw.x, 0, Math.max(0, usableW)),
+            top: ln.top + (ln.height - raw.fontMm) / 2,
+            line: raw.line, page: ln.page, fontMm: raw.fontMm,
+          };
+        });
         // totalPages 含文末换行撑出的空白页（光标可停在那一页继续打字）；
         // contentPages 只数到最后一个字所在页，G-code 按它组织，
         // 文末空白页不生成、中间空白页保留以对齐纸张顺序
-        const totalLines = line + 1;
-        const totalPages = linesPerPage
-          ? Math.floor((totalLines - 1) / linesPerPage) + 1 : 1;
+        const totalPages = lines[lines.length - 1].page + 1;
         const contentPages = placements.length
           ? placements[placements.length - 1].page + 1 : 0;
         return {
-          settings: s, fontMm, lineMm, usableW, usableH, linesPerPage,
-          placements, posByIndex, totalLines, totalPages, contentPages,
+          settings: s, fontMm: globalFontMm, lineMm: globalLineMm,
+          usableW, usableH,
+          linesPerPage: usableH > 5 && globalLineMm > 0
+            ? Math.max(1, Math.floor(usableH / globalLineMm)) : 0,
+          placements, posByIndex, lineBoxes,
+          totalLines: lines.length, totalPages, contentPages,
         };
       }
 
-      // 一笔中线点列 -> 纸面 mm 坐标：x 距左边缘，yTop 距上边缘（预览），
-      // y 距下边缘（G-code，GRBL 常规原点在左下）
+      // 一笔中线点列 -> 纸面 mm 坐标：x 距左边缘、yTop 距上边缘（预览），
+      // y 距下边缘（G-code，GRBL 常规原点在左下）。x 按字格实际宽度
+      // cellW 缩放（半角字形不被拉宽），y 按该字字号 fontMm 缩放
       function strokePointsMm(placement, stroke, paperHeightMm) {
         return stroke.map((pt) => {
-          const x = placement.cellLeft + (pt[0] / GLYPH_GRID) * placement.fontMm;
+          const x = placement.cellLeft + (pt[0] / GLYPH_GRID) * placement.cellW;
           const yTop = placement.cellTop
             + (1 - (pt[1] + GLYPH_Y_OFFSET) / GLYPH_GRID) * placement.fontMm;
           return { x, yTop, y: paperHeightMm - yTop };
@@ -1926,6 +2730,22 @@
       }
 
       /* ---------------- 轨迹预览（canvas） ---------------- */
+      // 纸面按预览区可用宽高适配：整页尽量放大显示（缩放倍率再乘上去，
+      // 超出时预览区滚动）。日志已移到底部条，预览区纵向占满剩余高度
+      function fitPaper(s) {
+        const scroll = $("previewScroll");
+        const paper = $("paper");
+        if (!scroll || !paper) return;
+        let width;
+        if (window.innerWidth <= 880) {
+          width = Math.min(540, Math.max(240, scroll.clientWidth - 24));
+        } else {
+          const availW = Math.max(240, scroll.clientWidth - 40);
+          const availH = Math.max(240, scroll.clientHeight - 48);
+          width = Math.min(availW, availH * s.paperWidthMm / s.paperHeightMm);
+        }
+        paper.style.width = Math.round(width * state.zoom) + "px";
+      }
       function drawPreview(layout) {
         const canvas = $("strokeCanvas");
         const paper = $("paper");
@@ -1934,6 +2754,7 @@
         lastLayout = layout;
         updatePageControls(layout);
         const s = layout.settings;
+        fitPaper(s);
         const rect = paper.getBoundingClientRect();
         if (rect.width < 10 || rect.height < 10) return;
         // 同步透明输入层的字号/边距，让输入法候选窗大致跟随纸面光标；
@@ -1958,13 +2779,16 @@
         ctx.clearRect(0, 0, wPx, hPx);
         const scale = wPx / s.paperWidthMm; // px per mm
 
-        // 行线（版心内每行底部）
+        // 行线（当前页每行底部，按实际行高；选区改行距后行线随之移动）
         if (layout.usableW > 5 && layout.usableH > 5) {
           ctx.strokeStyle = "rgba(29, 95, 214, 0.14)";
           ctx.lineWidth = Math.max(1, dpr * 0.6);
           ctx.beginPath();
-          for (let i = 0; i < layout.linesPerPage; i++) {
-            const y = (s.marginsMm.top + (i + 1) * layout.lineMm) * scale;
+          const bottomLimit = (s.paperHeightMm - s.marginsMm.bottom) * scale;
+          for (const box of layout.lineBoxes) {
+            if (box.page !== state.currentPage) continue;
+            const y = (box.top + box.height) * scale;
+            if (y > bottomLimit + 0.5) continue;
             ctx.moveTo(s.marginsMm.left * scale, y);
             ctx.lineTo((s.paperWidthMm - s.marginsMm.right) * scale, y);
           }
@@ -1973,14 +2797,14 @@
 
         // 自绘光标：聚焦且闪烁相位为亮时，在光标位置画竖线
         const drawCursor = () => {
-          if (!editorFocused || !blinkOn) return;
+          if (!editorFocused || !blinkOn || state.selRange) return;
           const pos = layout.posByIndex[clamp(cursorIndex, 0, layout.posByIndex.length - 1)];
           if (!pos || pos.page !== state.currentPage) return;
           ctx.strokeStyle = "#1d5fd6";
           ctx.lineWidth = Math.max(1.6 * dpr, 0.35 * scale);
           ctx.beginPath();
           ctx.moveTo(pos.x * scale, pos.top * scale);
-          ctx.lineTo(pos.x * scale, (pos.top + layout.fontMm) * scale);
+          ctx.lineTo(pos.x * scale, (pos.top + (pos.fontMm || layout.fontMm)) * scale);
           ctx.stroke();
         };
 
@@ -2016,6 +2840,23 @@
 
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
+        // 分页隔离：只画当前页文字，并严格裁剪到版心范围，
+        // 下一页的文字行绝不出现在本页（挤排标点也已收在版心内）
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(s.marginsMm.left * scale, s.marginsMm.top * scale,
+          Math.max(0, layout.usableW) * scale,
+          Math.max(0, layout.usableH) * scale);
+        ctx.clip();
+        if (state.selRange) { // 选区高亮
+          ctx.fillStyle = "rgba(29, 95, 214, 0.20)";
+          for (const p of pagePlacements) {
+            if (p.index >= state.selRange.start && p.index < state.selRange.end) {
+              ctx.fillRect(p.cellLeft * scale, p.cellTop * scale,
+                p.cellW * scale, p.fontMm * scale);
+            }
+          }
+        }
         for (const p of pagePlacements) {
           const medians = strokeCache.get(p.ch);
           if (!medians) {
@@ -2045,6 +2886,7 @@
             ctx.stroke();
           }
         }
+        ctx.restore();
         drawCursor();
         $("statWrite").textContent = statText();
       }
@@ -2056,6 +2898,7 @@
         drawPreview();
         await ensureStrokes(text);
         if (token !== strokeRefreshToken) return;
+        reportMissingSummary(text);
         drawPreview();
       }
 
@@ -2113,10 +2956,12 @@
               log("warn", "纸面为空，请先点击纸面打字，再生成 G-code");
               return;
             }
-            const snapshot = $("writeText").value + JSON.stringify(layout.settings);
+            const snapshot = $("writeText").value + JSON.stringify(layout.settings)
+              + JSON.stringify(state.styleRuns);
             btn.textContent = "正在加载笔画数据…";
             await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
-            if (snapshot === $("writeText").value + JSON.stringify(getSettings())) break;
+            if (snapshot === $("writeText").value + JSON.stringify(getSettings())
+              + JSON.stringify(state.styleRuns)) break;
             if (attempt === 2) {
               layout = computeLayout();
               allPlacements = layout.placements;
@@ -2207,7 +3052,8 @@
             skippedUnique.length
               ? "; Skipped characters (no stroke data): " + skippedUnique.join(" ")
               : "; Skipped characters: none",
-            "; Stroke data: Make Me a Hanzi medians (Arphic Public License)",
+            "; Stroke data: Make Me a Hanzi medians (Arphic Public License)"
+              + " + built-in single-line glyphs (Latin/digits/punctuation/math)",
             "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm, margins "
               + m.top + "/" + m.right + "/" + m.bottom + "/" + m.left
               + "mm (top/right/bottom/left), font " + s.fontSizePt
@@ -2303,17 +3149,43 @@
       $("zoomIn").addEventListener("click", () => setZoom(state.zoom + 0.25));
       $("zoomOut").addEventListener("click", () => setZoom(state.zoom - 0.25));
 
-      /* ---------------- 纸面打字 ---------------- */
+      /* ---------------- 纸面打字与框选 ---------------- */
       // 透明 textarea 叠在纸面上：回车、退格、方向键、选区、粘贴、
-      // 中文输入法组合都由浏览器原生处理；canvas 按其内容绘制轨迹与光标
+      // 中文输入法组合都由浏览器原生处理；canvas 按其内容绘制轨迹、
+      // 光标与选区高亮。鼠标拖拽框选一段文字后，字号/字间距/行距
+      // 滑杆只改选中部分（见选区局部样式）；点击无拖拽则取消选区
+      // 放光标，Shift+点击扩展选区，Ctrl+Enter 插入分页符。
       const editorEl = $("writeText");
       let writeTextTimer = null;
       let blinkTimer = null;
+      let prevEditorText = editorEl.value;
 
       function syncCursorFromEditor() {
         const sel = editorEl.selectionStart;
         if (sel == null) return;
         cursorIndex = Array.from(editorEl.value.slice(0, sel)).length;
+      }
+      // 把 textarea 原生选区同步到 state.selRange（码点下标），
+      // 并让滑杆/作用范围提示跟随选区
+      function syncSelectionFromEditor() {
+        const s = editorEl.selectionStart, e = editorEl.selectionEnd;
+        let range = null;
+        if (s != null && e != null && e > s) {
+          range = {
+            start: Array.from(editorEl.value.slice(0, s)).length,
+            end: Array.from(editorEl.value.slice(0, e)).length,
+          };
+          if (range.end <= range.start) range = null;
+        }
+        const prev = state.selRange;
+        const changed = (!prev && !!range) || (!!prev && !range)
+          || (prev && range && (prev.start !== range.start || prev.end !== range.end));
+        state.selRange = range;
+        if (changed) {
+          syncTypeSliders();
+          updateScopeUI();
+        }
+        return changed;
       }
       function restartBlink() {
         blinkOn = true;
@@ -2327,21 +3199,40 @@
         clearTimeout(writeTextTimer);
         writeTextTimer = setTimeout(refreshStrokes, 200);
       }
-      // 文档解析等外部来源把文字填入纸面（同样可继续编辑）
+      // 文档解析等外部来源把文字填入纸面（同样可继续编辑）；
+      // 导入时做文本规范化，并清掉旧的选区局部样式
       function setPaperText(text) {
-        editorEl.value = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
+        editorEl.value = normalizeText(text);
+        prevEditorText = editorEl.value;
+        state.styleRuns = [];
+        state.selRange = null;
         cursorIndex = Array.from(editorEl.value).length;
         state.currentPage = 0; // 导入后先看第一页
+        syncTypeSliders();
+        updateScopeUI();
         updatePreview();
         scheduleStrokeRefresh();
       }
 
       editorEl.addEventListener("input", (e) => {
+        // 先按编辑位置平移/收缩选区样式区间，再重排版
+        adjustStyleRunsForEdit(prevEditorText, editorEl.value);
+        prevEditorText = editorEl.value;
         syncCursorFromEditor();
+        syncSelectionFromEditor();
         restartBlink();
         updatePreview({ followCursor: true });
         // 输入法组合中的拼音字母只作灰字反馈，不去加载笔画数据
         if (!isComposing && !e.isComposing) scheduleStrokeRefresh();
+      });
+      editorEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          const s = editorEl.selectionStart, en = editorEl.selectionEnd;
+          if (s == null) return;
+          editorEl.setRangeText("\f", s, en, "end");
+          editorEl.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       });
       editorEl.addEventListener("compositionstart", () => { isComposing = true; });
       editorEl.addEventListener("compositionend", () => {
@@ -2365,31 +3256,20 @@
       document.addEventListener("selectionchange", () => {
         if (document.activeElement !== editorEl) return;
         syncCursorFromEditor();
+        syncSelectionFromEditor();
         restartBlink();
         // 方向键/Home/End/PageUp/PageDown 把光标移过页界时跟随切页
         const layout = computeLayout();
         followCursorPage(layout);
         drawPreview(layout);
       });
-      // 点击纸面定位光标：按排版位置找最近的光标点；
-      // 点在文字下方空白处时最近点即文末。Shift+点击扩展选区
+      // 点击/拖拽纸面定位：按排版位置找最近的光标点（只在本页内找）；
+      // 点在文字下方空白处时最近点即本页末尾
       let pendingTap = null;
-      function applyPaperCursor(best, shiftKey, anchorCp) {
-        editorEl.focus();
-        const utf16 = (cpIndex) =>
-          Array.from(editorEl.value).slice(0, cpIndex).join("").length;
-        if (shiftKey && anchorCp != null) {
-          editorEl.setSelectionRange(utf16(Math.min(anchorCp, best)),
-            utf16(Math.max(anchorCp, best)));
-        } else {
-          editorEl.setSelectionRange(utf16(best), utf16(best));
-        }
-        cursorIndex = best;
-        restartBlink();
-        drawPreview();
-      }
-      editorEl.addEventListener("pointerdown", (e) => {
-        const layout = lastLayout || computeLayout();
+      let dragSelect = null;
+      const utf16Index = (cpIndex) =>
+        Array.from(editorEl.value).slice(0, cpIndex).join("").length;
+      function nearestIndexAt(e, layout) {
         const rect = $("paper").getBoundingClientRect();
         const xMm = (e.clientX - rect.left) / rect.width * layout.settings.paperWidthMm;
         const yMm = (e.clientY - rect.top) / rect.height * layout.settings.paperHeightMm;
@@ -2399,10 +3279,36 @@
         let bestScore = Infinity;
         layout.posByIndex.forEach((pos, i) => {
           if (!pos || pos.page !== state.currentPage) return;
-          const dy = Math.abs(yMm - (pos.top + layout.fontMm / 2));
+          const dy = Math.abs(yMm - (pos.top + (pos.fontMm || layout.fontMm) / 2));
           const score = dy * 3 + Math.abs(xMm - pos.x);
           if (score < bestScore) { bestScore = score; best = i; }
         });
+        return best;
+      }
+      function applyPaperCursor(best, shiftKey, anchorCp) {
+        editorEl.focus();
+        if (shiftKey && anchorCp != null) {
+          editorEl.setSelectionRange(utf16Index(Math.min(anchorCp, best)),
+            utf16Index(Math.max(anchorCp, best)));
+        } else {
+          editorEl.setSelectionRange(utf16Index(best), utf16Index(best));
+        }
+        cursorIndex = best;
+        syncSelectionFromEditor();
+        restartBlink();
+        drawPreview();
+      }
+      function applyDragSelection(anchor, best) {
+        editorEl.focus();
+        editorEl.setSelectionRange(utf16Index(Math.min(anchor, best)),
+          utf16Index(Math.max(anchor, best)));
+        cursorIndex = best;
+        syncSelectionFromEditor();
+        drawPreview();
+      }
+      editorEl.addEventListener("pointerdown", (e) => {
+        const layout = lastLayout || computeLayout();
+        const best = nearestIndexAt(e, layout);
         const anchorCp = editorEl.selectionStart == null ? null
           : Array.from(editorEl.value.slice(0, editorEl.selectionStart)).length;
         if (e.pointerType === "touch") {
@@ -2410,9 +3316,27 @@
           pendingTap = { best, shiftKey: e.shiftKey, anchorCp };
         } else {
           e.preventDefault();
-          applyPaperCursor(best, e.shiftKey, anchorCp);
+          dragSelect = {
+            anchor: e.shiftKey && anchorCp != null ? anchorCp : best,
+            startX: e.clientX, startY: e.clientY, moved: false,
+          };
+          try { editorEl.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+          if (e.shiftKey) applyDragSelection(dragSelect.anchor, best);
+          else applyPaperCursor(best, false, null); // 点击取消选区放光标
         }
       });
+      editorEl.addEventListener("pointermove", (e) => {
+        if (!dragSelect || !(e.buttons & 1)) return;
+        if (!dragSelect.moved
+          && Math.hypot(e.clientX - dragSelect.startX,
+            e.clientY - dragSelect.startY) < 4) return;
+        dragSelect.moved = true;
+        const layout = lastLayout || computeLayout();
+        applyDragSelection(dragSelect.anchor, nearestIndexAt(e, layout));
+      });
+      const endDrag = () => { dragSelect = null; };
+      editorEl.addEventListener("pointerup", endDrag);
+      editorEl.addEventListener("pointercancel", endDrag);
       editorEl.addEventListener("click", () => {
         if (!pendingTap) return;
         const tap = pendingTap;
@@ -2420,9 +3344,82 @@
         applyPaperCursor(tap.best, tap.shiftKey, tap.anchorCp);
       });
       if ("ResizeObserver" in window) {
-        new ResizeObserver(() => drawPreview()).observe($("paper"));
+        new ResizeObserver(() => drawPreview()).observe($("previewScroll"));
       } else {
         window.addEventListener("resize", () => drawPreview());
+      }
+
+
+      // 上传文档自动匹配排版设置：纸张（匹配 A4/B5/A5 或自定义）、
+      // 方向、四边边距、主要字号与行距设到设置区，并汇报实际参数。
+      // 读不到的项保持当前设置不动。
+      function syncSeg(id, attr, value) {
+        $(id).querySelectorAll("button[data-" + attr + "]").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset[attr] === value)));
+      }
+      function applyDocLayout(layout) {
+        if (!layout) return false;
+        const parts = [];
+        const round1 = (v) => Math.round(v * 10) / 10;
+        if (layout.paperWidthMm > 0 && layout.paperHeightMm > 0) {
+          const orient = layout.orientation
+            || (layout.paperWidthMm > layout.paperHeightMm ? "landscape" : "portrait");
+          // 设置区以纵向尺寸为基准存纸张，横向时宽高互换显示
+          const baseW = orient === "landscape"
+            ? Math.min(layout.paperWidthMm, layout.paperHeightMm)
+            : layout.paperWidthMm;
+          const baseH = orient === "landscape"
+            ? Math.max(layout.paperWidthMm, layout.paperHeightMm)
+            : layout.paperHeightMm;
+          let matched = null;
+          for (const [name, size] of Object.entries(PAPER_SIZES)) {
+            if (Math.abs(size.w - baseW) <= 3.5 && Math.abs(size.h - baseH) <= 3.5) {
+              matched = name;
+              break;
+            }
+          }
+          state.paper = matched || "custom";
+          if (!matched) {
+            $("customW").value = round1(clamp(baseW, 50, 600));
+            $("customH").value = round1(clamp(baseH, 50, 600));
+          }
+          $("customSize").hidden = state.paper !== "custom";
+          syncSeg("paperSeg", "paper", state.paper);
+          state.orientation = orient;
+          syncSeg("orientSeg", "orient", orient);
+          parts.push((matched || ("自定义 " + round1(baseW) + "×" + round1(baseH) + "mm"))
+            + " " + (orient === "landscape" ? "横向" : "纵向"));
+        }
+        if (layout.marginsMm) {
+          const m = layout.marginsMm;
+          const setMargin = (id, v) => {
+            if (v != null && Number.isFinite(v)) $(id).value = round1(clamp(v, 0, 100));
+          };
+          setMargin("marginTop", m.top);
+          setMargin("marginRight", m.right);
+          setMargin("marginBottom", m.bottom);
+          setMargin("marginLeft", m.left);
+          if ([m.top, m.right, m.bottom, m.left].some((v) => v != null)) {
+            const show = (v) => v == null ? "—" : round1(v);
+            parts.push("边距 上" + show(m.top) + "/右" + show(m.right)
+              + "/下" + show(m.bottom) + "/左" + show(m.left) + "mm");
+          }
+        }
+        if (layout.fontSizePt > 0) {
+          state.globalType.fontSizePt = clamp(
+            Math.round(layout.fontSizePt * 2) / 2, 9, 36);
+          parts.push("字号 " + state.globalType.fontSizePt + "pt");
+        }
+        if (layout.lineHeight > 0) {
+          state.globalType.lineHeight = clamp(
+            Math.round(layout.lineHeight * 20) / 20, 1, 2.5);
+          parts.push("行距 " + state.globalType.lineHeight.toFixed(2));
+        }
+        if (!parts.length) return false;
+        state.selRange = null;
+        syncTypeSliders();
+        log("ok", "已自动匹配文档排版设置：" + parts.join("，"));
+        return true;
       }
 
       /* ---------------- 文件上传 ---------------- */
@@ -2457,8 +3454,14 @@
               log("warn", "文档中未提取到文字，纸面内容未改动");
               return;
             }
+            // 先自动匹配文档的纸张/边距/字号/行距，再填文字重新分页
+            const matched = applyDocLayout(result.layout);
+            if (!matched && (ext === "doc" || ext === "docx")) {
+              log("warn", "未能从文档读取页面设置，已保持当前纸张/边距/字号设置");
+            }
             setPaperText(result.text);
-            const count = Array.from(result.text.replace(/\s/g, "")).length;
+            const count = Array.from(
+              editorEl.value.replace(/[\s\f]/g, "")).length;
             const pages = computeLayout().totalPages;
             log("ok", "文档文字已填入纸面（" + count + " 字，共 " + pages
               + " 页），可直接在纸面上修改"
@@ -2580,9 +3583,9 @@
       updatePreview();
       setZoom(1);
       Backend.connectStatus();
-      log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
-      log("info", "点击右侧纸面即可直接打字，输入的文字实时按笔画轨迹预览");
-      log("info", "文字写满一页自动分页：预览一次显示一页，上方按钮翻页，光标跨页自动跟随");
+      log("info", "写字机排版已加载：汉字为标准楷体笔画，字母/数字/标点/数学符号为内置单线字形");
+      log("info", "点击右侧纸面即可直接打字，拖拽框选文字可只改选中部分的字号/字间距/行距");
+      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页，上传文档自动匹配其纸张/边距/字号/行距");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
