@@ -257,6 +257,28 @@
       }
       .style-scope b { color: var(--ink); }
       .style-scope .btn { min-height: 30px; padding: 3px 10px; font-size: 12.5px; margin-left: auto; }
+      .fit-switch {
+        flex: none; width: 40px; height: 22px; padding: 0;
+        border-radius: 999px; border: 1px solid var(--line-strong);
+        background: var(--panel); position: relative; cursor: pointer;
+      }
+      .fit-switch::after {
+        content: ""; position: absolute; top: 2px; left: 2px;
+        width: 16px; height: 16px; border-radius: 50%;
+        background: var(--ink-3); transition: left 0.15s, background 0.15s;
+      }
+      .fit-switch[aria-checked="true"] {
+        background: var(--accent); border-color: var(--accent);
+      }
+      .fit-switch[aria-checked="true"]::after {
+        left: 20px; background: var(--accent-ink);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .fit-switch::after { transition: none; }
+      }
+      .fit-name { font-weight: 650; color: var(--ink); flex: none; }
+      #fitInfo { flex: 1 1 140px; min-width: 0; }
+      #fitInfo .fit-warn { color: var(--warn); font-weight: 650; }
       [hidden] { display: none !important; }
 
       /* G-code 查看区 */
@@ -628,6 +650,12 @@
             <div class="style-scope">
               <span id="styleScopeText">滑杆作用范围：<b>全文</b>（在纸面上拖拽框选文字后，只改选中部分）</span>
               <button type="button" class="btn" id="btnClearSelStyle" disabled>清除选区样式</button>
+            </div>
+            <div class="style-scope" id="fitScope">
+              <button type="button" class="fit-switch" id="fitToggle" role="switch" aria-checked="false" aria-label="整页适配开关"></button>
+              <span class="fit-name">整页适配</span>
+              <span id="fitInfo">未开启：按原始字号排版，字多时会溢出到下一页</span>
+              <button type="button" class="btn" id="btnFitOne">适配到一页</button>
             </div>
           </div>
         </section>
@@ -2668,6 +2696,12 @@
         // 文档正文基准 {fontSizePt, letterSpacingMm, lineHeight}：
         // 导入后滑杆显示此值，调整时各字号/行距按比例缩放
         docBase: null,
+        // 整页适配：enabled 时把字号/字间距/行距/段距等比缩放
+        // （下限 70%），使内容装进目标页数不溢出。mode="pages"
+        // 按文档分页符的原页数适配（导入带分页符文档时自动开），
+        // mode="one" 适配到一页；scale/floorHit 为最近一次排版
+        // 实际生效的缩放比例与是否顶到下限仍溢出
+        fit: { enabled: false, mode: null, scale: 1, floorHit: false },
         selRange: null, // 当前选区 {start, end}（码点），无选区为 null
       };
 
@@ -2725,13 +2759,17 @@
         box.classList.toggle("invalid", !valid);
         $("statWarn").hidden = valid;
 
-        const fontMm = s.fontSizePt * 0.3528;
+        // 先排版拿到整页适配实际缩放后的字号/字间距，下面的
+        // 每行字数/每页行数估算与预览、G-code 用同一套度量
+        const layout = computeLayout();
+        const fontMm = layout.settings.fontSizePt * 0.3528;
+        const spacingMm = layout.settings.letterSpacingMm;
 
         // 估算：全角字宽 ≈ 字号高度，相邻字之间再加字间距（行尾不加）；
         // 行高 = 字号 × 行距
         const charsPerLine = valid
-          ? Math.max(1, Math.floor((usableW + s.letterSpacingMm)
-              / Math.max(fontMm * 0.5, fontMm + s.letterSpacingMm))) : 0;
+          ? Math.max(1, Math.floor((usableW + spacingMm)
+              / Math.max(fontMm * 0.5, fontMm + spacingMm))) : 0;
         const linesPerPage = valid ? Math.max(1, Math.floor(usableH / (fontMm * s.lineHeight))) : 0;
         $("statArea").textContent = valid
           ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—";
@@ -2744,7 +2782,6 @@
         $("paperCorner").textContent = W + " × " + H + " mm";
         syncTypeLabels();
 
-        const layout = computeLayout();
         if (opts && opts.followCursor) followCursorPage(layout);
         state.lastGcode = null; // 设置变更后旧 G-code 不再对应当前版面
         if (!$("gcodeViewer").hidden) {
@@ -2782,6 +2819,13 @@
         $(id).addEventListener("input", () => {
           const v = parseFloat($(id).value);
           if (!Number.isFinite(v)) return;
+          if (!state.selRange && state.fit.enabled) {
+            // 手动调全文滑杆以用户设置为准，整页适配自动关闭，
+            // 否则适配会反向缩放把手动调整抵消掉
+            state.fit.enabled = false;
+            state.fit.mode = null;
+            log("info", "已手动调整排版滑杆，整页适配自动关闭，恢复按滑杆值排版（需要时可重新打开适配开关）");
+          }
           if (state.selRange) {
             upsertStyleRun(state.selRange.start, state.selRange.end, prop, v);
           } else {
@@ -2806,6 +2850,44 @@
         updateScopeUI();
       });
 
+
+      // 整页适配开关：打开时有分页符按原页适配、无分页符适配
+      // 到一页；关闭恢复 100% 原始排版
+      $("fitToggle").addEventListener("click", () => {
+        if (state.fit.enabled) {
+          setFit(false, null);
+          updatePreview();
+          log("info", "整页适配已关闭，恢复 100% 原始字号排版");
+        } else {
+          const breaks = ($("writeText").value.match(/\f/g) || []).length;
+          setFit(true, breaks > 0 ? "pages" : "one");
+          updatePreview();
+          reportFit(lastLayout || computeLayout());
+        }
+      });
+      // 「适配到一页」：无分页符文档把全部内容缩放装进一页，
+      // 再次点击取消恢复 100%；含分页符时无法压成一页，
+      // 改为按原页适配并说明
+      $("btnFitOne").addEventListener("click", () => {
+        if (state.fit.enabled && state.fit.mode === "one") {
+          setFit(false, null);
+          updatePreview();
+          log("info", "已取消适配到一页，恢复 100% 原始字号排版");
+          return;
+        }
+        const breaks = ($("writeText").value.match(/\f/g) || []).length;
+        if (breaks > 0) {
+          setFit(true, "pages");
+          updatePreview();
+          log("warn", "文档含 " + breaks + " 个分页符，无法适配到一页，"
+            + "已改为按原页适配（每原页装进一页纸）");
+          reportFit(lastLayout || computeLayout());
+          return;
+        }
+        setFit(true, "one");
+        updatePreview();
+        reportFit(lastLayout || computeLayout());
+      });
 
       /* ---------------- 选区局部样式 ---------------- */
       // styleRuns 为互不重叠的区间段；增删覆盖时先在边界处切分，
@@ -3507,8 +3589,19 @@
         return out;
       }
 
-      function computeLayout() {
+      // 整页适配缩放下限：缩到 70% 还装不下就停在 70% 并警告，
+      // 不再继续缩小（字太小写字机写不清）
+      const FIT_MIN_SCALE = 0.7;
+      // 按给定缩放比例排版：字号/字间距/段距/缩进/固定行高全部
+      // 等比缩放（笔画数据是矢量坐标，任意缩放都精确），纸张与
+      // 页边距不缩放。fitScale=1 即原始排版
+      function computeLayoutScaled(fitScale) {
+        const k = fitScale > 0 ? fitScale : 1;
         const s = getSettings();
+        if (k !== 1) {
+          s.fontSizePt *= k;
+          s.letterSpacingMm *= k;
+        }
         const globalFontMm = s.fontSizePt * 0.3528;
         const globalLineMm = globalFontMm * s.lineHeight;
         const usableW = s.paperWidthMm - s.marginsMm.left - s.marginsMm.right;
@@ -3528,6 +3621,13 @@
             types[i] = resolveType(run);
           }
         }
+        if (k !== 1) {
+          for (const t of types) {
+            t.fontSizePt *= k;
+            t.letterSpacingMm *= k;
+            t.raiseMm *= k;
+          }
+        }
         const fontMmAt = (i) => (types[i] ? types[i].fontSizePt
           : s.fontSizePt) * 0.3528;
         const spacingAt = (i) => types[i]
@@ -3544,10 +3644,12 @@
         });
         if (n > 0) paraIdxOf[n] = paraIdxOf[n - 1];
         // 段落指标：段距/缩进随字号滑杆等比缩放，固定/最小行高
-        // 随字号与行距滑杆共同缩放，行距倍数随行距滑杆缩放
+        // 随字号与行距滑杆共同缩放，行距倍数随行距滑杆缩放。
+        // 整页适配时 s.fontSizePt 已含缩放比例，段距/缩进/固定
+        // 行高随之等比缩放；无文档基准时直接乘 k
         const base = state.docBase;
         const fontRatio = base && base.fontSizePt
-          ? s.fontSizePt / base.fontSizePt : 1;
+          ? s.fontSizePt / base.fontSizePt : k;
         const lineRatio = base && base.lineHeight
           ? s.lineHeight / base.lineHeight : 1;
         const paraMetricsCache = new Map();
@@ -3939,7 +4041,130 @@
             ? Math.max(1, Math.floor(usableH / globalLineMm)) : 0,
           placements, posByIndex, lineBoxes, underlineSegments,
           totalLines: lines.length, totalPages, contentPages,
+          fitScale: k,
         };
+      }
+
+      // 整页适配目标页数：mode="one" 为 1 页；mode="pages" 为
+      // 文档分页符划出的原页数（分页符数+1，尾随分页符的空白页
+      // 也算，与分页逻辑一致）。未开启返回 0
+      function fitTargetPages() {
+        if (!state.fit.enabled) return 0;
+        if (state.fit.mode === "one") return 1;
+        let breaks = 0;
+        for (const ch of $("writeText").value) {
+          if (ch === "\f") breaks += 1;
+        }
+        return breaks + 1;
+      }
+      // 排版入口（预览/分页/G-code 共用）：整页适配开启且原始
+      // 排版溢出目标页数时，二分找最大缩放比例（下限 70%）使
+      // 页数恰好装进目标；缩放只减小不放大，内容本来装得下时
+      // 保持 100%。顶到下限仍溢出则按 70% 排并标记 floorHit。
+      // 字号不是字体库写死的：笔画中线是矢量坐标，溢出源于
+      // 行高/字宽/段距与原文档的细微差异累积，等比缩放即可
+      // 把一原页恰好装回一页纸
+      function computeLayout() {
+        const target = fitTargetPages();
+        const baseLayout = computeLayoutScaled(1);
+        if (!target || baseLayout.totalPages <= target
+          || baseLayout.usableW <= 5 || baseLayout.usableH <= 5) {
+          state.fit.scale = 1;
+          state.fit.floorHit = false;
+          syncFitUI(baseLayout);
+          return baseLayout;
+        }
+        const atFloor = computeLayoutScaled(FIT_MIN_SCALE);
+        if (atFloor.totalPages > target) {
+          state.fit.scale = FIT_MIN_SCALE;
+          state.fit.floorHit = true;
+          syncFitUI(atFloor);
+          return atFloor;
+        }
+        let lo = FIT_MIN_SCALE, hi = 1, best = atFloor;
+        for (let i = 0; i < 12 && hi - lo > 0.001; i++) {
+          const mid = (lo + hi) / 2;
+          const lay = computeLayoutScaled(mid);
+          if (lay.totalPages <= target) { lo = mid; best = lay; }
+          else hi = mid;
+        }
+        state.fit.scale = lo;
+        state.fit.floorHit = false;
+        syncFitUI(best);
+        return best;
+      }
+      // 同步整页适配开关与缩放百分比显示（computeLayout 每次
+      // 排版后调用，文字不变时不重复写 DOM）
+      function syncFitUI(layout) {
+        const toggle = $("fitToggle");
+        if (!toggle) return;
+        const fit = state.fit;
+        toggle.setAttribute("aria-checked", String(fit.enabled));
+        $("btnFitOne").textContent =
+          fit.enabled && fit.mode === "one" ? "取消适配" : "适配到一页";
+        let html;
+        if (!fit.enabled) {
+          html = "未开启：按原始字号排版，字多时会溢出到下一页";
+        } else {
+          const modeText = fit.mode === "one"
+            ? "适配到一页" : "按原页适配";
+          const pct = Math.round(fit.scale * 100);
+          if (fit.floorHit) {
+            const target = fitTargetPages();
+            const pages = layout ? layout.totalPages : target + 1;
+            html = modeText + " · <span class=\"fit-warn\">缩放已到下限 "
+              + pct + "%，仍超出 " + (pages - target)
+              + " 页</span>（减小字号或边距可装下）";
+          } else if (fit.scale >= 0.999) {
+            html = modeText + " · 缩放 100%，内容正好装下";
+          } else if (fit.mode === "one") {
+            html = modeText + " · 缩放 <b>" + pct
+              + "%</b>（字号与行距等比缩小，不溢出）";
+          } else {
+            // 按原页适配用全文统一比例（取最密一页所需的缩放），
+            // 各页字号一致，不会一页大一页小
+            html = modeText + " · 全文统一缩放 <b>" + pct
+              + "%</b>（各页字号一致，不溢出）";
+          }
+        }
+        const info = $("fitInfo");
+        if (info.innerHTML !== html) info.innerHTML = html;
+      }
+      // 开关/按钮/导入共用的适配状态切换；调用后由调用方
+      // updatePreview 重新排版并 reportFit 汇报
+      function setFit(enabled, mode) {
+        state.fit.enabled = !!enabled;
+        state.fit.mode = enabled ? mode : null;
+        if (!enabled) {
+          state.fit.scale = 1;
+          state.fit.floorHit = false;
+        }
+      }
+      // 把本次适配结果写进日志（导入/手动开关时调用，排版
+      // 过程中的比例变化只更新界面百分比，不刷日志）
+      function reportFit(layout) {
+        const fit = state.fit;
+        if (!fit.enabled || !layout) return;
+        const target = fitTargetPages();
+        const pct = Math.round(fit.scale * 100);
+        const modeText = fit.mode === "one"
+          ? "适配到一页" : "按原页 " + target + " 页";
+        if (fit.floorHit) {
+          log("warn", "整页适配：缩放已到下限 " + pct + "% 仍装不进 "
+            + target + " 页（当前 " + layout.totalPages
+            + " 页），已按 " + pct + "% 排版；减小字号/边距或"
+            + "关闭适配可恢复原始大小");
+        } else if (fit.scale < 0.999) {
+          log("ok", "整页适配已开启（" + modeText
+            + "）：字号与行距等比缩放至 " + pct + "%"
+            + (fit.mode === "pages"
+              ? "（全文统一比例，各页字号一致）" : "")
+            + "，内容恰好装进 " + layout.totalPages
+            + " 页，不再溢出；笔画为矢量坐标，缩放不影响字形");
+        } else {
+          log("ok", "整页适配已开启（" + modeText
+            + "）：内容在 100% 下正好装下，无需缩放");
+        }
       }
 
       // 一笔中线点列 -> 纸面 mm 坐标：x 距左边缘、yTop 距上边缘（预览），
@@ -4275,13 +4500,17 @@
               log("warn", emptyWarning());
               return;
             }
-            const snapshot = $("writeText").value + JSON.stringify(layout.settings)
+            // 快照用未缩放的 getSettings()+适配状态比对（layout.settings
+            // 已含整页适配缩放，不能直接与 getSettings 比）
+            const snapshot = $("writeText").value + JSON.stringify(getSettings())
+              + JSON.stringify(state.fit)
               + JSON.stringify(state.styleRuns)
               + JSON.stringify(state.paraStyles)
               + JSON.stringify(state.docBase);
             btn.textContent = "正在加载笔画数据…";
             await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
             if (snapshot === $("writeText").value + JSON.stringify(getSettings())
+              + JSON.stringify(state.fit)
               + JSON.stringify(state.styleRuns)
               + JSON.stringify(state.paraStyles)
               + JSON.stringify(state.docBase)) break;
@@ -4427,6 +4656,14 @@
               + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
             "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
               + "); replace with servo command if hardware uses a servo",
+            ...(state.fit.enabled && layout.fitScale < 0.999
+              ? ["; Page fit (" + (state.fit.mode === "one"
+                  ? "fit to one page" : "fit to original pages")
+                + "): font size and line spacing scaled to "
+                + Math.round(layout.fitScale * 100)
+                + "% so content does not overflow; font size above"
+                + " is the effective scaled size"]
+              : []),
             ...(state.docBase || state.paraStyles.length
               ? ["; Rich text format preserved from document: per-run "
                 + "size/bold/underline, paragraph alignment/spacing; "
@@ -4463,6 +4700,11 @@
               : "共 " + contentPages + " 页，")
             + writtenChars + " 字，"
             + strokeCount + " 笔，共 " + lines.length + " 行");
+          if (state.fit.enabled && layout.fitScale < 0.999) {
+            log("info", "整页适配生效：G-code 坐标按缩放 "
+              + Math.round(layout.fitScale * 100)
+              + "% 后的字号/行距生成，与预览一致");
+          }
           log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
             + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
             + f(maxY) + "，原点为纸面左下角）");
@@ -4882,6 +5124,13 @@
             if (!matched && (ext === "doc" || ext === "docx")) {
               log("warn", "未能从文档读取页面设置，已保持当前纸张/边距/字号设置");
             }
+            // 带分页符（含 Word 保存的原分页位置）的文档默认开启
+            // 按原页适配：每原页等比缩放装进一页纸，不因排版度量
+            // 的细微差异溢出成两页；无分页符则关闭适配，用户可点
+            // 「适配到一页」手动开启
+            const pageBreaks = (result.text.match(/\f/g) || []).length;
+            if (pageBreaks > 0) setFit(true, "pages");
+            else setFit(false, null);
             setPaperText(result.text, result.rich);
             for (const note of result.notes || []) log("warn", note);
             if (result.rich) {
@@ -4910,10 +5159,17 @@
             }
             const count = Array.from(
               editorEl.value.replace(/[\s\f]/g, "")).length;
-            const pages = computeLayout().totalPages;
+            const layout = computeLayout();
+            const pages = layout.totalPages;
             log("ok", "文档文字已填入纸面（" + count + " 字，共 " + pages
               + " 页），可直接在纸面上修改"
               + (pages > 1 ? "，用预览区上方按钮翻页" : ""));
+            if (pageBreaks > 0) {
+              reportFit(layout);
+            } else if (pages > 1) {
+              log("info", "文档无分页符，未自动适配；如需把全部内容"
+                + "缩放装进一页，点排版设置里的「适配到一页」");
+            }
           }
         });
       }
@@ -5041,7 +5297,7 @@
       Backend.connectStatus();
       log("info", "写字机排版已加载：汉字为标准楷体笔画，英文/数字/ASCII 标点为 Hershey Simplex 单线字体（公开领域，比例宽），中文标点/数学符号为内置单线字形");
       log("info", "点击中间纸面即可直接打字，拖拽框选文字可只改选中部分的字号/字间距/行距");
-      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页；上传 .doc/.docx 按文档每字字号、加粗、下划线与每段对齐/段距/行距/缩进排版，滑杆为正文值、调整时整体等比缩放");
+      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页；上传 .doc/.docx 按文档每字字号、加粗、下划线与每段对齐/段距/行距/缩进排版，滑杆为正文值、调整时整体等比缩放；带分页符的文档导入时自动开启整页适配（等比缩放装进原页数不溢出），无分页符可用「适配到一页」");
       log("info", "正在解压内嵌笔画数据，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
