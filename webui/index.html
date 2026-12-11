@@ -2476,7 +2476,8 @@
       // （2*o*LATIN_SCALE 个字号），数学符号占 0.75 个，其余半角占半个；
       // 每个字之后再加该字的字间距（选区可单独
       // 设置），即横向步进 = 字宽 + 字间距，行尾字间距不占版心。
-      // 排版规则：文本规范化（空格折叠/行首尾修剪/空行最多一个）、
+      // 排版规则：纸面文本按原样排版（每个空格逐个占宽，连续空行
+      // 全部保留；空格折叠/空行收敛等规范化只在文档导入时做一次）、
       // 避头尾（，。！？；：、）」』% 等不出现在行首，挤到上一行行尾；
       // （「『《 等不出现在行尾，随下一字一起换行）、英文单词/数字串
       // 整词换行（放不下整行才拆）、\f 为强制分页（文档分页符/Ctrl+Enter）。
@@ -2511,8 +2512,9 @@
       }
       // 导入文本规范化：行首行尾空格修剪、连续空格（含全角空格/制表符）
       // 折叠为一个、空行最多保留一个、分页符前后不留空行。
-      // 纸面手打文本不直接改写（避免打扰光标/输入法），computeLayout
-      // 按同一规则逻辑排版，预览与 G-code 结果一致。
+      // 只在文档导入填入纸面时调用一次（setPaperText）；导入后用户
+      // 手动输入/编辑的空格与空行一律原样保留，computeLayout 不再
+      // 做任何折叠或清理，预览与 G-code 按实际字符位置一致。
       function normalizeText(text) {
         // 分页符先换成占位符，避免 trim 把 \f 当空白删掉
         let out = String(text == null ? "" : text)
@@ -2548,9 +2550,7 @@
         const placements = [];
         const posRaw = new Array(chars.length + 1).fill(null);
         let lineIdx = 0;
-        let x = 0; // 当前行已用宽度（mm，相对版心左边缘）
-        let pendingSpaceWidth = 0; // 待定空格宽（下一字放下才计入，行尾自动丢弃）
-        let newlineStreak = 0;
+        let x = 0; // 当前行已用宽度（mm，相对版心左边缘，含空格占宽）
         let squeezedGroup = []; // 本行行尾挤排的避头标点
         const markPos = (i, xOverride) => {
           posRaw[i] = {
@@ -2563,7 +2563,6 @@
           lines.push({ items: [], height: 0, breakBefore: !!breakBefore, page: 0, top: 0 });
           lineIdx += 1;
           x = 0;
-          pendingSpaceWidth = 0;
           squeezedGroup = [];
         };
         const place = (i, placeX) => {
@@ -2598,32 +2597,16 @@
           for (let k = from; k < to; k++) w += widthAt(k) + spacingAt(k);
           return to > from ? w - spacingAt(to - 1) : 0;
         };
-        const keepSpaceAt = (i) => {
-          let a = null, b = null;
-          for (let k = i - 1; k >= 0; k--) {
-            if (!/[ \t\u3000\u00a0]/.test(chars[k])) { a = chars[k]; break; }
-          }
-          for (let k = i + 1; k < chars.length; k++) {
-            if (!/[ \t\u3000\u00a0]/.test(chars[k])) { b = chars[k]; break; }
-          }
-          if (!a || !b || b === "\n" || b === "\f") return false;
-          return !removeSpaceBetween(a, b);
-        };
-
         for (let i = 0; i < chars.length; i++) {
           const ch = chars[i];
           if (ch === "\r") { markPos(i); continue; }
           if (ch === "\n") {
             markPos(i);
-            pendingSpaceWidth = 0;
-            newlineStreak += 1;
-            if (newlineStreak <= 2) newLine(); // 空行最多保留一个
+            newLine(); // 每个回车都换行，连续空行全部保留
             continue;
           }
           if (ch === "\f") { // 强制分页：下一行从新页开始
             markPos(i);
-            pendingSpaceWidth = 0;
-            newlineStreak = 0;
             if (!(lineIdx === 0 && x === 0 && placements.length === 0)) {
               newLine(true);
             }
@@ -2631,15 +2614,17 @@
           }
           if (ch === " " || ch === "\t" || ch === "　" || ch === "\u00a0") {
             markPos(i);
-            // 连续空格折叠为一个；行首/汉字旁等该去掉的直接丢弃
-            if (!pendingSpaceWidth && x > 0 && keepSpaceAt(i)) {
-              pendingSpaceWidth = fontMmAt(i) * 0.5 + spacingAt(i);
-            }
+            // 每个空格都实际占宽并推进光标：半角空格半个字号、
+            // 全角空格一个字号、制表符两个字号，再加该字字间距；
+            // 行首缩进、汉字旁、连续多个空格都原样保留。空格不进
+            // placements，预览不画笔画、G-code 只跳过书写位置。
+            const factor = ch === "　" ? 1 : ch === "\t" ? 2 : 0.5;
+            x += fontMmAt(i) * factor + spacingAt(i);
+            lines[lineIdx].height = Math.max(lines[lineIdx].height,
+              fontMmAt(i) * (types[i] ? types[i].lineHeight : s.lineHeight));
             continue;
           }
-          newlineStreak = 0;
           const w = widthAt(i);
-          let spaceW = x > 0 ? pendingSpaceWidth : 0;
           if (x > 0 && usableW > 0 && !NO_LINE_START.includes(ch)) {
             // 整词/开括号组放不下就整组换行（组宽超过整行则退回逐字拆）
             let need = w;
@@ -2654,16 +2639,15 @@
               else if (j < chars.length && !/\s/.test(chars[j])) groupEnd = j + 1;
               need = Math.max(need, spanWidth(i, groupEnd));
             }
-            if (x + spaceW + need > usableW + 0.001 && need <= usableW + 0.001) {
+            if (x + need > usableW + 0.001 && need <= usableW + 0.001) {
               newLine();
-              spaceW = 0;
             }
           }
-          if (x > 0 && usableW > 0 && x + spaceW + w > usableW + 0.001) {
+          if (x > 0 && usableW > 0 && x + w > usableW + 0.001) {
             if (NO_LINE_START.includes(ch)) {
               // 避头：标点不落行首，挤到本行行尾（左移贴齐版心右缘，
               // 连续多个时整组压缩重排，绝不溢出版心）
-              const placeX = Math.max(0, Math.min(x + spaceW, usableW - w));
+              const placeX = Math.max(0, Math.min(x, usableW - w));
               markPos(i, placeX);
               squeezedGroup.push(place(i, placeX));
               const total = squeezedGroup.reduce((sum, q) => sum + q.cellW, 0);
@@ -2674,20 +2658,17 @@
                 gx += q.cellW;
               }
               x = usableW + spacingAt(i); // 下一字必然换行（除非也是避头标点）
-              pendingSpaceWidth = 0;
               continue;
             }
             newLine();
-            spaceW = 0;
           }
-          const placeX = x + spaceW;
+          const placeX = x;
           markPos(i, placeX);
           place(i, placeX);
           squeezedGroup = [];
           x = placeX + w + spacingAt(i);
-          pendingSpaceWidth = 0;
         }
-        markPos(chars.length, x + (x > 0 ? pendingSpaceWidth : 0));
+        markPos(chars.length, x);
         for (let i = 0; i < posRaw.length; i++) {
           if (!posRaw[i]) posRaw[i] = posRaw[i - 1] || { x: 0, line: 0, fontMm: globalFontMm };
         }
