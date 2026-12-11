@@ -899,56 +899,96 @@
       /* ================================================================
          笔画中线数据（Make Me a Hanzi，Arphic Public License）
          ----------------------------------------------------------------
-         FONT_DATA_BASE 为笔画数据根路径，单字文件名为「字.json」，
-         内容含 medians 字段（每笔一条中线点列）。
-         当前默认从 CDN 按字加载 hanzi-writer-data 的单字 JSON；
-         嵌入 ESP32 后改为从 SD 卡路径加载，例如：
-           const FONT_DATA_BASE = "/fontdata/";
-         全字集数据文件 medians.json 已随仓库提供，后续写入 SD 卡，
-         由固件按字提供同名 JSON（或预先拆成单字文件放入 /fontdata/）。
+         字体库按 Unicode 码点高位十六进制数字分片：
+         fontdata/medians/{2..9}.json，每片是 {字: medians} 对象
+         （medians 为每笔一条中线点列）。按字算出分片名
+         (codePoint >> 12).toString(16)，整片 fetch 后缓存、片内查字；
+         分片名不在 2..9 的字符（英文字母、数字、标点等）无笔画数据。
+         FONT_DATA_BASE 当前指向 GitHub 仓库 raw 地址；
+         嵌入 ESP32 后把 FONT_DATA_BASE 改为 SD 卡相对路径
+         "fontdata/medians/"，分片文件原样拷到 SD 卡同名目录即可。
          medians 坐标：1024 网格，y 向上，基线偏移约 124
          （y ∈ [-124, 900]，字形恰好填满一个字号方格）。
          ================================================================ */
-      const FONT_DATA_BASE = "https://cdn.jsdelivr.net/npm/hanzi-writer-data@2.0.1/";
+      // 嵌入 ESP32 后改成 SD 卡相对路径："fontdata/medians/"
+      const FONT_DATA_BASE =
+        "https://raw.githubusercontent.com/Chens1108/esp32_gral_promote/main/fontdata/medians/";
       const GLYPH_GRID = 1024;
       const GLYPH_Y_OFFSET = 124;
       const strokeCache = new Map();   // 字 -> medians | null（null = 无数据）
       const strokePending = new Map(); // 字 -> Promise
+      const shardCache = new Map();    // 分片名 -> {字: medians}
+      const shardPending = new Map();  // 分片名 -> Promise
       const reportedMissing = new Set();
 
+      // 整片加载一个分片：失败自动重试一次，仍失败在日志里给出
+      // 具体 URL 与 HTTP 状态（或网络错误信息），方便排查
+      function loadShard(name) {
+        if (shardCache.has(name)) return Promise.resolve(shardCache.get(name));
+        if (shardPending.has(name)) return shardPending.get(name);
+        const url = FONT_DATA_BASE + name + ".json";
+        const attempt = () => fetch(url).then((r) => {
+          if (!r.ok) {
+            const err = new Error("HTTP " + r.status);
+            err.status = r.status;
+            throw err;
+          }
+          return r.json();
+        });
+        const p = attempt()
+          .catch(() => attempt()) // 自动重试一次
+          .then((data) => {
+            if (!data || typeof data !== "object") {
+              throw new Error("分片数据格式不对（应为 {字: medians} 对象）");
+            }
+            shardCache.set(name, data);
+            return data;
+          })
+          .catch((err) => {
+            log("warn", "笔画数据分片加载失败（已重试一次）：" + url
+              + "（" + (err.status ? "HTTP " + err.status : err.message)
+              + "），该分片的文字暂按缺字处理，恢复后再次生成会自动重试");
+            return null;
+          })
+          .finally(() => shardPending.delete(name));
+        shardPending.set(name, p);
+        return p;
+      }
+
       function loadCharStrokes(ch) {
-        // 缓存值：medians 数组 = 已加载；null = 数据源无此字（404）；
-        // false = 加载失败（网络等），下次刷新/生成时重试
+        // 缓存值：medians 数组 = 已加载；null = 数据源无此字；
+        // false = 分片加载失败，下次刷新/生成时重试
         if (strokeCache.has(ch) && strokeCache.get(ch) !== false) {
           return Promise.resolve(strokeCache.get(ch));
         }
         if (strokePending.has(ch)) return strokePending.get(ch);
-        const p = fetch(FONT_DATA_BASE + encodeURIComponent(ch) + ".json")
-          .then((r) => {
-            if (!r.ok) {
-              const err = new Error("HTTP " + r.status);
-              err.status = r.status;
-              throw err;
+        const shardName = (ch.codePointAt(0) >> 12).toString(16);
+        if (!/^[2-9]$/.test(shardName)) {
+          // 分片只覆盖 2..9（常用汉字区）；其余字符无笔画数据
+          strokeCache.set(ch, null);
+          if (!reportedMissing.has(ch)) {
+            reportedMissing.add(ch);
+            log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
+          }
+          return Promise.resolve(null);
+        }
+        const p = loadShard(shardName)
+          .then((shard) => {
+            if (!shard) {
+              strokeCache.set(ch, false);
+              return null;
             }
-            return r.json();
-          })
-          .then((data) => {
-            const medians = data && Array.isArray(data.medians) ? data.medians : null;
-            if (!medians) throw new Error("数据缺少 medians 字段");
+            const medians = shard[ch];
+            if (!Array.isArray(medians)) {
+              strokeCache.set(ch, null);
+              if (!reportedMissing.has(ch)) {
+                reportedMissing.add(ch);
+                log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
+              }
+              return null;
+            }
             strokeCache.set(ch, medians);
             return medians;
-          })
-          .catch((err) => {
-            strokeCache.set(ch, err.status === 404 ? null : false);
-            if (!reportedMissing.has(ch)) {
-              reportedMissing.add(ch);
-              if (err.status === 404) {
-                log("warn", "「" + ch + "」暂无笔画数据，预览以灰字显示，生成 G-code 时跳过");
-              } else {
-                log("warn", "笔画数据加载失败：「" + ch + "」（" + err.message + "），预览以灰字显示");
-              }
-            }
-            return null;
           })
           .finally(() => strokePending.delete(ch));
         strokePending.set(ch, p);
@@ -1614,7 +1654,7 @@
       setMachineStatus("空闲");
       log("info", "写字机排版已加载：字体为标准楷体笔画（Make Me a Hanzi 中线数据）");
       log("info", "点击右侧纸面即可直接打字，输入的文字实时按笔画轨迹预览");
-      log("info", "正在按字加载笔画数据，预览轨迹即实际书写轨迹");
+      log("info", "正在加载笔画数据分片，预览轨迹即实际书写轨迹");
       refreshStrokes().then(() => {
         const chars = uniqueTextChars($("writeText").value);
         const loaded = chars.filter((c) => strokeCache.get(c)).length;
