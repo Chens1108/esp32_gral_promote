@@ -241,10 +241,66 @@ namespace WebUI {
 
     //Root of Webserver/////////////////////////////////////////////////////
 
+#    ifdef ENABLE_SD_CARD
+    // 写字机：从 SD 卡流式发送一个静态文件。
+    // 网页有 3.4MB，整文件读进内存会爆，所以 1KB 一块边读边发。
+    // path 是 SD 卡上的绝对路径，如 /webui/index.html、/fontdata/medians/4.json。
+    // 同名 .gz 存在时优先发压缩版并带 Content-Encoding: gzip 头。
+    // 文件不存在或 SD 忙（正在书写/上传）时返回 false，由调用方决定回退或报错。
+    bool Web_Server::send_sd_file(const String& path) {
+        if (get_sd_state(true) != SDState::Idle) {
+            return false;  // SD 忙或没卡：不抢，免得打断书写任务
+        }
+        String realPath    = path;
+        bool   gzipped     = false;
+        if (SD.exists(path + ".gz")) {
+            realPath = path + ".gz";
+            gzipped  = true;
+        } else if (!SD.exists(path)) {
+            return false;
+        }
+        File file = SD.open(realPath, FILE_READ);
+        if (!file || file.isDirectory()) {
+            if (file) {
+                file.close();
+            }
+            return false;
+        }
+        set_sd_state(SDState::BusyUploading);
+        _webserver->setContentLength(file.size());
+        if (gzipped) {
+            _webserver->sendHeader("Content-Encoding", "gzip");
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, getContentType(path), "");
+        uint8_t buf[1024];
+        while (file.available()) {
+            int v = file.read(buf, sizeof(buf));
+            if (v <= 0) {
+                break;
+            }
+            _webserver->client().write(buf, v);  // 按实际读到的字节数发，别补零
+            vTaskDelay(1 / portTICK_RATE_MS);    // 让出 CPU，别饿死运动控制任务
+        }
+        file.close();
+        set_sd_state(SDState::Idle);
+        return true;
+    }
+#    endif
+
     void Web_Server::handle_root() {
         String path        = "/index.html";
         String contentType = getContentType(path);
         String pathWithGz  = path + ".gz";
+#    ifdef ENABLE_SD_CARD
+        // 写字机：优先用 SD 卡上的新版网页（/webui/index.html，
+        // 其次 SD 根目录 /index.html），SD 上没有再回退 SPIFFS 原页面。
+        if (!_webserver->hasArg("forcefallback") || _webserver->arg("forcefallback") != "yes") {
+            if (send_sd_file("/webui/index.html") || send_sd_file("/index.html")) {
+                return;
+            }
+        }
+#    endif
         //if have a index.html or gzip version this is default root page
         if ((SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)) && !_webserver->hasArg("forcefallback") &&
             _webserver->arg("forcefallback") != "yes") {
@@ -277,55 +333,14 @@ namespace WebUI {
         String pathWithGz     = path + ".gz";
 
 #    ifdef ENABLE_SD_CARD
-        if ((path.substring(0, 4) == "/SD/")) {
-            //remove /SD
-            path = path.substring(3);
-            if (SDState::Idle != get_sd_state(true)) {
-                String content = "cannot open: ";
-                content += path + ", SD is not available.";
-
-                _webserver->send(500, "text/plain", content);
+        // 写字机：/fontdata/*（字体分片）和 /webui/* 直接映射 SD 卡同名路径；
+        // 旧 ESP3D 的 /SD/* 前缀保留兼容（去掉 /SD 后即 SD 卡路径）。
+        if (path.startsWith("/fontdata/") || path.startsWith("/webui/") || path.startsWith("/SD/")) {
+            String sdPath = path.startsWith("/SD/") ? path.substring(3) : path;
+            if (send_sd_file(sdPath)) {
+                return;
             }
-            if (SD.exists(pathWithGz) || SD.exists(path)) {
-                set_sd_state(SDState::BusyUploading);
-                if (SD.exists(pathWithGz)) {
-                    path = pathWithGz;
-                }
-                File datafile = SD.open(path);
-                if (datafile) {
-                    vTaskDelay(1 / portTICK_RATE_MS);
-                    size_t totalFileSize = datafile.size();
-                    size_t i             = 0;
-                    bool   done          = false;
-                    _webserver->setContentLength(totalFileSize);
-                    _webserver->send(200, contentType, "");
-                    uint8_t buf[1024];
-                    while (!done) {
-                        vTaskDelay(1 / portTICK_RATE_MS);
-                        int v = datafile.read(buf, 1024);
-                        if ((v == -1) || (v == 0)) {
-                            done = true;
-                        } else {
-                            _webserver->client().write(buf, 1024);
-                            i += v;
-                        }
-
-                        if (i >= totalFileSize) {
-                            done = true;
-                        }
-                    }
-                    datafile.close();
-                    if (i != totalFileSize) {
-                        //error: TBD
-                    }
-                    set_sd_state(SDState::Idle);
-                    return;
-                }
-                set_sd_state(SDState::Idle);
-            }
-            String content = "cannot find ";
-            content += path;
-            _webserver->send(404, "text/plain", content);
+            _webserver->send(404, "text/plain", "cannot find " + sdPath + " on SD card (or SD busy)");
             return;
         } else
 #    endif
@@ -457,6 +472,18 @@ namespace WebUI {
             cmd = _webserver->arg("commandText");
         } else {
             _webserver->send(200, "text/plain", "Invalid command");
+            return;
+        }
+        // 写字机：单字符实时指令（? 查询状态、! 暂停、~ 继续、0x18 软复位）
+        // 必须在 trim 之前处理——String::trim 会把 0x18 当空白删掉，
+        // 急停就 silently 失效了。实时指令直接进串口缓冲，不加换行。
+        if (cmd.length() == 1 && is_realtime_command((uint8_t)cmd[0])) {
+            if (auth_level == AuthenticationLevel::LEVEL_GUEST) {
+                _webserver->send(401, "text/plain", "Authentication failed!\n");
+                return;
+            }
+            bool ok = Serial2Socket.push(cmd.c_str());
+            _webserver->send(200, "text/plain", ok ? "" : "Error");
             return;
         }
         //if it is internal command [ESPXXX]<parameter>
@@ -1429,10 +1456,35 @@ namespace WebUI {
                 //**************
                 if (upload.status == UPLOAD_FILE_START) {
                     _upload_status = UploadStatusType::ONGOING;
-                    filename       = upload.filename;
-                    //on SD need to add / if not present
-                    if (filename[0] != '/') {
-                        filename = "/" + upload.filename;
+                    // 写字机：尊重 path 参数（网页用 /upload?path=/ 上传，
+                    // 以后传 /webui/、/fontdata/ 也靠它）。原代码忽略 path，
+                    // 文件一律落 SD 根目录。path 只取目录部分，文件名只取
+                    // 最后一截，防止 ../ 之类路径穿越。
+                    String dir = _webserver->hasArg("path") ? _webserver->arg("path") : String("/");
+                    dir.trim();
+                    if (dir.length() == 0 || dir[0] != '/') {
+                        dir = "/" + dir;
+                    }
+                    if (!dir.endsWith("/")) {
+                        dir += "/";
+                    }
+                    String base = upload.filename;
+                    int    slash = base.lastIndexOf('/');
+                    if (slash >= 0) {
+                        base = base.substring(slash + 1);
+                    }
+                    filename = dir + base;
+                    // 目标目录不存在就逐级建（SD.open 不会自动建目录）
+                    if (get_sd_state(true) == SDState::Idle) {
+                        String partial = "";
+                        for (int i = 1; i < (int)dir.length(); i++) {
+                            if (dir[i] == '/') {
+                                partial = dir.substring(0, i);
+                                if (partial.length() > 0 && !SD.exists(partial)) {
+                                    SD.mkdir(partial);
+                                }
+                            }
+                        }
                     }
                     //check if SD Card is available
                     if (get_sd_state(true) != SDState::Idle) {
@@ -1584,20 +1636,17 @@ namespace WebUI {
                 _socket_server->broadcastTXT(s);
             } break;
             case WStype_TEXT:
-                //USE_SERIAL.printf("[%u] get Text: %s\n", num, payload);
-
-                // send message to client
-                // webSocket.sendTXT(num, "message here");
-
-                // send data to all connected clients
-                // webSocket.broadcastTXT("message here");
-                break;
             case WStype_BIN:
-                //USE_SERIAL.printf("[%u] get binary length: %u\n", num, length);
-                //hexdump(payload, length);
-
-                // send message to client
-                // webSocket.sendBIN(num, payload, length);
+                // 写字机：把浏览器发来的内容转发给 Grbl 内核。
+                // 原代码这里是空的，网页每 2 秒发的 "?" 状态查询
+                // 到不了内核，坐标/进度永远不更新。实时字符（? ! ~ 0x18）
+                // 由串口读取侧逐字识别，普通指令需自带换行结尾。
+                if (payload && length > 0 && length < 512) {
+                    char buf[512];
+                    memcpy(buf, payload, length);
+                    buf[length] = '\0';
+                    Serial2Socket.push(buf);
+                }
                 break;
             default:
                 break;
@@ -1647,6 +1696,8 @@ namespace WebUI {
             return "image/jpeg";
         } else if (file_name.endsWith(".ico")) {
             return "image/x-icon";
+        } else if (file_name.endsWith(".json")) {
+            return "application/json";  // 写字机字体分片
         } else if (file_name.endsWith(".xml")) {
             return "text/xml";
         } else if (file_name.endsWith(".pdf")) {

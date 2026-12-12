@@ -8,7 +8,13 @@
 // !!! For initial testing, start with test_drive.h which disables
 // all I/O pins
 // #include "Machines/atari_1020.h"
-#    include "Machines/test_drive.h"
+// #include "Machines/test_drive.h"
+
+// 写字机默认配置（XY+Z 三轴 + SD 卡 + 网页服务）。
+// 【烧录前先打开 writing_machine.h 核对引脚和机械参数】，
+// 引脚不对电机可能乱动。只想空跑固件验证网页时，
+// 把上面 test_drive.h 的注释去掉、把下面这行注释掉。
+#    include "Machines/writing_machine.h"
 
 // !!! For actual use, change the line above to select a board
 // from Machines/, for example:

@@ -90,6 +90,8 @@ namespace WebUI {
         static void pushError(int code, const char* st, bool web_error = 500, uint16_t timeout = 1000);
         static void cancelUpload();
 #ifdef ENABLE_SD_CARD
+        // 写字机：从 SD 卡流式发送静态文件（网页/字体分片），成功返回 true
+        static bool send_sd_file(const String& path);
         static void handle_direct_SDFileList();
         static void SDFile_direct_upload();
         static bool deleteRecursive(String path);
