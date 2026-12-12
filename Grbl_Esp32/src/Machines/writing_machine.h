@@ -5,134 +5,112 @@
 writing_machine.h
 Part of Grbl_ESP32
 
-写字机机器配置（XY + Z 三轴，Z 轴负责抬笔/落笔）。
-引脚默认按 Grbl_ESP32 官方三轴板 3axis_v4 的接法填写，
-。
+写字机机器配置，按用户 FluidNC 配置 config-fixed.yaml 的
+真实硬件填写（2026-12-12）：
+- 板：ESP32-WROOM
+- 运动学：CoreXY（Custom/CoreXY.cpp，无 MIDTBOT 几何修正）
+- X/Y：CoreXY 两电机，80 步/mm，行程 X300 Y200
+- Z：RC 舵机抬笔，GPIO17，50Hz，脉宽 500~1000us，
+  行程 8mm。映射假设：Z8=抬笔(500us)，Z0=落笔(1000us)，
+  依据是原 FluidNC 配置 startup 曾用 G92 Z8 把上电位置
+  定义为 Z8（抬笔位），且 min_pulse=1000/max_pulse=500
+  反向。实测若反了，把 DEFAULT_DIRECTION_INVERT_MASK
+  的 Z 位去掉并调整舵机校准，见下。
+- SD 卡 SPI：SCK16 MISO15 MOSI21 CS22，1MHz
+- 无限位开关：回零/硬限位/软限位全关，手动定位后写。
+- FluidNC 的 user_outputs digital0..5（GPIO14/13/4/19/18/5
+  启动全置高）用途不明，本固件未实现，未动这些引脚。
 
-抬笔方式说明：
-- 当前默认 Z 轴电机抬落笔，网页和 G-code 里抬笔是 G0 Z5、
-落笔是 G1 Z0。如果你的笔是舵机抬落，这个固件版本里
-没有现成的舵机抬笔实现（pen_laser.h 里的 USING_SERVO
-只是个没人用的宏），需要另外加代码，先按 Z 轴方案接。
-
-WiFi 说明：
-- 固件同一时间只跑一种模式：AP（机器自己发热点）或
-STA（连家里路由器），由设置项 Radio/Mode 决定，
-不是编译开关。首次上电默认 AP 模式，连上机器热点后
-打开网页即可；想改 STA 连路由器，用串口或网页指令
-设置 SSID/密码并把 Radio/Mode 改为 STA 后重启。
-- 网页服务（HTTP 80 端口 + WebSocket 81 端口）由
-Config.h 里的 ENABLE_WIFI / ENABLE_HTTP 控制，已开启。
-
-SD 卡说明：
-- SD 卡走 SPI，默认引脚见下面 GRBL_SPI_* 四个宏
-（ESP32 VSPI 默认脚）。网页文件放 SD 卡 /webui/index.html，
-字体分片放 /fontdata/，详见 webui/INTEGRATION.md。
+WiFi：AP 或 STA 二选一（Radio/Mode 设置），首次上电默认
+AP 热点 GRBL_ESP，密码 12345678，IP 192.168.0.1。
+网页在 Flash SPIFFS，字体分片在 SD 卡，详见
+webui/INTEGRATION.md。
 
 Grbl_ESP32 is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
-
-Grbl is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with Grbl_ESP32. If not, see <http://www.gnu.org/licenses/>.
 */
 
 #define MACHINE_NAME "WRITING_MACHINE"
 
-// ==================== 待改：电机引脚 ====================
-// X/Y/Z 三轴步进脉冲（STEP）和方向（DIR）引脚，
-// 按你的驱动板实际接线改。默认值是官方三轴板的接法。
-#define X_STEP_PIN GPIO_NUM_12
-#define X_DIRECTION_PIN GPIO_NUM_14
-#define Y_STEP_PIN GPIO_NUM_26
-#define Y_DIRECTION_PIN GPIO_NUM_15
-#define Z_STEP_PIN GPIO_NUM_27 // Z 轴 = 抬笔/落笔
-#define Z_DIRECTION_PIN GPIO_NUM_33
+// CoreXY 运动学（不要定义 MIDTBOT，那是 midTbot 的几何修正）
+#define CUSTOM_CODE_FILENAME "../Custom/CoreXY.cpp"
 
-// 步进驱动使能脚（低电平使能的驱动板常见）。不用可注释掉。
-#define STEPPERS_DISABLE_PIN GPIO_NUM_13
+// ==================== 电机引脚（FluidNC 实测接线） ====================
+#define X_STEP_PIN GPIO_NUM_25
+#define X_DIRECTION_PIN GPIO_NUM_26 // FluidNC :high = 方向取反，见下方掩码
+#define X_DISABLE_PIN GPIO_NUM_27   // FluidNC :high = 高电平禁用（驱动使能低有效）
+#define Y_STEP_PIN GPIO_NUM_33
+#define Y_DIRECTION_PIN GPIO_NUM_32 // FluidNC :low = 不取反
+#define Y_DISABLE_PIN GPIO_NUM_23
+#define Z_SERVO_PIN GPIO_NUM_17 // RC 舵机抬笔
 
-// ==================== 待改：限位开关引脚 ====================
-// 回零（$H）要用。没接限位开关就先别开下面的回零使能，
-// 否则回零会一直找开关撞机。默认值是官方三轴板的接法。
-#define X_LIMIT_PIN GPIO_NUM_17
-#define Y_LIMIT_PIN GPIO_NUM_4
-#define Z_LIMIT_PIN GPIO_NUM_16
+// 无限位开关，不定义 X/Y/Z_LIMIT_PIN（默认 UNDEFINED_PIN）
 
-// ==================== 待改：SD 卡 SPI 引脚 ====================
-// SD 卡模块接 ESP32 的 VSPI：SCK=18 MISO=19 MOSI=23 CS=5。
-// 你的 SD 模块如果接的不是这四个脚，改这里。
-#define GRBL_SPI_SCK GPIO_NUM_18
-#define GRBL_SPI_MISO GPIO_NUM_19
-#define GRBL_SPI_MOSI GPIO_NUM_23
-#define GRBL_SPI_SS GPIO_NUM_5
-#define GRBL_SPI_FREQ 4000000 // SD 读卡不稳定时可降到 1000000；四个 SPI 脚要改必须连这个一起定义，否则会被 MachineCommon.h 的默认值覆盖
+// ==================== SD 卡 SPI ====================
+#define GRBL_SPI_SCK GPIO_NUM_16
+#define GRBL_SPI_MISO GPIO_NUM_15
+#define GRBL_SPI_MOSI GPIO_NUM_21
+#define GRBL_SPI_SS GPIO_NUM_22
+#define GRBL_SPI_FREQ 1000000 // 与 FluidNC 一致 1MHz；四个 SPI 脚要改必须连这个一起定义
 
-// 写字机没有主轴/激光，关掉
 #define SPINDLE_TYPE SpindleType::NONE
 
-// ==================== 待改：机械参数 ====================
-// 每毫米步数 = 电机每圈步数 × 细分 ÷ 皮带轮一圈走的毫米数。
-// 例：200 步电机、16 细分、GT2 皮带 20 齿轮（40mm/圈）
-// = 200×16÷40 = 80。丝杆则除以导程（如 T8 导程 8mm）。
-// 写字写出来大小不对就调这三个数（也可用 $100/$101/$102 在线改）。
+// ==================== 机械参数（FluidNC） ====================
 #define DEFAULT_X_STEPS_PER_MM 80.0
 #define DEFAULT_Y_STEPS_PER_MM 80.0
-#define DEFAULT_Z_STEPS_PER_MM 80.0
+#define DEFAULT_Z_STEPS_PER_MM 100.0 // 舵机轴，FluidNC 同值
 
-// 最大速度（mm/min）和加速度（mm/s^2），写字不用太快，
-// 太快笔画会抖。可用 $110~$112 / $120~$122 在线改。
-#define DEFAULT_X_MAX_RATE 3000.0
-#define DEFAULT_Y_MAX_RATE 3000.0
-#define DEFAULT_Z_MAX_RATE 1000.0
-#define DEFAULT_X_ACCELERATION 100.0
-#define DEFAULT_Y_ACCELERATION 100.0
-#define DEFAULT_Z_ACCELERATION 50.0
+#define DEFAULT_X_MAX_RATE 10000.0
+#define DEFAULT_Y_MAX_RATE 10000.0
+#define DEFAULT_Z_MAX_RATE 5000.0
+#define DEFAULT_X_ACCELERATION 1000.0
+#define DEFAULT_Y_ACCELERATION 1000.0
+#define DEFAULT_Z_ACCELERATION 500.0
 
-// 行程（mm，必须为正数）。按你的机器实际能走的范围改，
-// A4 纸面 210×297，行程要比纸面大一圈才放得下。
-// Z 行程就是抬笔高度范围，网页抬笔 Z5、落笔 Z0，留 20 足够。
-#define DEFAULT_X_MAX_TRAVEL 320.0
-#define DEFAULT_Y_MAX_TRAVEL 320.0
-#define DEFAULT_Z_MAX_TRAVEL 20.0
+#define DEFAULT_X_MAX_TRAVEL 300.0
+#define DEFAULT_Y_MAX_TRAVEL 200.0
+#define DEFAULT_Z_MAX_TRAVEL 8.0 // 舵机行程：Z0 落笔 ~ Z8 抬笔
+#define DEFAULT_Z_HOMING_MPOS 0.0
 
-// ==================== 回零与限位 ====================
-// 限位开关接好、方向确认无误后再把回零使能改成 1。
-// 没接开关时保持 0，网页点“回零”会报错但不会撞机，
-// 此时手动把笔移到纸面左下角，用 $X 解锁后直接写即可。
+// 舵机脉宽校准：固件基准 1000~2000us，Z 方向取反时
+// pulse_min=2000*(2-cal_min)，pulse_max=1000*(2-cal_max)。
+// cal 都取 1.5 => Z0=1000us（落笔），Z8=500us（抬笔），
+// 与 FluidNC min_pulse=1000/max_pulse=500 对应。
+// 也可用 $Z/RcServo/Cal/Min、$Z/RcServo/Cal/Max 在线微调。
+#define RC_SERVO_CAL_MIN_DEFAULT 1.5
+#define RC_SERVO_CAL_MAX_DEFAULT 1.5
+
+// ==================== 回零与限位（全关） ====================
 #define DEFAULT_HOMING_ENABLE 0
 #define DEFAULT_HARD_LIMIT_ENABLE 0
 #define DEFAULT_SOFT_LIMIT_ENABLE 0
-// 回零方向掩码：bit0=X bit1=Y bit2=Z，1 表示往正方向找开关。
-// 默认 0 = 三轴都往负方向。笔抬起方向和 Z 正方向要一致，
-// 不一致就改这个掩码的 Z 位或 DEFAULT_DIRECTION_INVERT_MASK。
-#define DEFAULT_HOMING_DIR_MASK 0
-#define DEFAULT_HOMING_FEED_RATE 200.0 // 找开关的慢速 mm/min
-#define DEFAULT_HOMING_SEEK_RATE 1000.0 // 找开关的快速 mm/min
+// Z 位=1 使舵机位置映射范围为 0..8（limitsMin/MaxPosition），
+// 与回零无关（回零已关）。X/Y 位保持 0。
+#define DEFAULT_HOMING_DIR_MASK (bit(Z_AXIS))
+#define DEFAULT_HOMING_FEED_RATE 200.0
+#define DEFAULT_HOMING_SEEK_RATE 1000.0
 #define DEFAULT_HOMING_DEBOUNCE_DELAY 250
-#define DEFAULT_HOMING_PULLOFF 3.0 // 回零后退开的距离 mm
+#define DEFAULT_HOMING_PULLOFF 3.0
 
-// 方向取反掩码：bit0=X bit1=Y bit2=Z，哪根轴方向反了就置 1。
-// 也可用 $3 在线改。限位开关是常开还是常闭用 $5 改。
-#define DEFAULT_DIRECTION_INVERT_MASK 0
+// 方向取反掩码 bit0=X bit1=Y bit2=Z：
+// X 取反（FluidNC gpio26:high），Y 不取反，Z 取反（舵机脉宽反向）。
+// 也可用 $3 在线改。注意：旧 NVS 设置会覆盖这些默认值，
+// 首次烧录后建议发 $RST=* 恢复默认再测。
+#define DEFAULT_DIRECTION_INVERT_MASK (bit(X_AXIS) | bit(Z_AXIS))
 #define DEFAULT_STEPPING_INVERT_MASK 0
-#define DEFAULT_INVERT_ST_ENABLE 0
-#define DEFAULT_INVERT_LIMIT_PINS 1 // 官方板限位默认取反，按你的开关改
+#define DEFAULT_INVERT_ST_ENABLE 0 // 禁用脚高电平=禁用，与 FluidNC :high 一致
+#define DEFAULT_INVERT_LIMIT_PINS 1
 #define DEFAULT_INVERT_PROBE_PIN 0
 
 // ==================== 其他默认 ====================
-#define DEFAULT_STEP_PULSE_MICROSECONDS 3
-#define DEFAULT_STEPPER_IDLE_LOCK_TIME 250 // 停机后电机保持锁定的时间（ms），255=一直锁
-#define DEFAULT_STATUS_REPORT_MASK 1 // 状态报告带机器坐标，网页解析坐标靠它
+#define DEFAULT_STEP_PULSE_MICROSECONDS 4 // FluidNC pulse_us=4
+#define DEFAULT_STEPPER_IDLE_LOCK_TIME 255 // 一直锁定（FluidNC idle_ms=3000，Grbl 上限 255=常锁，取常锁防丢位）
+#define DEFAULT_STATUS_REPORT_MASK 1
 #define DEFAULT_JUNCTION_DEVIATION 0.01
 #define DEFAULT_ARC_TOLERANCE 0.002
-#define DEFAULT_REPORT_INCHES 0 // 0=毫米
+#define DEFAULT_REPORT_INCHES 0
 #define DEFAULT_LASER_MODE 0
 #define DEFAULT_SPINDLE_RPM_MAX 1000.0
 #define DEFAULT_SPINDLE_RPM_MIN 0.0

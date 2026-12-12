@@ -1035,12 +1035,12 @@
           return this.sendCommand(cmd, { label: "点动 " + cmd });
         },
         // 抬笔/落笔：暂按 Z 轴方案（与生成 G-code 内的 PEN_UP_Z /
-        // PEN_DOWN_Z 一致：抬笔 G0 Z5、落笔 G1 Z0 F600）。
+        // PEN_DOWN_Z 一致：抬笔 G0 Z8、落笔 G1 Z0 F600）。
         // TODO(硬件确认)：若笔靠舵机抬落，融合时把这两条及 G-code
         // 生成处的 Z 指令一并换成舵机指令（如 M3 S<角度> / M5），
         // 具体角度待硬件定版。
         penUp() {
-          return this.sendCommand("G0 Z5", { label: "抬笔 G0 Z5" });
+          return this.sendCommand("G0 Z8", { label: "抬笔 G0 Z8" });
         },
         penDown() {
           return this.sendCommand("G1 Z0 F600", { label: "落笔 G1 Z0 F600" });
@@ -4858,9 +4858,9 @@
       }
 
       /* ---------------- 前端生成 G-code ---------------- */
-      // 抬笔/落笔暂用 Z 轴写法（抬笔 Z5、落笔 Z0）；
-      // 若硬件改用舵机抬笔，确认后把这两处换成舵机指令（如 M3 S 角度）
-      const PEN_UP_Z = 5;
+      // 抬笔/落笔走 Z 舵机轴（抬笔 Z8=500us、落笔 Z0=1000us，
+      // 与 FluidNC 配置一致，实测反了改固件方向掩码 Z 位）
+      const PEN_UP_Z = 8;
       const PEN_DOWN_Z = 0;
       const TRAVEL_FEED = 3000;
       const WRITE_FEED = 1200;
