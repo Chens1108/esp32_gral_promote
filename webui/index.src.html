@@ -4277,6 +4277,7 @@
             if (!info.mounted) {
               const sdNeeded = fontPrimary === "sd";
               log(sdNeeded ? "err" : "warn", "SD 卡未挂载：SD 字体库不可用"
+                + (info.error ? "（固件报告：" + info.error + "）" : "")
                 + (sdNeeded ? "，请插卡后点「重试」"
                             : "，将只用 Flash 内置字体"));
               if (sdNeeded) setFontStatus("SD 卡未挂载，字体库不可用：请插卡后重试", true, true);

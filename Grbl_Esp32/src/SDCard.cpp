@@ -132,6 +132,12 @@ uint32_t sd_get_current_line_number() {
 
 SDState sd_state = SDState::Idle;
 
+static char sd_mount_error[96] = "";
+
+const char* sd_last_mount_error() {
+    return sd_mount_error;
+}
+
 SDState get_sd_state(bool refresh) {
     if (SDCARD_DET_PIN != UNDEFINED_PIN) {
         if (digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL) {
@@ -150,17 +156,52 @@ SDState get_sd_state(bool refresh) {
     }
 
     //SD is idle or not detected, let see if still the case
-    SD.end();
     sd_state = SDState::NotPresent;
-    //using default value for speed ? should be parameter
-    //refresh content if card was removed
-    if (SD.begin((GRBL_SPI_SS == -1) ? SS : GRBL_SPI_SS, SPI, GRBL_SPI_FREQ, "/sd", 2)) {
-        if (SD.cardSize() > 0) {
-            sd_state = SDState::Idle;
+    // Mount with retries. The same card/wiring works under FluidNC
+    // (SdFat) but a single Arduino SD.begin() attempt can fail on
+    // older/slower cards: MISO (GPIO15, a strapping pin) has no
+    // pull-up by default in the Arduino SPI driver, and a card that
+    // was just unmounted needs CS-high dummy clocks before CMD0.
+    // So: enable MISO pull-up, clock out dummy bytes with CS high,
+    // retry a few times, and fall back to 400kHz on the last try.
+    const int cs_pin = (GRBL_SPI_SS == -1) ? SS : GRBL_SPI_SS;
+    if (GRBL_SPI_MISO != -1) {
+        pinMode(GRBL_SPI_MISO, INPUT_PULLUP);
+    }
+    pinMode(cs_pin, OUTPUT);
+    const uint32_t freqs[] = { GRBL_SPI_FREQ, GRBL_SPI_FREQ, 400000 };
+    for (int attempt = 0; attempt < 3; attempt++) {
+        SD.end();
+        digitalWrite(cs_pin, HIGH);
+        SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+        for (int i = 0; i < 16; i++) {
+            SPI.transfer(0xFF);
+        }
+        SPI.endTransaction();
+        delay(attempt == 0 ? 10 : 100);
+        if (SD.begin(cs_pin, SPI, freqs[attempt], "/sd", 2)) {
+            if (SD.cardSize() > 0) {
+                sd_state            = SDState::Idle;
+                sd_mount_error[0]   = '\0';
+                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                               "SD card mounted: %llu MB (attempt %d, %lu Hz)",
+                               SD.cardSize() / (1024ULL * 1024ULL), attempt + 1,
+                               (unsigned long)freqs[attempt]);
+                return sd_state;
+            }
+            snprintf(sd_mount_error, sizeof(sd_mount_error),
+                     "card responds but size is 0 (format?)");
+        } else {
+            snprintf(sd_mount_error, sizeof(sd_mount_error),
+                     "SD.begin failed after %d attempts (no card, wiring, or format)",
+                     attempt + 1);
         }
     }
+    grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
+                   sd_mount_error, cs_pin, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
     return sd_state;
 }
+
 
 SDState set_sd_state(SDState state) {
     sd_state = state;

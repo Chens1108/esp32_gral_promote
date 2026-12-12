@@ -109,6 +109,23 @@ void system_ini() {  // Renamed from system_init() due to conflict with esp32 fi
     myDigitalOutputs[2] = new UserOutput::DigitalOutput(2, USER_DIGITAL_PIN_2);
     myDigitalOutputs[3] = new UserOutput::DigitalOutput(3, USER_DIGITAL_PIN_3);
 
+#ifdef USER_OUTPUTS_START_HIGH
+    // Machine config asks for user outputs high at startup
+    // (mirrors the FluidNC startup_line M62 P0..P5 behaviour;
+    // these pins may gate driver/peripheral power or enables).
+    for (int i = 0; i < MaxUserDigitalPin; i++) {
+        myDigitalOutputs[i]->set_level(true);
+    }
+#    ifdef USER_EXTRA_OUTPUT_PIN_0
+    pinMode(USER_EXTRA_OUTPUT_PIN_0, OUTPUT);
+    digitalWrite(USER_EXTRA_OUTPUT_PIN_0, HIGH);
+#    endif
+#    ifdef USER_EXTRA_OUTPUT_PIN_1
+    pinMode(USER_EXTRA_OUTPUT_PIN_1, OUTPUT);
+    digitalWrite(USER_EXTRA_OUTPUT_PIN_1, HIGH);
+#    endif
+#endif
+
     // Setup M67 Pins
     myAnalogOutputs[0] = new UserOutput::AnalogOutput(0, USER_ANALOG_PIN_0, USER_ANALOG_PIN_0_FREQ);
     myAnalogOutputs[1] = new UserOutput::AnalogOutput(1, USER_ANALOG_PIN_1, USER_ANALOG_PIN_1_FREQ);

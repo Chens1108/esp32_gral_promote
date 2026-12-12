@@ -38,6 +38,7 @@ extern WebUI::AuthenticationLevel SD_auth_level;
 
 //bool sd_mount();
 SDState  get_sd_state(bool refresh);
+const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
 SDState  set_sd_state(SDState state);
 void     listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client);
 boolean  openFile(fs::FS& fs, const char* path);

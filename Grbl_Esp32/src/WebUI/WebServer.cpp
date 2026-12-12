@@ -1280,6 +1280,11 @@ namespace WebUI {
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
+        if (!mounted) {
+            json += ",\"error\":\"";
+            json += sd_last_mount_error();
+            json += "\"";
+        }
         auto fileJson = [](const String& path) {
             String out = "{\"exists\":";
             if (SD.exists(path)) {

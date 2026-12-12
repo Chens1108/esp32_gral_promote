@@ -54,6 +54,19 @@ the Free Software Foundation, either version 3 of the License, or
 
 // 无限位开关，不定义 X/Y/Z_LIMIT_PIN（默认 UNDEFINED_PIN）
 
+// FluidNC user_outputs digital0..5（GPIO14/13/4/19/18/5），原配置
+// startup_line0 用 M62 P0..P5 全部置高（用途未确认，可能是驱动/
+// 外设供电或使能，SD 模块也可能靠它供电）。本固件照做：前 4 个
+// 走标准 UserOutput（M62/M63 可控），后 2 个在 System 初始化时
+// 直接置高。启动即置高，与 FluidNC 行为一致。
+#define USER_DIGITAL_PIN_0 GPIO_NUM_14
+#define USER_DIGITAL_PIN_1 GPIO_NUM_13
+#define USER_DIGITAL_PIN_2 GPIO_NUM_4
+#define USER_DIGITAL_PIN_3 GPIO_NUM_19
+#define USER_EXTRA_OUTPUT_PIN_0 GPIO_NUM_18
+#define USER_EXTRA_OUTPUT_PIN_1 GPIO_NUM_5
+#define USER_OUTPUTS_START_HIGH 1
+
 // ==================== SD 卡 SPI ====================
 #define GRBL_SPI_SCK GPIO_NUM_16
 #define GRBL_SPI_MISO GPIO_NUM_15
