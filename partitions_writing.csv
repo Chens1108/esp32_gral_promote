@@ -1,8 +1,9 @@
-# 写字机分区表（4MB Flash，如 ESP32-WROOM-32）
-# 瘦身后的网页本体（约 288KB）放 SPIFFS，需要比默认 min_spiffs
-# （SPIFFS 仅 192KB）更大的文件系统分区；代价是取消 OTA 双 app
-# 分区（app1），网页 /updatefw 在线升级固件不可用，升级走 USB 烧录。
-# app0 1.94MB（固件约 1.85MB），SPIFFS 1MB。
+# Writing machine partition table (4MB Flash, e.g. ESP32-WROOM-32)
+# The slimmed web page (~288KB) lives in SPIFFS, which needs a bigger
+# filesystem partition than the default min_spiffs (only 192KB).
+# Trade-off: no OTA dual-app partitions (app1 removed), so web /updatefw
+# online firmware update is unavailable; upgrade via USB flashing.
+# app0 1.94MB (firmware ~1.85MB), SPIFFS 1MB.
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,
