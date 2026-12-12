@@ -1,6 +1,6 @@
 # WebUI 与固件融合说明（写字机）
 
-`webui/index.html` 是写字机网页（压缩混淆版，约 145KB；
+`webui/index.html` 是写字机网页（压缩混淆版，约 151KB；
 未压缩源文件在 `webui/index.src.html`，改网页改源文件，
 再用 html-minifier-terser 压缩生成 index.html：
 `html-minifier-terser --collapse-whitespace --remove-comments
@@ -10,7 +10,7 @@
 校验大小一致后发 $SD/Run 启动，机器从 SD 卡执行，
 关网页/断 WiFi 不影响，网页只做状态监控。
 Flash 里放 gzip 版
-`Grbl_Esp32/data/index.html.gz`（约 49KB）+
+`Grbl_Esp32/data/index.html.gz`（约 51KB）+
 内置字体 `Grbl_Esp32/data/font.bin.gz`（约 749KB），
 uploadfs 一起烧入 SPIFFS（2MB 分区，共约 800KB）。
 两个 .gz 是二进制、没存进 git，由 PlatformIO 预构建脚本
@@ -46,11 +46,16 @@ SD 卡格式化为 FAT32，根目录按下面放（电脑上直接拷）：
 - 网页启动先请求 `GET /fontdata/status` 检测 SD 字体库：
   没检测到时字体来源里 SD 选项标注未检测到，默认靠 Flash
   内置字体书写；把 SD 设为主要库时缺文件会红字报错。
-- 文档图片：.docx 内嵌图片按原始显示尺寸排版，预览显示
-  缩略图，生成 G-code 时灰度阈值+水平扫描线描绘（线距
-  左侧可调，默认 0.5mm；上限 10 张、单张 8MB、线段
-  20000 条）。识别不了的字符按原占位留空、预览占位框，
-  不错位，日志汇总缺字。
+- 文档图片：.docx（嵌入式 wp:inline、浮动 wp:anchor、
+  mc:AlternateContent 包裹、VML v:imagedata、组合形状多图、
+  文本框内图片）与 .doc（Data 流 PICF 定位 + JPEG/PNG/GIF/
+  BMP 签名扫描，显示尺寸取 PICF dxaGoal/dyaGoal）都按原始
+  显示尺寸排版，预览显示缩略图，生成 G-code 时灰度阈值+
+  水平扫描线描绘（线距左侧可调，默认 0.5mm；上限 10 张、
+  单张 8MB、线段 20000 条）。外链图、EMF/WMF/TIFF、包内
+  缺失、超限等未导入的图片逐条在日志报原因，原位置留占位
+  框不错位；页眉/页脚图片不导入、日志提示。识别不了的字
+  符按原占位留空、预览占位框，不错位，日志汇总缺字。
 - 书写任务运行中（SD 忙）字体分片和文件列表暂时拿不到，
   等任务结束或暂停后再刷新。状态查询走 WebSocket，不受影响。
 

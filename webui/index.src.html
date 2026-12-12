@@ -1629,32 +1629,67 @@
           } catch (e) { /* styles.xml 缺失时只用直接格式与默认值 */ }
           const section = this._docxSection(doc);
           // 内嵌图片：rels 把 rId 映射到 word/media/*，提取字节供
-          // 预览缩略图与扫描线转 G-code（上限 10 张、单张 8MB）
+          // 预览缩略图与扫描线转 G-code（上限 10 张、单张 8MB）。
+          // 关系类型为 image 的都收（不只认 media/ 路径），Target
+          // 做 URL 解码、反斜杠与 ../ 归一；外链/缺失/超限/不支持
+          // 格式逐个记原因，导入日志明确报，不静默丢图
           const mediaMap = new Map();
+          const mediaErrors = new Map(); // rId -> 未导入原因
           try {
             const relsBytes = await this._unzipEntry(
               buf, "word/_rels/document.xml.rels");
-            if (relsBytes) {
+            if (!relsBytes) {
+              mediaErrors.set("*", "包内无 word/_rels/document.xml.rels");
+            } else {
               const relsDoc = parseXml(relsBytes);
-              if (relsDoc) {
+              if (!relsDoc) {
+                mediaErrors.set("*", "document.xml.rels 解析失败");
+              } else {
+                const mimeOf = { png: "image/png", jpg: "image/jpeg",
+                  jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp",
+                  webp: "image/webp", svg: "image/svg+xml" };
                 for (const rel of relsDoc.getElementsByTagNameNS("*", "Relationship")) {
                   const id = rel.getAttribute("Id");
+                  const type = rel.getAttribute("Type") || "";
                   let target = rel.getAttribute("Target") || "";
-                  if (!id || !/media\//.test(target)) continue;
-                  target = target.replace(/^\//, "").replace(/^word\//, "");
-                  const bytes = await this._unzipEntry(buf, "word/" + target);
-                  if (bytes && bytes.length <= 8 * 1024 * 1024) {
-                    const ext = (target.split(".").pop() || "").toLowerCase();
-                    const mime = ext === "png" ? "image/png"
-                      : ext === "gif" ? "image/gif"
-                      : ext === "bmp" ? "image/bmp" : "image/jpeg";
-                    mediaMap.set(id, { bytes, mime });
+                  const isImage = /\/image$/.test(type)
+                    || /(^|\/)media\//.test(target);
+                  if (!id || !isImage) continue;
+                  if ((rel.getAttribute("TargetMode") || "") === "External") {
+                    mediaErrors.set(id, "图片为外链（" + target + "），未内嵌");
+                    continue;
+                  }
+                  try { target = decodeURIComponent(target); } catch (e) {}
+                  target = target.replace(/\\/g, "/").replace(/^\/+/, "");
+                  const parts = target.startsWith("word/")
+                    ? target.split("/") : ["word", ...target.split("/")];
+                  const norm = [];
+                  for (const seg of parts) {
+                    if (seg === "..") norm.pop();
+                    else if (seg && seg !== ".") norm.push(seg);
+                  }
+                  const entry = norm.join("/");
+                  const ext = (entry.split(".").pop() || "").toLowerCase();
+                  if (!mimeOf[ext]) {
+                    mediaErrors.set(id, "图片格式 ." + ext
+                      + " 浏览器无法解码（" + entry + "）");
+                    continue;
+                  }
+                  const bytes = await this._unzipEntry(buf, entry);
+                  if (!bytes) {
+                    mediaErrors.set(id, "包内找不到图片文件 " + entry);
+                  } else if (bytes.length > 8 * 1024 * 1024) {
+                    mediaErrors.set(id, "图片超过 8MB 上限（" + entry + "）");
+                  } else {
+                    mediaMap.set(id, { bytes, mime: mimeOf[ext], entry });
                   }
                 }
               }
             }
-          } catch (e) { /* 图片提取失败不影响文字导入 */ }
-          const rich = this._docxRich(doc, stylesInfo, section, mediaMap);
+          } catch (e) {
+            mediaErrors.set("*", "图片提取异常：" + e.message);
+          }
+          const rich = this._docxRich(doc, stylesInfo, section, mediaMap, mediaErrors);
           const layout = {
             ...section.layout,
             fontSizePt: rich.base.fontSizePt,
@@ -1666,7 +1701,7 @@
         // .docx 富文本：逐段逐 run 提取。段落分隔为 \n（空段落
         // 原样保留、按其行距/段距占高），分页符为 \f，空格
         // 原样保留（封面下划线空格、信息行对齐都靠它）
-        _docxRich(doc, stylesInfo, section, mediaMap) {
+        _docxRich(doc, stylesInfo, section, mediaMap, mediaErrors) {
           const notes = [];
           const segments = []; // {start,end,props} 字符格式段
           const paras = [];
@@ -1674,6 +1709,8 @@
           let cpLen = 0; // 码点计数，与纸面下标一致
           let imageCount = 0;
           const images = [];
+          const imageIssues = []; // 每张未导入图片的原因，日志逐条报
+          const usedRids = new Set();
           const append = (str, props) => {
             if (!str) return;
             const start = cpLen;
@@ -1685,7 +1722,7 @@
           };
           const inSkipped = (node) => {
             for (let n = node.parentNode; n; n = n.parentNode) {
-              if (n.localName === "txbxContent" || n.localName === "Fallback") {
+              if (n.localName === "Fallback") { // 文本框内容保留，只跳过备用副本防重复
                 return true;
               }
             }
@@ -1708,6 +1745,82 @@
               append("\f", null);
             }
             let firstRunSize = null;
+            const REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            const ridOf = (node, name) => node && (node.getAttribute("r:" + name)
+              || node.getAttributeNS(REL_NS, name));
+            // 显示尺寸：wp:inline/wp:anchor 的 extent 优先，其次
+            // a:xfrm/ext（组合形状内单图），EMU 914400/英寸
+            const extentMm = (node) => {
+              let wMm = 40, hMm = 30;
+              const exts = node.getElementsByTagNameNS("*", "extent");
+              const ext = exts[0]
+                || node.getElementsByTagNameNS("*", "ext")[0];
+              if (ext) {
+                const cx = parseFloat(ext.getAttribute("cx"));
+                const cy = parseFloat(ext.getAttribute("cy"));
+                if (cx > 0) wMm = cx / 914400 * 25.4;
+                if (cy > 0) hMm = cy / 914400 * 25.4;
+              }
+              return { wMm: Math.min(wMm, 190), hMm: Math.min(hMm, 260) };
+            };
+            const collectImage = (rid, size, kind) => {
+              imageCount += 1;
+              const media = rid && mediaMap ? mediaMap.get(rid) : null;
+              if (rid) usedRids.add(rid);
+              if (!media) {
+                const why = !rid ? kind + " 无图片引用（r:embed/r:id 缺失）"
+                  : (mediaErrors && (mediaErrors.get(rid)
+                    || mediaErrors.get("*")))
+                    || ("rels 中无 " + rid + " 对应的图片关系");
+                imageIssues.push(why);
+              } else if (images.filter((i) => i.bytes).length >= 10) {
+                imageIssues.push("超过 10 张上限（" + media.entry + "）");
+              }
+              // 成功与否都留占位，版面位置与文档一致，预览画占位框
+              images.push({ wMm: size.wMm, hMm: size.hMm,
+                bytes: media && images.filter((i) => i.bytes).length < 10
+                  ? media.bytes : null,
+                mime: media ? media.mime : null });
+              append("\uFFFC", { sizePt: size.hMm / 0.3528,
+                widthScale: size.wMm / size.hMm, spacingMm: 0 });
+            };
+            const processDrawing = (node) => {
+              // wp:inline 与 wp:anchor（浮动）都在 drawing 内；组合
+              // 形状可含多张 blip，逐张收集。无 blip 的 drawing 是
+              // 纯形状/文本框，不算图片（文本框文字由其段落单独导入）
+              const blips = node.getElementsByTagNameNS("*", "blip");
+              if (!blips.length) return;
+              const size = extentMm(node);
+              for (const blip of blips) {
+                collectImage(ridOf(blip, "embed") || ridOf(blip, "link"),
+                  size, "drawing/blip");
+              }
+            };
+            const processPict = (node) => {
+              // 旧式 VML：v:imagedata 的 r:id，尺寸在 v:shape 的
+              // style="width:..pt;height:..pt"（或 in/cm/mm）
+              const imgs = node.getElementsByTagNameNS("*", "imagedata");
+              if (!imgs.length) return;
+              let wMm = 40, hMm = 30;
+              const shape = node.getElementsByTagNameNS("*", "shape")[0];
+              const style = shape ? shape.getAttribute("style") || "" : "";
+              const dim = (key) => {
+                const m = style.match(new RegExp(key
+                  + "\\s*:\\s*([0-9.]+)(pt|in|cm|mm|px)?"));
+                if (!m) return null;
+                const v = parseFloat(m[1]);
+                const f = { pt: 0.3528, in: 25.4, cm: 10, mm: 1,
+                  px: 25.4 / 96 }[m[2] || "pt"];
+                return v * f;
+              };
+              wMm = dim("width") || wMm;
+              hMm = dim("height") || hMm;
+              for (const im of imgs) {
+                collectImage(ridOf(im, "id"),
+                  { wMm: Math.min(wMm, 190), hMm: Math.min(hMm, 260) },
+                  "pict/imagedata");
+              }
+            };
             const processRun = (r) => {
               const directR = this._docxRPr(this._xmlChild(r, "rPr"));
               const charStyleId = directR.styleId || stylesInfo.defaultCharId;
@@ -1716,53 +1829,52 @@
                 this._docxStyleProps(stylesInfo, charStyleId, "r"), directR);
               if (props.vanish) return;
               if (!props.sizePt) props.sizePt = 12;
-              for (const node of r.childNodes) {
-                if (node.nodeType !== 1) continue;
-                const ln = node.localName;
-                if (ln === "t") {
-                  if (firstRunSize == null && node.textContent.trim()) {
-                    firstRunSize = props.sizePt;
-                  }
-                  append(node.textContent, props);
-                } else if (ln === "tab") append("\t", props);
-                else if (ln === "lastRenderedPageBreak") append("\f", null);
-                else if (ln === "br" || ln === "cr") {
-                  append(this._xmlAttr(node, "type") === "page" ? "\f" : "\n", null);
-                } else if (ln === "noBreakHyphen") append("-", props);
-                else if (ln === "sym") {
-                  const code = parseInt(this._xmlAttr(node, "char"), 16);
-                  if (Number.isFinite(code)) {
-                    append(String.fromCodePoint(code), props);
-                  }
-                } else if (ln === "drawing" || ln === "pict"
-                  || ln === "object") {
-                  imageCount += 1;
-                  // 提取图片：blip 的 r:embed 找媒体，extent 为显示尺寸
-                  // (EMU，914400/英寸)，按原始尺寸占位排版
-                  const blip = node.getElementsByTagNameNS("*", "blip")[0];
-                  const rid = blip && (blip.getAttribute("r:embed")
-                    || blip.getAttributeNS(
-                      "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-                      "embed"));
-                  const media = rid && mediaMap ? mediaMap.get(rid) : null;
-                  if (media && images.length < 10) {
-                    const ext = node.getElementsByTagNameNS("*", "extent")[0];
-                    let wMm = 40, hMm = 30;
-                    if (ext) {
-                      const cx = parseFloat(ext.getAttribute("cx"));
-                      const cy = parseFloat(ext.getAttribute("cy"));
-                      if (cx > 0) wMm = cx / 914400 * 25.4;
-                      if (cy > 0) hMm = cy / 914400 * 25.4;
+              const walkRun = (node) => {
+                for (const child of node.childNodes) {
+                  if (child.nodeType !== 1) continue;
+                  const ln = child.localName;
+                  if (ln === "t") {
+                    if (firstRunSize == null && child.textContent.trim()) {
+                      firstRunSize = props.sizePt;
                     }
-                    wMm = Math.min(wMm, 190); hMm = Math.min(hMm, 260);
-                    images.push({ wMm, hMm, bytes: media.bytes, mime: media.mime });
-                    append("\uFFFC", {
-                      sizePt: hMm / 0.3528, widthScale: wMm / hMm,
-                      spacingMm: 0,
-                    });
+                    append(child.textContent, props);
+                  } else if (ln === "tab") append("\t", props);
+                  else if (ln === "lastRenderedPageBreak") append("\f", null);
+                  else if (ln === "br" || ln === "cr") {
+                    append(this._xmlAttr(child, "type") === "page"
+                      ? "\f" : "\n", null);
+                  } else if (ln === "noBreakHyphen") append("-", props);
+                  else if (ln === "sym") {
+                    const code = parseInt(this._xmlAttr(child, "char"), 16);
+                    if (Number.isFinite(code)) {
+                      append(String.fromCodePoint(code), props);
+                    }
+                  } else if (ln === "drawing") processDrawing(child);
+                  else if (ln === "pict") processPict(child);
+                  else if (ln === "object") {
+                    // OLE 对象：取其 pict 备用图，无则明确报原因
+                    const pict = child.getElementsByTagNameNS("*", "pict")[0];
+                    if (pict) processPict(pict);
+                    else {
+                      imageCount += 1;
+                      imageIssues.push("OLE 嵌入对象无图片备用图，无法导入");
+                      images.push({ wMm: 40, hMm: 30, bytes: null, mime: null });
+                      append("\uFFFC", { sizePt: 30 / 0.3528,
+                        widthScale: 40 / 30, spacingMm: 0 });
+                    }
+                  } else if (ln === "AlternateContent") {
+                    // WPS/Word 浮动图常包在 mc:AlternateContent 里，
+                    // 只取 Choice，Fallback 是同一图的备用副本
+                    const choice = Array.from(child.childNodes).find(
+                      (n) => n.nodeType === 1 && n.localName === "Choice");
+                    if (choice) walkRun(choice);
+                  } else if (ln !== "rPr" && ln !== "Fallback"
+                    && ln !== "txbxContent") {
+                    walkRun(child);
                   }
                 }
-              }
+              };
+              walkRun(r);
             };
             const walk = (node) => {
               for (const child of node.childNodes) {
@@ -1771,7 +1883,8 @@
                 if (ln === "r") processRun(child);
                 else if (ln === "pPr" || ln === "bookmarkStart"
                   || ln === "bookmarkEnd" || ln === "proofErr"
-                  || ln === "del") continue;
+                  || ln === "del" || ln === "Fallback"
+                  || ln === "txbxContent") continue;
                 else walk(child); // hyperlink/smartTag/ins/fldSimple 等包裹层
               }
             };
@@ -1820,10 +1933,20 @@
             if (paras.length) paras[paras.length - 1].end = cpLen;
           }
           if (imageCount) {
-            notes.push("文档图片 " + imageCount + " 处，已导入 " + images.length
-              + " 张（按原始显示尺寸排版，生成 G-code 时扫描线描绘"
-              + (imageCount > images.length
-                ? "；其余因上限/格式未导入" : "") + "）");
+            const okCount = images.filter((i) => i.bytes).length;
+            notes.push("文档图片 " + imageCount + " 处，已导入 " + okCount
+              + " 张（按原始显示尺寸排版，生成 G-code 时扫描线描绘）");
+            for (const why of imageIssues) {
+              notes.push("图片未导入：" + why + "（原位置留占位框）");
+            }
+          }
+          if (mediaMap) {
+            const orphan = [...mediaMap.keys()]
+              .filter((id) => !usedRids.has(id));
+            if (orphan.length) {
+              notes.push("包内另有 " + orphan.length
+                + " 张图片未被正文引用（可能在页眉/页脚/批注中），未导入");
+            }
           }
           if (doc.getElementsByTagNameNS("*", "tbl").length) {
             notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
@@ -1844,7 +1967,7 @@
           const nonSpaceCount = (start, end) => {
             let n = 0;
             for (let i = start; i < end && i < chars.length; i++) {
-              if (!/\s/.test(chars[i])) n += 1;
+              if (!/\s/.test(chars[i]) && chars[i] !== "\uFFFC") n += 1;
             }
             return n;
           };
@@ -1941,11 +2064,11 @@
           const head = new TextDecoder("latin1").decode(bytes.subarray(0, 512));
           if (/^\s*\{\\rtf/.test(head)) {
             const r = this._readRtf(bytes);
-            return { ...r, notes: ["该 .doc 实为 RTF，字符/段落格式未还原，已按纯文本导入"] };
+            return { ...r, notes: ["该 .doc 实为 RTF，字符/段落格式未还原、图片未导入，已按纯文本导入"] };
           }
           if (/^\s*</.test(head)) {
             return { text: this._readHtmlDoc(bytes), layout: null,
-              notes: ["该 .doc 实为 HTML，字符/段落格式未还原，已按纯文本导入"] };
+              notes: ["该 .doc 实为 HTML，字符/段落格式未还原、图片未导入，已按纯文本导入"] };
           }
           const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
           if (!OLE2.every((b, i) => bytes[i] === b)) {
@@ -2326,6 +2449,11 @@
                 if (i16) props.raiseMmAbs = i16 / 2 * 0.3528;
                 break;
               case 0x4a30: props.styleId = i16; break; // sprmCIstd 字符样式
+              case 0x6a03: // sprmCPicLocation：图片 PICF 在 Data 流中的偏移
+                if (operandSize >= 4) {
+                  props.picFc = view.getUint32(operandOff, true);
+                }
+                break;
               case 0x2a33: // sprmCPlain 清除字符格式
                 delete props.bold; delete props.italic;
                 delete props.underline; delete props.sizePt;
@@ -2512,6 +2640,117 @@
           intervals.sort((a, b) => a.cpStart - b.cpStart);
           return intervals;
         },
+        // .doc 图片：正文 0x01 字符的 CHPX 带 sprmCPicLocation，
+        // 指向 Data 流里的 PICF（68 字节头：dxaGoal/dyaGoal 为
+        // 显示尺寸 twips，mx/my 为缩放百分比），其后是 BLIP 原始
+        // JPEG/PNG/GIF/BMP。按签名扫描截取图片字节；拿不到 PICF
+        // 时退到全 Data 流顺序扫描。WMF/EMF 浏览器无法解码，报原因
+        _scanImageBytes(data, from, to) {
+          const end = Math.min(to, data.length);
+          for (let i = from; i + 8 <= end; i++) {
+            if (data[i] === 0xff && data[i + 1] === 0xd8
+              && data[i + 2] === 0xff) { // JPEG
+              let eoi = -1;
+              for (let j = i + 2; j + 1 < end; j++) {
+                if (data[j] === 0xff && data[j + 1] === 0xd9) eoi = j + 2;
+              }
+              if (eoi > i) return { start: i, bytes: data.slice(i, eoi),
+                mime: "image/jpeg" };
+            }
+            if (data[i] === 0x89 && data[i + 1] === 0x50
+              && data[i + 2] === 0x4e && data[i + 3] === 0x47) { // PNG
+              for (let j = i + 8; j + 8 <= end; j++) {
+                if (data[j + 4] === 0x49 && data[j + 5] === 0x45
+                  && data[j + 6] === 0x4e && data[j + 7] === 0x44) {
+                  const len = (data[j] << 24) | (data[j + 1] << 16)
+                    | (data[j + 2] << 8) | data[j + 3];
+                  const stop = j + 12 + Math.max(0, len);
+                  if (stop <= end) return { start: i,
+                    bytes: data.slice(i, stop), mime: "image/png" };
+                  break;
+                }
+              }
+            }
+            if (data[i] === 0x47 && data[i + 1] === 0x49
+              && data[i + 2] === 0x46 && data[i + 3] === 0x38) { // GIF
+              for (let j = end - 1; j > i; j--) {
+                if (data[j] === 0x3b) return { start: i,
+                  bytes: data.slice(i, j + 1), mime: "image/gif" };
+              }
+            }
+            if (data[i] === 0x42 && data[i + 1] === 0x4d && i + 6 <= end) {
+              const size = data[i + 2] | (data[i + 3] << 8)
+                | (data[i + 4] << 16) | (data[i + 5] << 24); // BMP
+              if (size > 54 && i + size <= end) {
+                return { start: i, bytes: data.slice(i, i + size),
+                  mime: "image/bmp" };
+              }
+            }
+          }
+          return null;
+        },
+        _imagePixelSize(bytes, mime) {
+          try {
+            if (mime === "image/png" && bytes.length > 24) {
+              const dv = new DataView(bytes.buffer, bytes.byteOffset);
+              return { w: dv.getUint32(16), h: dv.getUint32(20) };
+            }
+            if (mime === "image/gif" && bytes.length > 10) {
+              return { w: bytes[6] | (bytes[7] << 8),
+                h: bytes[8] | (bytes[9] << 8) };
+            }
+            if (mime === "image/jpeg") {
+              for (let i = 2; i + 9 < bytes.length;) {
+                if (bytes[i] !== 0xff) break;
+                const marker = bytes[i + 1];
+                const len = (bytes[i + 2] << 8) | bytes[i + 3];
+                if (marker >= 0xc0 && marker <= 0xcf
+                  && marker !== 0xc4 && marker !== 0xc8
+                  && marker !== 0xcc) {
+                  return { h: (bytes[i + 5] << 8) | bytes[i + 6],
+                    w: (bytes[i + 7] << 8) | bytes[i + 8] };
+                }
+                i += 2 + len;
+              }
+            }
+          } catch (e) { /* 尺寸读不到时用默认占位 */ }
+          return null;
+        },
+        _docPicImage(data, fc) {
+          // 返回 {bytes,mime,wMm,hMm} 或 {error}
+          if (!data || !data.length) return { error: ".doc 无 Data 流" };
+          let wMm = null, hMm = null, from = 0, to = data.length;
+          if (Number.isFinite(fc) && fc >= 0 && fc + 68 <= data.length) {
+            const dv = new DataView(data.buffer, data.byteOffset,
+              data.byteLength);
+            const lcb = dv.getUint32(fc, true);
+            const dxaGoal = dv.getInt16(fc + 28, true);
+            const dyaGoal = dv.getInt16(fc + 30, true);
+            const mx = dv.getInt16(fc + 32, true) || 1000;
+            const my = dv.getInt16(fc + 34, true) || 1000;
+            if (dxaGoal > 0) wMm = dxaGoal * 25.4 / 1440 * mx / 1000;
+            if (dyaGoal > 0) hMm = dyaGoal * 25.4 / 1440 * my / 1000;
+            from = fc + 68;
+            if (lcb > 68 && fc + lcb <= data.length) to = fc + lcb;
+          }
+          const found = this._scanImageBytes(data, from, to);
+          if (!found) {
+            return { error: "Data 流中未找到 JPEG/PNG/GIF/BMP 图片数据"
+              + "（可能是 WMF/EMF 矢量图，浏览器无法解码）" };
+          }
+          if (found.bytes.length > 8 * 1024 * 1024) {
+            return { error: "图片超过 8MB 上限" };
+          }
+          if (!wMm || !hMm) { // 无显示尺寸：按像素 96dpi 换算
+            const px = this._imagePixelSize(found.bytes, found.mime);
+            if (px && px.w > 0 && px.h > 0) {
+              wMm = wMm || px.w * 25.4 / 96;
+              hMm = hMm || px.h * 25.4 / 96;
+            }
+          }
+          return { bytes: found.bytes, mime: found.mime,
+            wMm: Math.min(wMm || 40, 190), hMm: Math.min(hMm || 30, 260) };
+        },
         _docRich(word, streams) {
           const { table, ccpText, pieces } = this._docPieces(word, streams);
           const totalCp = ccpText > 0 ? ccpText
@@ -2556,7 +2795,11 @@
           const parasRaw = [];
           const notes = [];
           let sawCell = false;
-          let sawPic = false;
+          let picCount = 0;
+          const docImages = [];
+          const picIssues = [];
+          const dataStream = streams.get("Data") || null;
+          let scanCursor = 0; // 无 PICF 偏移时 Data 流顺序扫描游标
           const fieldStack = [];
           let paraStartOut = 0;
           let paraFirstCp = 0;
@@ -2616,7 +2859,38 @@
               out.push({ ch: "\t", cp, para: paraIndex });
               continue;
             }
-            if (c === 0x01) { sawPic = true; continue; }
+            if (c === 0x01) { // 内嵌图片占位字符
+              picCount += 1;
+              const iv = intervalAt(chpx, cp);
+              let pic = null;
+              if (iv && iv.props.picFc != null) {
+                pic = this._docPicImage(dataStream, iv.props.picFc);
+              } else if (dataStream) {
+                const found = this._scanImageBytes(
+                  dataStream, scanCursor, dataStream.length);
+                if (found) {
+                  scanCursor = found.start + found.bytes.length;
+                  pic = this._docPicImage(
+                    dataStream.subarray(found.start), null);
+                } else {
+                  pic = { error: "正文有图片占位，但 Data 流中"
+                    + "未找到图片数据（可能是 WMF/EMF 或浮动图）" };
+                }
+              } else {
+                pic = { error: ".doc 无 Data 流，图片数据缺失" };
+              }
+              if (pic.error) picIssues.push(pic.error);
+              else if (docImages.filter((i) => i.bytes).length >= 10) {
+                picIssues.push("超过 10 张上限");
+                pic = { ...pic, bytes: null };
+              }
+              const wMm = pic.wMm || 40, hMm = pic.hMm || 30;
+              docImages.push({ wMm, hMm,
+                bytes: pic.bytes || null, mime: pic.mime || null });
+              out.push({ ch: "\uFFFC", cp, para: paraIndex,
+                pic: { wMm, hMm } });
+              continue;
+            }
             if (c === 0x1e) { out.push({ ch: "-", cp, para: paraIndex }); continue; }
             if (c === 0xa0) { out.push({ ch: " ", cp, para: paraIndex }); continue; }
             if (c < 0x20 && c !== 0x09) continue;
@@ -2652,7 +2926,7 @@
             const iv = intervalAt(chpx, o.cp);
             const para = parasRaw[o.para];
             const key = (iv ? chpx.indexOf(iv) : -1) + "/"
-              + (para ? para.istd : 0);
+              + (para ? para.istd : 0) + (o.pic ? "/pic" + idx : "");
             if (key !== segKey) {
               flushSeg(idx);
               segKey = key;
@@ -2664,6 +2938,11 @@
                   ? this._docStyleProps(styles, direct.styleId, "r") : {},
                 direct);
               if (!segProps.sizePt) segProps.sizePt = normalSize;
+              if (o.pic) { // 图片按显示尺寸占位
+                segProps.sizePt = o.pic.hMm / 0.3528;
+                segProps.widthScale = o.pic.wMm / o.pic.hMm;
+                segProps.spacingMm = 0;
+              }
             }
           });
           flushSeg(out.length);
@@ -2699,9 +2978,17 @@
           if (sawCell) {
             notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
           }
-          if (sawPic) notes.push("文档中的图片未导入（写字机只写文字）");
-          return { text, rich: this._richFinalize(text, segments, paras, notes),
-            notes };
+          if (picCount) {
+            const okCount = docImages.filter((i) => i.bytes).length;
+            notes.push("文档图片 " + picCount + " 处，已导入 " + okCount
+              + " 张（按显示尺寸排版，生成 G-code 时扫描线描绘）");
+            for (const why of picIssues) {
+              notes.push("图片未导入：" + why + "（原位置留占位框）");
+            }
+          }
+          const rich = this._richFinalize(text, segments, paras, notes);
+          rich.images = docImages;
+          return { text, rich, notes };
         },
         // 单字节段：中文文档多为 GBK、西方文档为 CP1252。含高位字节时
         // 先按 GB18030 严格解码，失败再退回 windows-1252。
@@ -5741,16 +6028,22 @@
             return run;
           });
           mergeStyleRuns();
-          state.docImages = (rich.images || []).map((im) => {
+          state.docImages = (rich.images || []).map((im, idx) => {
+            if (!im.bytes) { // 未导入的图片保留占位框
+              return { wMm: im.wMm, hMm: im.hMm, url: null, img: null };
+            }
             const url = URL.createObjectURL(
               new Blob([im.bytes], { type: im.mime }));
             const img = new Image();
             img.onload = () => updatePreview();
+            img.onerror = () => log("warn", "第 " + (idx + 1)
+              + " 张图片浏览器解码失败，预览留占位框，生成 G-code 时跳过该图");
             img.src = url;
             return { wMm: im.wMm, hMm: im.hMm, url, img };
           });
-          if (state.docImages.length) {
-            log("info", "已导入图片 " + state.docImages.length
+          const okImages = state.docImages.filter((i) => i.img).length;
+          if (okImages) {
+            log("info", "已导入图片 " + okImages
               + " 张，预览显示缩略图，生成 G-code 时按扫描线距描绘");
           }
         } else {
