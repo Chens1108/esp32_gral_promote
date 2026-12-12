@@ -1114,7 +1114,7 @@
           }
           let ws;
           try {
-            ws = new WebSocket("ws://" + location.host + ":81");
+            ws = new WebSocket("ws://" + location.hostname + ":81");
           } catch (err) {
             this._statusUnavailable();
             return;
