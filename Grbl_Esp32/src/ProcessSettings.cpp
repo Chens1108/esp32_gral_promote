@@ -84,6 +84,24 @@ void settings_init() {
     WebUI::make_web_settings();
     make_grbl_commands();
     load_settings();
+
+    // 写字机：设置版本号自动失效。NVS 里存的版本低于固件内置
+    // WRITING_SETTINGS_VERSION（writing_machine.h）时，自动把机器
+    // 参数恢复为新默认值并更新标记，只清这一次；版本相同不清。
+    // 只恢复 Defaults + Parameters，不动 WiFi 凭据和启动行，
+    // 用户不用再手动发 $RST=*。
+#ifdef WRITING_SETTINGS_VERSION
+    int32_t stored_version = 0;
+    esp_err_t err = nvs_get_i32(Setting::_handle, "SettingsVer", &stored_version);
+    if (err || stored_version < WRITING_SETTINGS_VERSION) {
+        settings_restore(SettingsRestore::Defaults | SettingsRestore::Parameters);
+        nvs_set_i32(Setting::_handle, "SettingsVer", WRITING_SETTINGS_VERSION);
+        nvs_commit(Setting::_handle);
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                       "Settings version %d -> %d, machine defaults restored (WiFi kept)",
+                       err ? 0 : (int)stored_version, WRITING_SETTINGS_VERSION);
+    }
+#endif
 }
 
 // TODO Settings - jog may need to be special-cased in the parser, since

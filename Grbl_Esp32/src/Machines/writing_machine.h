@@ -34,6 +34,12 @@ the Free Software Foundation, either version 3 of the License, or
 
 #define MACHINE_NAME "WRITING_MACHINE"
 
+// 设置版本号：改了本文件里的默认参数（步数/方向/行程/速率等）
+// 就把这个数 +1。固件上电时发现 NVS 里存的版本比它小，会自动
+// 把机器参数恢复为新默认值（保留 WiFi 凭据和启动行），用户不用
+// 再手动发 $RST=*。版本相同则什么都不清。
+#define WRITING_SETTINGS_VERSION 2
+
 // CoreXY 运动学（不要定义 MIDTBOT，那是 midTbot 的几何修正）
 #define CUSTOM_CODE_FILENAME "../Custom/CoreXY.cpp"
 

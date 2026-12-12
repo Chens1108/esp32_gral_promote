@@ -308,9 +308,10 @@ namespace WebUI {
             String realPath = SPIFFS.exists(path) ? path : pathWithGz;
             File   file     = SPIFFS.open(realPath, FILE_READ);
             if (file) {
-                if (realPath.endsWith(".gz")) {
-                    _webserver->sendHeader("Content-Encoding", "gzip");
-                }
+                // 注意：不要手动加 Content-Encoding: gzip 头！
+                // Arduino core 的 streamFile() 对 .gz 文件会自动加，
+                // 手动再加一次会变成重复头，浏览器以为双重压缩、
+                // 解两次失败（ERR_CONTENT_DECODING_FAILED，整页空白）。
                 _webserver->sendHeader("Cache-Control", "no-cache");
                 _webserver->streamFile(file, contentType);
                 file.close();
@@ -359,9 +360,9 @@ namespace WebUI {
             bool gzipped = SPIFFS.exists(pathWithGz);
             if (gzipped) {
                 path = pathWithGz;
-                // 写字机：.gz 文件带 gzip 头，浏览器自动解压
-                // （内置字体 /font.bin、压缩页面都靠它）
-                _webserver->sendHeader("Content-Encoding", "gzip");
+                // 写字机：.gz 文件由 streamFile() 自动带 gzip 头，
+                // 浏览器自动解压（内置字体 /font.bin 靠它）。
+                // 不要手动再加头，重复头会导致解码失败，见 handle_root。
             }
             File file = SPIFFS.open(path, FILE_READ);
             _webserver->streamFile(file, contentType);

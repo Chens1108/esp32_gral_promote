@@ -1126,15 +1126,32 @@
         // 明确报错并返回 { ok:false, stage }，调用方据此走本地
         // 下载兜底（手动拷入 SD 卡）。
         async sendJob(gcode) {
+          // 脱机书写流程：生成 G-code → 上传到 SD 卡 → 校验大小
+          // → $SD/Run 启动，机器从 SD 卡读文件执行。启动后关
+          // 网页/断 WiFi 都不影响书写，网页只做状态监控。
           const lines = gcode ? gcode.split("\n").length - 1 : 0;
-          log("info", "正在上传 writing.gcode 到写字机 SD 卡（" + lines + " 行）…");
+          const bytes = new Blob([gcode]).size;
+          log("info", "第 1/3 步：上传 writing.gcode 到 SD 卡（"
+            + lines + " 行，" + bytes + " 字节）…");
           const up = await this.uploadGcode(gcode, "writing.gcode");
           if (!up.ok) {
             log("err", "上传到 SD 卡失败（" + up.reason + "），未开始书写；"
               + "未连接到固件时（演示环境无此接口）会出现此提示");
             return { ok: false, stage: "upload", reason: up.reason };
           }
-          log("ok", "writing.gcode 已上传到 SD 卡");
+          log("info", "第 2/3 步：校验 SD 卡上的文件大小…");
+          const list = await this.listSdGcode();
+          const entry = list.ok && list.data && Array.isArray(list.data.files)
+            ? list.data.files.find((f) => f.name === "writing.gcode")
+            : null;
+          if (!entry || entry.size !== bytes) {
+            log("err", "SD 卡文件校验失败（期望 " + bytes + " 字节，卡上 "
+              + (entry ? entry.size + " 字节" : "找不到文件")
+              + "），未开始书写，请检查 SD 卡后重试");
+            return { ok: false, stage: "verify", reason: "size mismatch" };
+          }
+          log("ok", "校验通过：writing.gcode 已完整写入 SD 卡（" + bytes + " 字节）");
+          log("info", "第 3/3 步：启动脱机书写 $SD/Run=/writing.gcode …");
           const run = await this.sendCommand("$SD/Run=/writing.gcode",
             { label: "启动书写 $SD/Run=/writing.gcode", quiet: true });
           if (!run.ok) {
@@ -1142,7 +1159,7 @@
               + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
             return { ok: false, stage: "run", reason: run.reason };
           }
-          log("ok", "已启动书写：/writing.gcode");
+          log("ok", "已启动脱机书写：机器从 SD 卡读 /writing.gcode 执行，关网页/断 WiFi 不影响");
           return { ok: true };
         },
 

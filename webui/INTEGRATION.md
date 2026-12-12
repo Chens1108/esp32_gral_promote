@@ -2,7 +2,14 @@
 
 `webui/index.html` 是写字机网页（压缩混淆版，约 145KB；
 未压缩源文件在 `webui/index.src.html`，改网页改源文件，
-再压缩生成 index.html）。Flash 里放 gzip 版
+再用 html-minifier-terser 压缩生成 index.html：
+`html-minifier-terser --collapse-whitespace --remove-comments
+--minify-css true --minify-js '{"compress":true,"mangle":true}'
+-o webui/index.html webui/index.src.html`）。
+开始书写是脱机流程：G-code 上传 SD 卡 writing.gcode、
+校验大小一致后发 $SD/Run 启动，机器从 SD 卡执行，
+关网页/断 WiFi 不影响，网页只做状态监控。
+Flash 里放 gzip 版
 `Grbl_Esp32/data/index.html.gz`（约 49KB）+
 内置字体 `Grbl_Esp32/data/font.bin.gz`（约 749KB），
 uploadfs 一起烧入 SPIFFS（2MB 分区，共约 800KB）。
@@ -120,8 +127,10 @@ SD 忙（书写中）时直接拒绝或回 busy，不抢 SD。
    （GPIO14/13/4/19/18/5 启动置高）用途不明，未实现。
 2. 无限位开关，回零/硬限位/软限位全关，不要点回零；
    手动把笔移到纸面左下角，`$X` 解锁后直接写。
-   首次烧录后先发 `$RST=*` 清旧 NVS 设置，否则旧参数
-   会覆盖新默认值（方向掩码、步数等）。
+   不用手动发 `$RST=*`：固件有设置版本号机制
+   （writing_machine.h 的 WRITING_SETTINGS_VERSION），版本
+   升高时上电自动恢复机器参数默认值（保留 WiFi 凭据和
+   启动行），只清一次。以后改默认参数记得把版本号 +1。
 3. SD 卡按上面目录放好 `fontdata`（latin.json + medians 8 片），
    插卡上电。
 4. 编译烧录两步：`pio run -t upload` 再 `pio run -t uploadfs`
