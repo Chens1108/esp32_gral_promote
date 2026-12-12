@@ -96,7 +96,7 @@ const int MAX_N_AXIS = 6;
 //#define CONNECT_TO_SSID  "your SSID"
 //#define SSID_PASSWORD  "your SSID password"
 //CONFIGURE_EYECATCH_BEGIN (DO NOT MODIFY THIS LINE)
-#define ENABLE_BLUETOOTH  // enable bluetooth
+// writing machine slim: #define ENABLE_BLUETOOTH  // enable bluetooth
 
 #define ENABLE_SD_CARD  // enable use of SD Card to run jobs
 
@@ -107,12 +107,12 @@ const int MAX_N_AXIS = 6;
 #endif
 
 #define ENABLE_HTTP                //enable HTTP and all related services
-#define ENABLE_OTA                 //enable OTA
-#define ENABLE_TELNET              //enable telnet
-#define ENABLE_TELNET_WELCOME_MSG  //display welcome string when connect to telnet
-#define ENABLE_MDNS                //enable mDNS discovery
-#define ENABLE_SSDP                //enable UPNP discovery
-#define ENABLE_NOTIFICATIONS       //enable notifications
+// writing machine slim: #define ENABLE_OTA                 //enable OTA
+// writing machine slim: #define ENABLE_TELNET              //enable telnet
+// writing machine slim: #define ENABLE_TELNET_WELCOME_MSG  //display welcome string when connect to telnet
+// writing machine slim: #define ENABLE_MDNS                //enable mDNS discovery
+// writing machine slim: #define ENABLE_SSDP                //enable UPNP discovery
+// writing machine slim: #define ENABLE_NOTIFICATIONS       //enable notifications
 
 #define ENABLE_SERIAL2SOCKET_IN
 #define ENABLE_SERIAL2SOCKET_OUT

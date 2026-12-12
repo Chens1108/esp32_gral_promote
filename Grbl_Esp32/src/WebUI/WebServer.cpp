@@ -36,9 +36,10 @@
 #        include "../SDCard.h"
 #    endif
 #    include <WebServer.h>
-#    include <ESP32SSDP.h>
 #    include <StreamString.h>
-#    include <Update.h>
+#    ifdef ENABLE_OTA
+#        include <Update.h>
+#    endif
 #    include <esp_wifi_types.h>
 #    ifdef ENABLE_MDNS
 #        include <ESPmDNS.h>
@@ -153,7 +154,9 @@ namespace WebUI {
         _webserver->on("/files", HTTP_ANY, handleFileList, SPIFFSFileupload);
 
         //web update
+#    ifdef ENABLE_OTA
         _webserver->on("/updatefw", HTTP_ANY, handleUpdate, WebUpdateUpload);
+#    endif
 
 #    ifdef ENABLE_SD_CARD
         //Direct SD management
@@ -1091,6 +1094,7 @@ namespace WebUI {
         COMMANDS::wait(0);
     }
 
+#    ifdef ENABLE_OTA
     //Web Update handler
     void Web_Server::handleUpdate() {
         AuthenticationLevel auth_level = is_authenticated();
@@ -1214,6 +1218,7 @@ namespace WebUI {
 
         COMMANDS::wait(0);
     }
+#    endif  // ENABLE_OTA
 
 #    ifdef ENABLE_SD_CARD
 
@@ -1262,6 +1267,7 @@ namespace WebUI {
     //  "latin":{"exists":true,"size":123},
     //  "medians":{"2":{"exists":true,"size":123},...,"9":{...}}}
     // SD 忙（书写中）时 busy=true 且不逐个查文件，免得抢 SD。
+
     void Web_Server::handle_fontdata_status() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
@@ -1674,6 +1680,7 @@ namespace WebUI {
     void Web_Server::SDFile_direct_upload() {
         static String filename;
         static File   sdUploadFile;
+        static bool   uploadOwned = false;  // 本次上传确实进入 BusyUploading
         //this is only for admin and user
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _upload_status = UploadStatusType::FAILED;
@@ -1686,6 +1693,7 @@ namespace WebUI {
                 //Upload start
                 //**************
                 if (upload.status == UPLOAD_FILE_START) {
+                    uploadOwned = false;
                     _upload_status = UploadStatusType::ONGOING;
                     // 写字机：尊重 path 参数（网页用 /upload?path=/ 上传，
                     // 以后传 /webui/、/fontdata/ 也靠它）。原代码忽略 path，
@@ -1693,6 +1701,10 @@ namespace WebUI {
                     // 最后一截，防止 ../ 之类路径穿越。
                     String dir = _webserver->hasArg("path") ? _webserver->arg("path") : String("/");
                     dir.trim();
+                    dir.replace("\\", "/");
+                    if (dir.indexOf("..") >= 0) {
+                        dir = "/";
+                    }
                     if (dir.length() == 0 || dir[0] != '/') {
                         dir = "/" + dir;
                     }
@@ -1725,6 +1737,7 @@ namespace WebUI {
 
                     } else {
                         set_sd_state(SDState::BusyUploading);
+                        uploadOwned = true;
                         //delete file on SD Card if already present
                         if (SD.exists(filename)) {
                             SD.remove(filename);
@@ -1817,13 +1830,18 @@ namespace WebUI {
         }
         if (_upload_status == UploadStatusType::FAILED) {
             cancelUpload();
-            if (sdUploadFile) {
-                sdUploadFile.close();
+            // 只清理本次上传自己占用的文件/状态：书写中(BusyPrinting)
+            // 被拒绝的上传不能删正在写的文件、不能改 SD 状态
+            if (uploadOwned) {
+                if (sdUploadFile) {
+                    sdUploadFile.close();
+                }
+                if (SD.exists(filename)) {
+                    SD.remove(filename);
+                }
+                set_sd_state(SDState::Idle);
+                uploadOwned = false;
             }
-            if (SD.exists(filename)) {
-                SD.remove(filename);
-            }
-            set_sd_state(SDState::Idle);
         }
         COMMANDS::wait(0);
     }

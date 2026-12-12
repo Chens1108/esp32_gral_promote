@@ -102,7 +102,10 @@ boolean readFileLine(char* line, int maxlen) {
     sd_current_line_number += 1;
     int len = 0;
     while (myFile.available()) {
-        if (len >= maxlen) {
+        if (len >= maxlen - 1) {
+            // 超长行：明确报错停机，不能当 EOF 静默截断任务；
+            // 预留 1 字节给结尾 \0 防越界写
+            report_status_message(Error::FsFailedRead, SD_client);
             return false;
         }
         char c = myFile.read();

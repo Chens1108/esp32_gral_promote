@@ -959,8 +959,13 @@ namespace WebUI {
 #    endif
             case ESP_BT:
 #    if !defined(ENABLE_BLUETOOTH)
-                webPrintln("Bluetooth is not enabled!");
-                return Error::BtFailBegin;
+                // writing machine slim build has no Bluetooth: fall
+                // back to WiFi AP so an old NVS Radio/Mode=BT does
+                // not leave the machine without a web page
+                webPrintln("[MSG: Bluetooth disabled, falling back to WiFi AP]");
+                wifi_radio_mode->setStringValue("AP");
+                wifi_config.begin();
+                return Error::Ok;
 #    else
                 bt_config.begin();
                 return Error::Ok;

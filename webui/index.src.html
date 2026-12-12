@@ -117,6 +117,16 @@
       }
       .section > h2 svg { width: 15px; height: 15px; color: var(--accent); flex: none; }
       .section + .section { border-top: 1px solid var(--line); padding-top: 16px; }
+      .quickbar { display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 8px;
+        position: sticky; top: -14px; z-index: 5; background: var(--panel);
+        padding: 14px 0 10px; margin: -14px 0 -6px; }
+      .quickbar .btn { min-height: 42px; padding: 6px 4px; }
+      .section > h2 { cursor: pointer; user-select: none; }
+      .section > h2::after { content: "▾"; margin-left: auto; color: var(--ink-2);
+        font-size: 12px; transition: transform .15s; }
+      .section.folded > h2 { margin-bottom: 0; }
+      .section.folded > h2::after { transform: rotate(-90deg); }
+      .section.folded > :not(h2) { display: none !important; }
 
       .field-label { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 5px; }
       .row { display: flex; gap: 8px; align-items: center; }
@@ -643,12 +653,54 @@
         .grid-4 { grid-template-columns: repeat(2, 1fr); }
         .jog-wrap { flex-wrap: wrap; }
       }
+      /* Apple 极简（HIG: clarity/deference/depth）：系统字体、
+         大留白、细分割线、圆角卡片、克制配色、毛玻璃工具栏 */
+      :root { --bg:#f5f5f7; --panel:rgba(255,255,255,.82); --panel-2:#f5f5f7;
+        --ink:#1d1d1f; --ink-2:#6e6e73; --ink-3:#aeaeb2;
+        --line:rgba(0,0,0,.08); --line-strong:rgba(0,0,0,.16);
+        --accent:#0071e3; --accent-soft:rgba(0,113,227,.1);
+        --radius:14px; --shadow:0 4px 24px rgba(0,0,0,.08); }
+      @media (prefers-color-scheme: dark) { :root {
+        --bg:#000; --panel:rgba(28,28,30,.82); --panel-2:#1c1c1e;
+        --ink:#f5f5f7; --ink-2:#a1a1a6; --ink-3:#636366;
+        --line:rgba(255,255,255,.1); --line-strong:rgba(255,255,255,.2);
+        --accent:#2997ff; --accent-soft:rgba(41,151,255,.16); } }
+      body { letter-spacing:-.01em; }
+      .side { gap:10px; padding:16px 14px 24px; backdrop-filter:blur(20px) saturate(1.6);
+        -webkit-backdrop-filter:blur(20px) saturate(1.6); }
+      .quickbar { backdrop-filter:blur(20px) saturate(1.6);
+        -webkit-backdrop-filter:blur(20px) saturate(1.6); border-bottom:1px solid var(--line); }
+      .section { background:var(--panel-2); border-radius:var(--radius);
+        padding:14px 14px 16px; }
+      .section + .section { border-top:0; padding-top:14px; }
+      .section > h2 { font-size:15px; font-weight:600; letter-spacing:-.01em; margin-bottom:12px; }
+      .section.folded { padding-bottom:14px; }
+      .btn { border-radius:980px; border-color:transparent; background:rgba(120,120,128,.12);
+        min-height:38px; font-weight:500; transition:background .15s, transform .1s; }
+      .btn:active { transform:scale(.98); }
+      .btn.primary { background:var(--accent); color:#fff; }
+      .btn.danger { background:rgba(255,59,48,.1); color:#ff3b30; border-color:transparent; }
+      input[type="text"], input[type="number"], select, textarea {
+        border-radius:10px; border-color:transparent; background:rgba(120,120,128,.1); }
+      .seg { border-radius:10px; background:rgba(120,120,128,.12); }
+      .seg button { border-radius:8px; }
+      .dropzone { border-radius:var(--radius); }
+      .font-status { backdrop-filter:blur(16px) saturate(1.6);
+        -webkit-backdrop-filter:blur(16px) saturate(1.6);
+        border-color:var(--line); color:var(--ink-2); box-shadow:var(--shadow); }
+      .font-status.error { color:var(--ink); border-color:var(--line); }
+      .font-status button { border-color:transparent; background:rgba(120,120,128,.14); color:var(--accent); }
     </style>
   </head>
   <body>
     <div class="app">
       <!-- ================= 左侧控制面板 ================= -->
       <aside class="side">
+        <div class="quickbar">
+          <button type="button" class="btn" id="quickUpload">上传文档</button>
+          <button type="button" class="btn primary" id="quickStart">开始书写</button>
+          <button type="button" class="btn" id="quickDownload">下载 G-code</button>
+        </div>
         <!-- 文件上传 -->
         <section class="section" aria-labelledby="h-upload">
           <h2 id="h-upload">
@@ -658,9 +710,9 @@
           <div class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
-            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf，导入后按文档字号/对齐/行距/下划线排版，填入纸面可继续编辑</div>
+            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf / 图片（png/jpg），导入后按文档排版填入纸面，可继续编辑</div>
             <input type="file" id="fileInput" aria-label="选择要导入的文档（.txt / .doc / .docx / .pdf）"
-              accept=".txt,.doc,.docx,.pdf,text/plain,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+              accept=".txt,.doc,.docx,.pdf,.png,.jpg,.jpeg,.bmp,.gif,.webp,text/plain,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
           </div>
           <div class="file-chip" id="fileChip">
             <span class="file-ext" id="fileExt">PDF</span>
@@ -847,7 +899,14 @@
               <option value="flash">Flash 内置字体</option>
               <option value="none">不使用次要库</option>
             </select>
-            <label class="field-label" for="imgLineSpacing">图片扫描线距 (mm)</label>
+            <label class="field-label" for="imgMode">图片描绘方式</label>
+            <select id="imgMode">
+              <option value="outline">轮廓描边（笔写推荐，像雕刻软件描边）</option>
+              <option value="scan">扫描线填充</option>
+            </select>
+            <label class="field-label" for="imgThreshold">图片二值化阈值（0-255，越大线条越多）</label>
+            <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
+            <label class="field-label" for="imgLineSpacing">图片线距 (mm，扫描线/描边采样)</label>
             <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
             <div class="hint" id="fontSrcHint">默认主要=Flash 内置、次要=SD 卡：没插 SD 卡也能写。选择保存在浏览器本地。</div>
           </div>
@@ -1335,6 +1394,9 @@
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           try {
             if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
+            if (["png","jpg","jpeg","bmp","gif","webp"].includes(ext)) {
+              return await this._readImageFile(file, ext);
+            }
             if (ext === "docx") {
               const r = await this._readDocx(file);
               return { ok: true, text: r.text, layout: r.layout || null,
@@ -1356,6 +1418,31 @@
             log("err", "文档解析失败（" + file.name + "）：" + err.message);
             return { ok: false, reason: err.message };
           }
+        },
+        // 直接导入图片文件（雕刻软件式）：按像素 96dpi 换算显示
+        // 尺寸，宽超过版心 170mm 等比缩小，整图占一行排版
+        async _readImageFile(file, ext) {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          if (bytes.length > 8 * 1024 * 1024) {
+            throw new Error("图片超过 8MB 上限");
+          }
+          const mime = { png: "image/png", jpg: "image/jpeg",
+            jpeg: "image/jpeg", bmp: "image/bmp", gif: "image/gif",
+            webp: "image/webp" }[ext];
+          const px = this._imagePixelSize(bytes, mime) || { w: 800, h: 600 };
+          let wMm = px.w * 25.4 / 96, hMm = px.h * 25.4 / 96;
+          const k = Math.min(1, 170 / wMm, 240 / hMm);
+          wMm *= k; hMm *= k;
+          const rich = this._richFinalize("\uFFFC", [{
+            start: 0, end: 1,
+            props: { sizePt: hMm / 0.3528, widthScale: wMm / hMm,
+              spacingMm: 0 },
+          }], [{ start: 0, end: 1, align: "center", lineFactor: 1.05 }],
+            ["已导入图片 " + file.name + "（" + px.w + "x" + px.h
+              + "px，排版 " + wMm.toFixed(0) + "x" + hMm.toFixed(0)
+              + "mm，生成 G-code 时按图片描绘方式描绘）"]);
+          rich.images = [{ wMm, hMm, bytes, mime }];
+          return { ok: true, text: rich.text, rich, notes: rich.notes };
         },
         async _readTextFile(file) {
           const buf = await file.arrayBuffer();
@@ -1671,8 +1758,10 @@
                   const entry = norm.join("/");
                   const ext = (entry.split(".").pop() || "").toLowerCase();
                   if (!mimeOf[ext]) {
-                    mediaErrors.set(id, "图片格式 ." + ext
-                      + " 浏览器无法解码（" + entry + "）");
+                    mediaErrors.set(id, (ext === "wmf" || ext === "emf"
+                      ? "WMF/EMF 公式图浏览器无法解码"
+                      : "图片格式 ." + ext + " 浏览器无法解码")
+                      + "（" + entry + "）");
                     continue;
                   }
                   const bytes = await this._unzipEntry(buf, entry);
@@ -1852,15 +1941,21 @@
                   } else if (ln === "drawing") processDrawing(child);
                   else if (ln === "pict") processPict(child);
                   else if (ln === "object") {
-                    // OLE 对象：取其 pict 备用图，无则明确报原因
+                    // OLE 对象（公式等）：备用图是 v:shape>v:imagedata
+                    // 直接挂在 w:object 下（无 w:pict 包裹），尺寸在
+                    // shape style 里（公式图通常只有几 mm）。WMF
+                    // 浏览器无法解码时按真实小尺寸留占位+报原因，
+                    // 不能按 40x30 大占位把版面撑乱
                     const pict = child.getElementsByTagNameNS("*", "pict")[0];
                     if (pict) processPict(pict);
-                    else {
+                    else if (child.getElementsByTagNameNS("*", "imagedata").length) {
+                      processPict(child);
+                    } else {
                       imageCount += 1;
                       imageIssues.push("OLE 嵌入对象无图片备用图，无法导入");
-                      images.push({ wMm: 40, hMm: 30, bytes: null, mime: null });
-                      append("\uFFFC", { sizePt: 30 / 0.3528,
-                        widthScale: 40 / 30, spacingMm: 0 });
+                      images.push({ wMm: 12, hMm: 8, bytes: null, mime: null });
+                      append("\uFFFC", { sizePt: 8 / 0.3528,
+                        widthScale: 12 / 8, spacingMm: 0 });
                     }
                   } else if (ln === "AlternateContent") {
                     // WPS/Word 浮动图常包在 mc:AlternateContent 里，
@@ -4116,10 +4211,13 @@
 
       // 纸面上的笔画数据状态提示：加载中显示进度、就绪隐藏、
       // 失败常驻红字并带「重试」按钮（不无限转圈）
+      const dismissedFontStatus = new Set();
       function setFontStatus(text, isError, showRetry) {
         const el = $("fontStatus");
         if (!el) return;
         if (!text) { el.hidden = true; el.textContent = ""; return; }
+        // 非阻塞横幅：同一提示关掉后不再循环弹出（SD 未插等）
+        if (isError && dismissedFontStatus.has(text)) { el.hidden = true; return; }
         el.hidden = false;
         el.classList.toggle("error", !!isError);
         if (!showRetry) { el.textContent = text; return; }
@@ -4144,8 +4242,16 @@
               + (err && err.message ? err.message : err));
           });
         });
+        const close = document.createElement("button");
+        close.type = "button";
+        close.textContent = "关闭";
+        close.addEventListener("click", () => {
+          dismissedFontStatus.add(text);
+          el.hidden = true;
+        });
         el.appendChild(span);
         el.appendChild(btn);
+        el.appendChild(close);
       }
 
       // ---- SD 卡字体库：启动检测 + 按需串行加载分片 ----
@@ -4308,10 +4414,11 @@
           return true;
         })().catch((err) => {
           latinPromise = null;
-          log("err", "英文字体加载失败：" + err.message
-            + "，请确认 SD 卡 /fontdata/latin.json 存在");
-          setFontStatus("英文字体加载失败：" + err.message
-            + "，请把 fontdata 拷到 SD 卡后重试", true, true);
+          log("warn", "SD 英文字体加载失败：" + err.message
+            + "（Flash 内置字体含英文字母，不影响使用）");
+          if (fontPrimary === "sd" && !flashFontMap) {
+            setFontStatus("英文字体加载失败，请检查 SD 卡 fontdata", true, true);
+          }
           return false;
         });
         return latinPromise;
@@ -4635,6 +4742,10 @@
           const fm = fontMmAt(i);
           ln.height = Math.max(ln.height,
             lineHeightFor(ln.paraM, fm, types[i]));
+          // 图片占位：固定行距（lineExact）会把行高压成一小条，
+          // 图片 cellTop 算出负偏移被裁到纸面外、预览看不见。
+          // 图片行高至少撑到图片本身高
+          if (chars[i] === "\uFFFC") ln.height = Math.max(ln.height, fm);
           ln.maxFontMm = Math.max(ln.maxFontMm, fm);
         };
         const place = (i, placeX) => {
@@ -5150,10 +5261,13 @@
       // 图片转扫描线笔画：灰度阈值 + 水平扫描线，线距可调。
       // 返回相对图片左上角的线段 [{x1,x2,y}]（mm，y 向下），
       // 上限保护：采样宽 ≤600px、总线段 ≤20000，超限截断并日志
-      function imageScanLines(img, wMm, hMm, spacingMm) {
+      // 图片采样二值化（扫描线/描边共用）：返回 {cols,rows,dark[]}
+      function imageBinary(img, wMm, hMm, spacingMm) {
         const spacing = Math.min(2, Math.max(0.2, spacingMm || 0.5));
         const rows = Math.max(1, Math.floor(hMm / spacing));
         const cols = Math.min(600, Math.max(10, Math.round(wMm / spacing)));
+        const threshold = Math.min(250, Math.max(40,
+          parseFloat(($("imgThreshold") || {}).value) || 170));
         const cv = document.createElement("canvas");
         cv.width = cols; cv.height = rows;
         const cx = cv.getContext("2d", { willReadFrequently: true });
@@ -5164,21 +5278,29 @@
           data = cx.getImageData(0, 0, cols, rows).data;
         } catch (e) {
           log("warn", "图片像素读取失败，跳过该图：" + e.message);
-          return [];
+          return null;
         }
+        const dark = new Uint8Array(cols * rows);
+        for (let i = 0; i < cols * rows; i++) {
+          const o = i * 4;
+          const gray = 0.299 * data[o] + 0.587 * data[o + 1]
+            + 0.114 * data[o + 2];
+          dark[i] = gray < threshold && data[o + 3] > 40 ? 1 : 0;
+        }
+        return { cols, rows, dark, spacing };
+      }
+      function imageScanLines(img, wMm, hMm, spacingMm) {
+        const bin = imageBinary(img, wMm, hMm, spacingMm);
+        if (!bin) return [];
+        const { cols, rows, dark, spacing } = bin;
+        const data = null;
         const lines = [];
         for (let r = 0; r < rows; r++) {
           let runStart = -1;
           for (let c = 0; c <= cols; c++) {
-            let dark = false;
-            if (c < cols) {
-              const o = (r * cols + c) * 4;
-              const gray = 0.299 * data[o] + 0.587 * data[o + 1]
-                + 0.114 * data[o + 2];
-              dark = gray < 160 && data[o + 3] > 40;
-            }
-            if (dark && runStart < 0) runStart = c;
-            if (!dark && runStart >= 0) {
+            const isDark = c < cols && dark[r * cols + c];
+            if (isDark && runStart < 0) runStart = c;
+            if (!isDark && runStart >= 0) {
               lines.push({
                 x1: runStart / cols * wMm, x2: c / cols * wMm,
                 y: (r + 0.5) * spacing,
@@ -5192,6 +5314,48 @@
           }
         }
         return lines;
+      }
+
+      // 轮廓描边（参考雕刻软件图片描边）：二值化后追踪深色
+      // 区域边界，相邻共线边合并成线段，笔只走轮廓不填满。
+      // 返回 [{x1,y1,x2,y2}]（mm，相对图片左上角，y 向下）
+      function imageOutlineLines(img, wMm, hMm, spacingMm) {
+        const bin = imageBinary(img, wMm, hMm, spacingMm);
+        if (!bin) return [];
+        const { cols, rows, dark } = bin;
+        const sx = wMm / cols, sy = hMm / rows;
+        const at = (c, r) => c >= 0 && c < cols && r >= 0 && r < rows
+          && dark[r * cols + c];
+        const segs = [];
+        // 水平边界：深色格上下边，逐行合并连续段
+        for (let r = 0; r <= rows; r++) {
+          let start = -1;
+          for (let c = 0; c <= cols; c++) {
+            const edge = c < cols && at(c, r) !== at(c, r - 1);
+            if (edge && start < 0) start = c;
+            if (!edge && start >= 0) {
+              segs.push({ x1: start * sx, y1: r * sy, x2: c * sx, y2: r * sy });
+              start = -1;
+            }
+          }
+        }
+        // 垂直边界：深色格左右边，逐列合并
+        for (let c = 0; c <= cols; c++) {
+          let start = -1;
+          for (let r = 0; r <= rows; r++) {
+            const edge = r < rows && at(c, r) !== at(c - 1, r);
+            if (edge && start < 0) start = r;
+            if (!edge && start >= 0) {
+              segs.push({ x1: c * sx, y1: start * sy, x2: c * sx, y2: r * sy });
+              start = -1;
+            }
+          }
+        }
+        if (segs.length > 20000) {
+          log("warn", "图片描边线段超过 20000 条上限，已截断（可调大线距或减小阈值）");
+          return segs.slice(0, 20000);
+        }
+        return segs;
       }
 
       function drawPreview(layout) {
@@ -5663,20 +5827,33 @@
             if (docImg && docImg.img && docImg.img.complete
                 && docImg.img.naturalWidth) {
               const spacing = parseFloat(($("imgLineSpacing") || {}).value) || 0.5;
-              const lines = imageScanLines(docImg.img, p.cellW, p.fontMm, spacing);
-              log("info", "图片扫描线描绘：" + p.cellW.toFixed(0) + "x"
-                + p.fontMm.toFixed(0) + "mm，线距 " + spacing + "mm，"
-                + lines.length + " 条线段");
-              for (const ln of lines) {
+              const mode = ($("imgMode") || {}).value || "outline";
+              const segs = mode === "scan"
+                ? imageScanLines(docImg.img, p.cellW, p.fontMm, spacing)
+                    .map((ln) => ({ x1: ln.x1, y1: ln.y, x2: ln.x2, y2: ln.y }))
+                : imageOutlineLines(docImg.img, p.cellW, p.fontMm, spacing);
+              log("info", "图片" + (mode === "scan" ? "扫描线填充" : "轮廓描边")
+                + "：" + p.cellW.toFixed(0) + "x" + p.fontMm.toFixed(0)
+                + "mm，线距 " + spacing + "mm，" + segs.length + " 条线段");
+              for (const ln of segs) {
                 strokeCount += 1;
-                const y = s.paperHeightMm - (p.cellTop + ln.y);
                 const x1 = p.cellLeft + ln.x1, x2 = p.cellLeft + ln.x2;
-                body.push("G0 X" + f(x1) + " Y" + f(y) + " F" + TRAVEL_FEED);
+                const y1 = s.paperHeightMm - (p.cellTop + ln.y1);
+                const y2 = s.paperHeightMm - (p.cellTop + ln.y2);
+                body.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
                 body.push("G1 Z" + PEN_DOWN_Z + " F600");
-                body.push("G1 X" + f(x2) + " Y" + f(y) + " F" + WRITE_FEED);
+                body.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);
+                body.push("G1 X" + f(x2) + " Y" + f(y2) + " F" + WRITE_FEED);
                 body.push("G0 Z" + PEN_UP_Z);
               }
               writtenChars += 1;
+              continue;
+            }
+            if (p.ch === "\uFFFC") {
+              // 图片占位但图未就绪（未导入/解码失败/还在加载）：
+              // 明确报，不当缺字静默跳过
+              log("warn", "第 " + (page + 1) + " 页有一张图片未描绘"
+                + "（未导入或浏览器解码失败，见导入日志），原位置留空");
               continue;
             }
             const medians = strokeCache.get(p.ch);
@@ -6291,7 +6468,7 @@
       function acceptFile(file) {
         if (!file) return;
         let ext = (file.name.split(".").pop() || "").toLowerCase();
-        if (!["txt", "doc", "docx", "pdf"].includes(ext)) {
+        if (!["txt", "doc", "docx", "pdf", "png", "jpg", "jpeg", "bmp", "gif", "webp"].includes(ext)) {
           // Android 文件选择器有时给的文件名不带扩展名，按 MIME 推断；
           // 推断成功则补上扩展名，后续解析仍按扩展名分发
           const byType = {
@@ -6307,7 +6484,7 @@
                 { type: file.type });
             } catch (e) { /* 保持原文件，下方按 ext 继续 */ }
           } else {
-            log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf）");
+            log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf / 图片）");
             return;
           }
         }
@@ -6369,6 +6546,14 @@
               editorEl.value.replace(/[\s\f]/g, "")).length;
             const layout = computeLayout();
             const pages = layout.totalPages;
+            // 图片在哪几页明确报出来：图常在后面页，停在第 1 页
+            // 看不见容易误以为没解析
+            const imgPages = [...new Set(layout.placements
+              .filter((p) => p.ch === "\uFFFC").map((p) => p.page + 1))];
+            if (imgPages.length) {
+              log("ok", "图片位于第 " + imgPages.join("、")
+                + " 页（预览区上方翻页查看），生成 G-code 时描绘");
+            }
             log("ok", "文档文字已填入纸面（" + count + " 字，共 " + pages
               + " 页），可直接在纸面上修改"
               + (pages > 1 ? "，用预览区上方按钮翻页" : ""));
@@ -6637,6 +6822,20 @@
       }
       // 手机浏览器地址栏收起/页面恢复/旋转后容器尺寸才定型：
       // 这些时机强制重排重绘，避免预览停在空白或旧尺寸
+      // 左侧分组折叠：标题点击折叠/展开；手动控制/字体/SD 默认
+      // 折叠，文档/排版/生成与书写默认展开，别堆满一屏
+      document.querySelectorAll(".side .section").forEach((sec) => {
+        const h = sec.querySelector("h2");
+        if (!h) return;
+        if (["h-manual", "h-fontsrc", "h-sdfiles"].includes(h.id)) {
+          sec.classList.add("folded");
+        }
+        h.title = "点击折叠/展开";
+        h.addEventListener("click", () => sec.classList.toggle("folded"));
+      });
+      $("quickUpload").addEventListener("click", () => $("fileInput").click());
+      $("quickStart").addEventListener("click", () => $("btnStart").click());
+      $("quickDownload").addEventListener("click", () => $("btnGenerateAll").click());
       window.addEventListener("load", () => updatePreview());
       window.addEventListener("pageshow", () => updatePreview());
       window.addEventListener("orientationchange", () => {
