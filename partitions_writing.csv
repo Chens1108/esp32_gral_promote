@@ -3,9 +3,9 @@
 # filesystem partition than the default min_spiffs (only 192KB).
 # Trade-off: no OTA dual-app partitions (app1 removed), so web /updatefw
 # online firmware update is unavailable; upgrade via USB flashing.
-# app0 1.94MB (firmware ~1.85MB), SPIFFS 1MB.
+# app0 1.94MB (firmware ~1.85MB), SPIFFS 2MB (page.gz + builtin font).
 # Name,   Type, SubType, Offset,  Size, Flags
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,
 app0,     app,  ota_0,   0x10000, 0x1F0000,
-spiffs,   data, spiffs,  0x200000,0x100000,
+spiffs,   data, spiffs,  0x200000,0x200000,

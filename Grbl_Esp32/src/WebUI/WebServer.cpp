@@ -356,8 +356,12 @@ namespace WebUI {
         } else
 #    endif
             if (SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)) {
-            if (SPIFFS.exists(pathWithGz)) {
+            bool gzipped = SPIFFS.exists(pathWithGz);
+            if (gzipped) {
                 path = pathWithGz;
+                // 写字机：.gz 文件带 gzip 头，浏览器自动解压
+                // （内置字体 /font.bin、压缩页面都靠它）
+                _webserver->sendHeader("Content-Encoding", "gzip");
             }
             File file = SPIFFS.open(path, FILE_READ);
             _webserver->streamFile(file, contentType);
