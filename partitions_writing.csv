@@ -1,0 +1,10 @@
+# 写字机分区表（4MB Flash，如 ESP32-WROOM-32）
+# 瘦身后的网页本体（约 288KB）放 SPIFFS，需要比默认 min_spiffs
+# （SPIFFS 仅 192KB）更大的文件系统分区；代价是取消 OTA 双 app
+# 分区（app1），网页 /updatefw 在线升级固件不可用，升级走 USB 烧录。
+# app0 1.94MB（固件约 1.85MB），SPIFFS 1MB。
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x1F0000,
+spiffs,   data, spiffs,  0x200000,0x100000,

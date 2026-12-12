@@ -158,6 +158,11 @@ namespace WebUI {
 #    ifdef ENABLE_SD_CARD
         //Direct SD management
         _webserver->on("/upload", HTTP_ANY, handle_direct_SDFileList, SDFile_direct_upload);
+        // 写字机：字体库检测与 SD 卡 G-code 文件管理
+        _webserver->on("/fontdata/status", HTTP_GET, handle_fontdata_status);
+        _webserver->on("/sd/gcode/list", HTTP_GET, handle_sd_gcode_list);
+        _webserver->on("/sd/gcode/view", HTTP_GET, handle_sd_gcode_view);
+        _webserver->on("/sd/gcode/delete", HTTP_POST, handle_sd_gcode_delete);
         //_webserver->on("/SD", HTTP_ANY, handle_SDCARD);
 #    endif
 
@@ -243,7 +248,7 @@ namespace WebUI {
 
 #    ifdef ENABLE_SD_CARD
     // 写字机：从 SD 卡流式发送一个静态文件。
-    // 网页有 3.4MB，整文件读进内存会爆，所以 1KB 一块边读边发。
+    // 字体分片最大约 1.4MB，整文件读进内存会爆，所以 1KB 一块边读边发。
     // path 是 SD 卡上的绝对路径，如 /webui/index.html、/fontdata/medians/4.json。
     // 同名 .gz 存在时优先发压缩版并带 Content-Encoding: gzip 头。
     // 文件不存在或 SD 忙（正在书写/上传）时返回 false，由调用方决定回退或报错。
@@ -292,27 +297,33 @@ namespace WebUI {
         String path        = "/index.html";
         String contentType = getContentType(path);
         String pathWithGz  = path + ".gz";
+        bool   forceFallback = _webserver->hasArg("forcefallback") &&
+                             _webserver->arg("forcefallback") == "yes";
+        // 写字机：瘦身后的页面本体放 ESP32 Flash（SPIFFS /index.html，
+        // uploadfs 烧入），优先从 SPIFFS 提供；原始文件优先于 .gz，
+        // 免得旧 ESP3D 的 index.html.gz 残留时盖掉新页面。
+        // SPIFFS 没有时回退 SD 卡 /webui/index.html、/index.html
+        // （旧部署方式），再没有显示内置提示页。
+        if (!forceFallback && (SPIFFS.exists(path) || SPIFFS.exists(pathWithGz))) {
+            String realPath = SPIFFS.exists(path) ? path : pathWithGz;
+            File   file     = SPIFFS.open(realPath, FILE_READ);
+            if (file) {
+                if (realPath.endsWith(".gz")) {
+                    _webserver->sendHeader("Content-Encoding", "gzip");
+                }
+                _webserver->sendHeader("Cache-Control", "no-cache");
+                _webserver->streamFile(file, contentType);
+                file.close();
+                return;
+            }
+        }
 #    ifdef ENABLE_SD_CARD
-        // 写字机：优先用 SD 卡上的新版网页（/webui/index.html，
-        // 其次 SD 根目录 /index.html），SD 上没有再回退 SPIFFS 原页面。
-        if (!_webserver->hasArg("forcefallback") || _webserver->arg("forcefallback") != "yes") {
+        if (!forceFallback) {
             if (send_sd_file("/webui/index.html") || send_sd_file("/index.html")) {
                 return;
             }
         }
 #    endif
-        //if have a index.html or gzip version this is default root page
-        if ((SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)) && !_webserver->hasArg("forcefallback") &&
-            _webserver->arg("forcefallback") != "yes") {
-            if (SPIFFS.exists(pathWithGz)) {
-                path = pathWithGz;
-            }
-
-            File file = SPIFFS.open(path, FILE_READ);
-            _webserver->streamFile(file, contentType);
-            file.close();
-            return;
-        }
 
         //if no lets launch the default content
         _webserver->sendHeader("Content-Encoding", "gzip");
@@ -1237,6 +1248,221 @@ namespace WebUI {
         }
         file.close();
         return result ? SD.rmdir(path) : false;
+    }
+
+
+    // 写字机：SD 卡字体库状态。网页启动时先查这个接口，缺哪个
+    // 分片就明确报缺哪个。返回 JSON：
+    // {"mounted":true,"busy":false,
+    //  "latin":{"exists":true,"size":123},
+    //  "medians":{"2":{"exists":true,"size":123},...,"9":{...}}}
+    // SD 忙（书写中）时 busy=true 且不逐个查文件，免得抢 SD。
+    void Web_Server::handle_fontdata_status() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        SDState state   = get_sd_state(true);
+        bool    mounted = state != SDState::NotPresent;
+        bool    busy    = mounted && state != SDState::Idle;
+        String  json    = "{\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        auto fileJson = [](const String& path) {
+            String out = "{\"exists\":";
+            if (SD.exists(path)) {
+                File f = SD.open(path, FILE_READ);
+                out += "true,\"size\":";
+                out += f ? String(f.size()) : String(0);
+                if (f) {
+                    f.close();
+                }
+            } else {
+                out += "false,\"size\":0";
+            }
+            out += "}";
+            return out;
+        };
+        if (mounted && !busy) {
+            set_sd_state(SDState::BusyParsing);
+            json += ",\"latin\":";
+            json += fileJson("/fontdata/latin.json");
+            json += ",\"medians\":{";
+            for (char n = '2'; n <= '9'; n++) {
+                if (n > '2') {
+                    json += ",";
+                }
+                json += "\"";
+                json += n;
+                json += "\":";
+                json += fileJson(String("/fontdata/medians/") + n + ".json");
+            }
+            json += "}";
+            set_sd_state(SDState::Idle);
+        }
+        json += "}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    // 写字机：校验 SD 卡根目录 G-code 文件名（防路径穿越）。
+    // 只允许基名（无 / 与 ..），扩展名 .gcode/.nc（大小写不敏感）。
+    static bool valid_gcode_name(const String& name) {
+        if (name.length() == 0 || name.length() > 64) {
+            return false;
+        }
+        if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 ||
+            name.indexOf("..") >= 0) {
+            return false;
+        }
+        String lower = name;
+        lower.toLowerCase();
+        return lower.endsWith(".gcode") || lower.endsWith(".nc");
+    }
+
+    // 写字机：列 SD 卡根目录 .gcode/.nc 文件（原始字节数）。
+    // {"mounted":true,"busy":false,"files":[{"name":"a.gcode","size":123}]}
+    void Web_Server::handle_sd_gcode_list() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        SDState state   = get_sd_state(true);
+        bool    mounted = state != SDState::NotPresent;
+        bool    busy    = mounted && state != SDState::Idle;
+        String  json    = "{\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        json += ",\"files\":[";
+        if (mounted && !busy) {
+            set_sd_state(SDState::BusyParsing);
+            File dir = SD.open("/");
+            if (dir && dir.isDirectory()) {
+                bool first = true;
+                File entry = dir.openNextFile();
+                while (entry) {
+                    if (!entry.isDirectory()) {
+                        String name = entry.name();
+                        int    pos  = name.lastIndexOf('/');
+                        if (pos >= 0) {
+                            name = name.substring(pos + 1);
+                        }
+                        if (valid_gcode_name(name)) {
+                            if (!first) {
+                                json += ",";
+                            }
+                            first = false;
+                            json += "{\"name\":\"";
+                            json += name;
+                            json += "\",\"size\":";
+                            json += String(entry.size());
+                            json += "}";
+                        }
+                    }
+                    entry.close();
+                    entry = dir.openNextFile();
+                    COMMANDS::wait(1);
+                }
+            }
+            if (dir) {
+                dir.close();
+            }
+            set_sd_state(SDState::Idle);
+        }
+        json += "]}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    // 写字机：查看 SD 卡 G-code 内容。GET /sd/gcode/view?file=名&max=65536
+    // 流式发送前 max 字节（默认 64KB、上限 256KB），不全载入内存；
+    // 响应头 X-File-Size 总大小、X-Truncated 是否截断。
+    void Web_Server::handle_sd_gcode_view() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "text/plain", "Authentication failed!");
+            return;
+        }
+        String name = _webserver->arg("file");
+        if (!valid_gcode_name(name)) {
+            _webserver->send(400, "text/plain", "bad file name");
+            return;
+        }
+        if (get_sd_state(true) != SDState::Idle) {
+            _webserver->send(503, "text/plain", "SD busy or not present");
+            return;
+        }
+        String path = "/" + name;
+        if (!SD.exists(path)) {
+            _webserver->send(404, "text/plain", "cannot find " + path + " on SD card");
+            return;
+        }
+        long maxBytes = _webserver->hasArg("max") ? _webserver->arg("max").toInt() : 65536;
+        if (maxBytes <= 0) {
+            maxBytes = 65536;
+        }
+        if (maxBytes > 262144) {
+            maxBytes = 262144;
+        }
+        File file = SD.open(path, FILE_READ);
+        if (!file || file.isDirectory()) {
+            if (file) {
+                file.close();
+            }
+            _webserver->send(404, "text/plain", "cannot open " + path);
+            return;
+        }
+        set_sd_state(SDState::BusyParsing);
+        size_t total    = file.size();
+        size_t toSend   = total > (size_t)maxBytes ? (size_t)maxBytes : total;
+        _webserver->setContentLength(toSend);
+        _webserver->sendHeader("X-File-Size", String(total));
+        _webserver->sendHeader("X-Truncated", total > toSend ? "1" : "0");
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "text/plain; charset=utf-8", "");
+        uint8_t buf[1024];
+        size_t  sent = 0;
+        while (sent < toSend && file.available()) {
+            size_t want = toSend - sent;
+            if (want > sizeof(buf)) {
+                want = sizeof(buf);
+            }
+            int v = file.read(buf, want);
+            if (v <= 0) {
+                break;
+            }
+            _webserver->client().write(buf, v);
+            sent += v;
+            vTaskDelay(1 / portTICK_RATE_MS);
+        }
+        file.close();
+        set_sd_state(SDState::Idle);
+    }
+
+    // 写字机：删除 SD 卡 G-code。POST /sd/gcode/delete?file=名
+    // 返回 {"status":"Ok"} 或错误说明。书写中 SD 忙直接拒绝。
+    void Web_Server::handle_sd_gcode_delete() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String name = _webserver->arg("file");
+        if (!valid_gcode_name(name)) {
+            _webserver->send(400, "application/json", "{\"status\":\"bad file name\"}");
+            return;
+        }
+        if (get_sd_state(true) != SDState::Idle) {
+            _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
+            return;
+        }
+        String path = "/" + name;
+        set_sd_state(SDState::BusyParsing);
+        bool ok = SD.exists(path) && SD.remove(path);
+        set_sd_state(SDState::Idle);
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(ok ? 200 : 404, "application/json",
+                         ok ? "{\"status\":\"Ok\"}" : "{\"status\":\"delete failed\"}");
     }
 
     //direct SD files list//////////////////////////////////////////////////
