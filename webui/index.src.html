@@ -96,11 +96,11 @@
         border-bottom: 1px solid var(--line);
       }
       .tabbar .app-title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
-      .tabbar .tab-seg { min-width: min(340px, 62vw); }
+      .tabbar .tab-seg { min-width: min(430px, 72vw); }
       .tabbar .tab-seg button { min-height: 36px; padding: 5px 18px; font-size: 14px; }
       .page { flex: 1; min-height: 0; display: grid; }
       #pageWrite { grid-template-columns: 352px minmax(0, 1fr); }
-      #pageMachine { grid-template-columns: minmax(400px, 600px) minmax(0, 1fr); }
+      #pageMachine, #pageWifi { grid-template-columns: minmax(400px, 600px) minmax(0, 1fr); }
 
       /* ---------- sidebar ---------- */
       .side {
@@ -136,7 +136,7 @@
       .row > * { min-width: 0; }
       .grow { flex: 1; }
 
-      input[type="text"], input[type="number"], textarea {
+      input[type="text"], input[type="password"], input[type="number"], textarea {
         min-height: 36px;
         width: 100%;
         padding: 6px 9px;
@@ -145,7 +145,7 @@
         border-radius: 7px;
         font-variant-numeric: tabular-nums;
       }
-      input[type="text"]:focus, input[type="number"]:focus, textarea:focus {
+      input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, textarea:focus {
         border-color: var(--accent);
         outline: 2px solid var(--accent-soft);
       }
@@ -615,7 +615,7 @@
       /* 中等宽度：左栏略收窄，保住右侧预览/日志的可用宽 */
       @media (max-width: 1240px) and (min-width: 881px) {
         #pageWrite { grid-template-columns: 320px minmax(0, 1fr); }
-        #pageMachine { grid-template-columns: minmax(360px, 500px) minmax(0, 1fr); }
+        #pageMachine, #pageWifi { grid-template-columns: minmax(360px, 500px) minmax(0, 1fr); }
       }
 
       /* ---------- mobile ---------- */
@@ -630,9 +630,9 @@
         /* 第一页：预览在前，控制区在后 */
         #pageWrite .preview { order: 1; }
         #pageWrite .side { order: 2; }
-        /* 第二页：控制区在前，日志固定高度收尾 */
-        #pageMachine .side { order: 1; }
-        #pageMachine .log-panel {
+        /* 第二/三页：控制区在前，日志/说明固定高度收尾 */
+        #pageMachine .side, #pageWifi .side { order: 1; }
+        #pageMachine .log-panel, #pageWifi .log-panel {
           order: 2; flex: none; height: 260px;
           border-left: 0; border-top: 1px solid var(--line);
         }
@@ -686,7 +686,7 @@
       .btn:active { transform:scale(.98); }
       .btn.primary { background:var(--accent); color:#fff; }
       .btn.danger { background:rgba(255,59,48,.1); color:#ff3b30; border-color:transparent; }
-      input[type="text"], input[type="number"], select, textarea {
+      input[type="text"], input[type="password"], input[type="number"], select, textarea {
         border-radius:10px; border-color:transparent; background:rgba(120,120,128,.1); }
       .seg { border-radius:10px; background:rgba(120,120,128,.12); }
       .seg button { border-radius:8px; }
@@ -751,6 +751,8 @@
           aria-selected="true" aria-pressed="true">排版书写</button>
         <button type="button" role="tab" id="tabMachine" data-page="machine"
           aria-selected="false" aria-pressed="false">机器管理</button>
+        <button type="button" role="tab" id="tabWifi" data-page="wifi"
+          aria-selected="false" aria-pressed="false">WiFi</button>
       </div>
       <span></span>
     </nav>
@@ -1137,9 +1139,38 @@
               <button type="button" class="btn" id="btnConfigSave">保存</button>
               <button type="button" class="btn primary" id="btnConfigApply">应用</button>
             </div>
-            <div class="hint" id="configHint">表单改动同步到文本对应键；保存写入固件，应用使配置生效。</div>
+            <div class="hint" id="configHint">config.yaml 存 Flash，开机自动应用；保存后点应用立即生效。</div>
           </div>
         </section>
+
+        <!-- 字体库管理：上传到 SD / 字数完整性 / 删除整库 -->
+        <section class="section" aria-labelledby="h-fontlibs">
+          <h2 id="h-fontlibs">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V4h16v3"/><path d="M9 20h6"/><path d="M12 4v16"/></svg>
+            字体库
+          </h2>
+          <div class="stack">
+            <div class="hint" id="fontLibHint">未刷新。</div>
+            <div class="sd-file-list" id="fontLibList"></div>
+            <div>
+              <label class="field-label" for="fontLibName">新库名（存 SD fonts/库名；填 fontdata 为根目录库）</label>
+              <input type="text" id="fontLibName" maxlength="48" placeholder="如 楷体" autocomplete="off" />
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnFontLibFolder">选文件夹上传</button>
+              <button type="button" class="btn" id="btnFontLibFiles">选文件上传</button>
+              <button type="button" class="btn" id="btnFontLibRefresh">刷新</button>
+            </div>
+            <input type="file" id="fontLibFolderInput" webkitdirectory hidden />
+            <input type="file" id="fontLibFilesInput" accept=".json" multiple hidden />
+            <div class="cap-wrap" id="fontUpWrap" hidden>
+              <div class="cap-track"><div class="cap-fill" id="fontUpFill"></div></div>
+              <div class="cap-text" id="fontUpText"></div>
+            </div>
+            <div class="hint">选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。</div>
+          </div>
+        </section>
+
       </aside>
 
       <!-- ================= 右侧竖向日志控制台 ================= -->
@@ -1152,6 +1183,47 @@
         <div class="log-body" id="logBody" aria-live="polite"></div>
       </aside>
 
+    </div>
+
+
+    <!-- ================= 第三页：WiFi ================= -->
+    <div class="page" id="pageWifi" hidden>
+      <aside class="side">
+        <!-- WiFi：连家里路由器（STA）/ 热点（AP）二选一 -->
+        <section class="section" aria-labelledby="h-wifi">
+          <h2 id="h-wifi">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+            WiFi
+          </h2>
+          <div class="stack">
+            <div class="hint" id="wifiStatus">未读取。</div>
+            <div class="seg" role="group" aria-label="WiFi 模式" id="wifiModeSeg">
+              <button type="button" data-wifimode="sta" aria-pressed="true">连路由器</button>
+              <button type="button" data-wifimode="ap" aria-pressed="false">热点</button>
+            </div>
+            <div id="wifiStaFields">
+              <label class="field-label" for="wifiSsid">路由器名称（SSID）</label>
+              <input type="text" id="wifiSsid" maxlength="32" autocomplete="off" placeholder="家里 WiFi 名" />
+              <label class="field-label" for="wifiPassword" style="margin-top:8px">密码（留空不改已存密码）</label>
+              <input type="password" id="wifiPassword" maxlength="63" autocomplete="new-password" placeholder="••••••••" />
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnWifiRefresh">刷新状态</button>
+              <button type="button" class="btn" id="btnWifiSave">保存</button>
+              <button type="button" class="btn primary" id="btnWifiApply">重启应用</button>
+            </div>
+            <div class="hint" id="wifiHint">连不上路由器会自动回到热点 GRBL_ESP（192.168.0.1）。</div>
+          </div>
+        </section>
+      </aside>
+      <aside class="log-panel" aria-label="说明">
+        <div class="log-head"><span>说明</span></div>
+        <div class="log-body" style="padding:14px 16px;font-size:13px;line-height:1.8">
+          连路由器：机器加入家里 WiFi，手机/电脑连同一 WiFi 后用局域网 IP 打开网页，不用切热点。<br/>
+          热点：机器自己发 GRBL_ESP，连接后打开 192.168.0.1。<br/>
+          保存后点「重启应用」生效；连不上路由器会自动回到热点，不会失联。
+        </div>
+      </aside>
     </div>
 
       <!-- ================= 底部状态栏 ================= -->
@@ -1779,6 +1851,83 @@
             return { ok: true };
           } catch (err) {
             return { ok: false, reason: "/config/apply " + err.message };
+          }
+        },
+        /* ---- 字体库管理 + WiFi 配置 ---- */
+        async listFontLibs() {
+          try {
+            const res = await fetchWithTimeout("/fonts/list", 120000);
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true, data: await res.json() };
+          } catch (err) {
+            return { ok: false, reason: "/fonts/list " + err.message };
+          }
+        },
+        async uploadFontFile(lib, rel, file) {
+          const fd = new FormData();
+          fd.append("myfile", file, rel.split("/").pop());
+          try {
+            const res = await fetchWithTimeout("/fonts/upload?lib="
+              + encodeURIComponent(lib) + "&rel=" + encodeURIComponent(rel),
+              300000, { method: "POST", body: fd });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            if (Number(data.size) !== file.size) {
+              throw new Error("大小校验不一致（固件 " + data.size
+                + " / 本地 " + file.size + "）");
+            }
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async deleteFontLib(lib) {
+          try {
+            const res = await fetchWithTimeout("/fonts/delete?lib="
+              + encodeURIComponent(lib), 60000, { method: "POST" });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async wifiStatus() {
+          try {
+            const res = await fetchWithTimeout("/wifi/status", 15000);
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true, data: await res.json() };
+          } catch (err) {
+            return { ok: false, reason: "/wifi/status " + err.message };
+          }
+        },
+        async wifiSave(mode, ssid, password) {
+          const body = new URLSearchParams({ mode, ssid, password });
+          try {
+            const res = await fetchWithTimeout("/wifi/config", 15000, {
+              method: "POST", body });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true, data };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async wifiApply() {
+          try {
+            const res = await fetchWithTimeout("/wifi/apply", 15000,
+              { method: "POST" });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true };
+          } catch (err) {
+            // 重启瞬间连接可能先断，断开也算已触发
+            return { ok: true, note: err.message };
           }
         },
         async runSdGcode(name) {
@@ -7659,20 +7808,54 @@
         clearTimeout(configSyncTimer);
         configSyncTimer = setTimeout(syncConfigForm, 300);
       });
+      const CONFIG_SAMPLE = [
+        "# 写字机配置文件 config.yaml（存 Flash，开机自动应用）",
+        "# 示例默认配置（未连接固件时显示，数值以机器实际为准）",
+        "",
+        "# X/Y 最大速度 mm/min",
+        "x_max_rate: 10000",
+        "y_max_rate: 10000",
+        "z_max_rate: 10000",
+        "",
+        "# X/Y 加速度 mm/s^2",
+        "x_acceleration: 1000",
+        "y_acceleration: 1000",
+        "z_acceleration: 1000",
+        "",
+        "# 步数/mm",
+        "x_steps_per_mm: 80",
+        "y_steps_per_mm: 80",
+        "z_steps_per_mm: 100",
+        "",
+        "# 行程 mm",
+        "x_max_travel: 300",
+        "y_max_travel: 200",
+        "z_max_travel: 8",
+        "",
+        "junction_deviation: 0.01",
+        "arc_tolerance: 0.002",
+        "",
+        "# 抬/落笔高度 Z",
+        "pen_up_z: 8",
+        "pen_down_z: 0",
+        "",
+      ].join("\n");
       async function loadConfig() {
         const r = await Backend.getConfig();
         if (!r.ok) {
           configLoaded = false;
-          $("configHint").textContent = "读取失败：未连接固件或旧固件无 /config 接口（"
-            + r.reason + "）。";
-          log("warn", "配置读取失败：" + r.reason);
+          $("configText").value = CONFIG_SAMPLE;
+          syncConfigForm();
+          $("configHint").textContent = "未连接固件，显示示例默认配置（"
+            + r.reason + "）。连上机器后自动读 Flash 里的 config.yaml。";
+          log("warn", "配置读取失败，显示示例：" + r.reason);
           return;
         }
         configLoaded = true;
         $("configText").value = r.text;
         syncConfigForm();
         $("configHint").textContent = "已读取（" + formatFileSize(r.text.length)
-          + "）。改完点「保存」，再点「应用」生效。";
+          + "）。开机自动应用；改完点「保存」，再点「应用」立即生效。";
         log("ok", "配置已读取");
       }
       $("btnConfigLoad").addEventListener("click", loadConfig);
@@ -7704,6 +7887,215 @@
           $("configHint").textContent = "应用失败（" + r.reason + "）：未连接或旧固件。";
           log("err", "配置应用失败：" + r.reason);
         }
+      });
+
+      /* ---------------- 字体库管理 ---------------- */
+      let fontLibUploading = false;
+      async function refreshFontLibs() {
+        const listEl = $("fontLibList"), hint = $("fontLibHint");
+        listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
+        const r = await Backend.listFontLibs();
+        if (!r.ok) {
+          listEl.innerHTML = '<div class="sd-empty">读取失败：未连接固件或旧固件无此接口（'
+            + r.reason + '）</div>';
+          hint.textContent = "接口不可用。";
+          log("warn", "字体库列表失败：" + r.reason);
+          return;
+        }
+        const data = r.data || {};
+        if (data.mounted === false) {
+          listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，插卡后刷新。</div>';
+          hint.textContent = "SD 未挂载。";
+          return;
+        }
+        if (data.busy) {
+          listEl.innerHTML = '<div class="sd-empty">SD 忙（书写进行中），结束后刷新。</div>';
+          hint.textContent = "忙，稍后刷新。";
+          return;
+        }
+        const libs = data.libraries || [];
+        hint.textContent = "SD 上 " + libs.length + " 个字体库。";
+        listEl.innerHTML = libs.length ? "" : '<div class="sd-empty">还没有字体库，上传一个。</div>';
+        for (const lib of libs) {
+          const row = document.createElement("div");
+          row.className = "sd-file-row";
+          const meta = document.createElement("span");
+          meta.className = "sd-file-meta";
+          const name = document.createElement("span");
+          name.className = "sd-file-name";
+          name.textContent = lib.name + "（" + lib.path + "）";
+          const size = document.createElement("span");
+          size.className = "sd-file-size";
+          size.textContent = (lib.glyphs != null ? lib.glyphs + " 字 · " : "")
+            + formatFileSize(lib.bytes || 0) + " · "
+            + (lib.complete ? "完整" : "不全，缺 " + (lib.missing || []).join("、"));
+          meta.append(name, size);
+          row.appendChild(meta);
+          const ops = document.createElement("span");
+          ops.className = "file-ops";
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "btn danger";
+          del.textContent = "删除";
+          del.addEventListener("click", async () => {
+            if (!window.confirm("删除字体库 " + lib.name + "（" + lib.path
+                + "）？整库删除，无法恢复。")) return;
+            const d = await Backend.deleteFontLib(lib.lib);
+            if (d.ok) {
+              log("ok", "已删除字体库 " + lib.name);
+              fontStatusInfo = null;
+              checkFontLibrary(true).then(() => refreshFontOptions());
+              refreshFontLibs();
+            } else {
+              log("err", "删除字体库失败：" + d.reason);
+            }
+          });
+          ops.appendChild(del);
+          row.appendChild(ops);
+          listEl.appendChild(row);
+        }
+      }
+      // 从所选文件里挑字体库文件：latin.json + medians/2~9.json。
+      // 文件夹上传带 webkitRelativePath，多选文件只有文件名——
+      // medians 分片靠父目录名或文件名 2~9.json 识别。
+      function pickFontFiles(fileList) {
+        const picked = new Map();
+        for (const f of fileList) {
+          const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
+          const parts = rel.split("/");
+          const base = parts[parts.length - 1];
+          let target = null;
+          if (base === "latin.json") target = "latin.json";
+          else if (/^[2-9]\.json$/.test(base)
+              && (parts.length < 2 || parts[parts.length - 2] === "medians")) {
+            target = "medians/" + base;
+          }
+          if (target && !picked.has(target)) picked.set(target, f);
+        }
+        return picked;
+      }
+      async function uploadFontLib(fileList) {
+        if (fontLibUploading) { log("warn", "字体库上传进行中"); return; }
+        const lib = $("fontLibName").value.trim();
+        if (!lib || lib.length > 48 || /[/\\":]/.test(lib) || lib.startsWith(".")) {
+          log("err", "先填新库名（不含 / \\ \" :，不以 . 开头）");
+          $("fontLibName").focus();
+          return;
+        }
+        const picked = pickFontFiles(fileList);
+        if (!picked.size) {
+          log("err", "没找到 latin.json / medians 分片，选字体库文件夹或 9 个 json");
+          return;
+        }
+        const missing = ["latin.json", ..."23456789".split("")
+          .map((n) => "medians/" + n + ".json")]
+          .filter((rel) => !picked.has(rel));
+        if (missing.length && !window.confirm("缺 " + missing.join("、")
+            + "，库将不完整。仍上传已选的 " + picked.size + " 个文件？")) return;
+        fontLibUploading = true;
+        const wrap = $("fontUpWrap"), fill = $("fontUpFill"), text = $("fontUpText");
+        wrap.hidden = false;
+        const entries = [...picked.entries()];
+        const total = entries.reduce((s, [, f]) => s + f.size, 0);
+        let done = 0, failed = 0;
+        try {
+          for (const [rel, f] of entries) {
+            text.textContent = "上传 " + rel + "（" + formatFileSize(f.size) + "）…";
+            const r = await Backend.uploadFontFile(lib, rel, f);
+            if (!r.ok) {
+              failed++;
+              log("err", "上传 " + rel + " 失败：" + r.reason);
+              break;
+            }
+            done += f.size;
+            fill.style.width = (total ? done / total * 100 : 100).toFixed(1) + "%";
+            log("ok", "已上传 " + rel);
+          }
+        } finally {
+          fontLibUploading = false;
+        }
+        text.textContent = failed ? "上传中断，看日志。" : "上传完成。";
+        if (!failed) {
+          log("ok", "字体库 " + lib + " 上传完成（" + entries.length + " 个文件）");
+          fontStatusInfo = null;
+          await checkFontLibrary(true);
+          refreshFontOptions();
+        }
+        refreshFontLibs();
+      }
+      $("btnFontLibRefresh").addEventListener("click", refreshFontLibs);
+      $("btnFontLibFolder").addEventListener("click",
+        () => $("fontLibFolderInput").click());
+      $("btnFontLibFiles").addEventListener("click",
+        () => $("fontLibFilesInput").click());
+      $("fontLibFolderInput").addEventListener("change", (e) => {
+        // 文件夹名作默认库名（未填时）
+        const first = e.target.files[0];
+        if (first && first.webkitRelativePath && !$("fontLibName").value.trim()) {
+          $("fontLibName").value = first.webkitRelativePath.split("/")[0];
+        }
+        uploadFontLib(e.target.files);
+        e.target.value = "";
+      });
+      $("fontLibFilesInput").addEventListener("change", (e) => {
+        uploadFontLib(e.target.files);
+        e.target.value = "";
+      });
+
+      /* ---------------- WiFi 配置 ---------------- */
+      let wifiMode = "sta";
+      function setWifiMode(mode) {
+        wifiMode = mode;
+        $("wifiStaFields").hidden = mode !== "sta";
+        $("wifiModeSeg").querySelectorAll("button").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.wifimode === mode)));
+      }
+      bindSeg("wifiModeSeg", "wifimode", setWifiMode);
+      async function refreshWifi() {
+        const r = await Backend.wifiStatus();
+        if (!r.ok) {
+          $("wifiStatus").textContent = "读取失败：未连接固件或旧固件无此接口（"
+            + r.reason + "）。";
+          log("warn", "WiFi 状态失败：" + r.reason);
+          return;
+        }
+        const d = r.data;
+        $("wifiStatus").textContent = d.mode === "STA" || d.mode === "APSTA"
+          ? "当前：连路由器 " + (d.connectedSsid || d.ssid || "—")
+            + (d.connected ? "，IP " + d.ip : "，未连上")
+          : "当前：热点 " + (d.apSsid || "GRBL_ESP") + "，IP " + (d.apIp || "192.168.0.1");
+        if (d.ssid && !$("wifiSsid").value) $("wifiSsid").value = d.ssid;
+        setWifiMode(d.radioMode === "STA" ? "sta" : "ap");
+        log("ok", "WiFi 状态已读取");
+      }
+      $("btnWifiRefresh").addEventListener("click", refreshWifi);
+      $("btnWifiSave").addEventListener("click", async () => {
+        const ssid = $("wifiSsid").value.trim();
+        const pw = $("wifiPassword").value;
+        if (wifiMode === "sta" && !ssid) {
+          log("err", "填路由器名称（SSID）");
+          $("wifiSsid").focus();
+          return;
+        }
+        if (pw && (pw.length < 8 || pw.length > 63)) {
+          log("err", "WiFi 密码须 8–63 位（留空不改已存密码）");
+          return;
+        }
+        const r = await Backend.wifiSave(wifiMode, ssid, pw);
+        if (r.ok) {
+          $("wifiPassword").value = "";
+          $("wifiHint").textContent = "已保存。点「重启应用」生效；连不上自动回热点 GRBL_ESP。";
+          log("ok", "WiFi 设置已保存");
+        } else {
+          $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
+          log("err", "WiFi 保存失败：" + r.reason);
+        }
+      });
+      $("btnWifiApply").addEventListener("click", async () => {
+        if (!window.confirm("重启写字机应用 WiFi 设置？\n连路由器成功后用局域网 IP 打开；连不上自动回热点 GRBL_ESP（192.168.0.1）。")) return;
+        log("info", "重启中…稍后按新地址打开网页");
+        $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
+        await Backend.wifiApply();
       });
 
       /* ---------------- 图片解析区 ---------------- */
@@ -7965,33 +8357,39 @@
         h.title = "点击折叠/展开";
         h.addEventListener("click", () => sec.classList.toggle("folded"));
       });
-      /* ---------------- 页签切换（两页） ---------------- */
-      let machinePageLoaded = false;
+      /* ---------------- 页签切换（三页） ---------------- */
+      let machinePageLoaded = false, wifiPageLoaded = false;
       function switchPage(page) {
-        const write = page !== "machine";
-        $("pageWrite").hidden = !write;
-        $("pageMachine").hidden = write;
-        [["tabWrite", write], ["tabMachine", !write]].forEach(([id, on]) => {
-          $(id).setAttribute("aria-selected", String(on));
-          $(id).setAttribute("aria-pressed", String(on));
+        if (!["write", "machine", "wifi"].includes(page)) page = "write";
+        $("pageWrite").hidden = page !== "write";
+        $("pageMachine").hidden = page !== "machine";
+        $("pageWifi").hidden = page !== "wifi";
+        [["tabWrite", "write"], ["tabMachine", "machine"],
+         ["tabWifi", "wifi"]].forEach(([id, p]) => {
+          $(id).setAttribute("aria-selected", String(page === p));
+          $(id).setAttribute("aria-pressed", String(page === p));
         });
         try {
-          localStorage.setItem("wm-page", write ? "write" : "machine");
+          localStorage.setItem("wm-page", page);
         } catch (e) { /* 忽略 */ }
-        if (write) {
+        if (page === "write") {
           updatePreview(); // 隐藏期间没画的预览切回时补画
-        } else if (!machinePageLoaded) {
+        } else if (page === "machine" && !machinePageLoaded) {
           machinePageLoaded = true;
           refreshFileList();
           loadConfig();
+          refreshFontLibs();
+        } else if (page === "wifi" && !wifiPageLoaded) {
+          wifiPageLoaded = true;
+          refreshWifi();
         }
       }
       $("tabWrite").addEventListener("click", () => switchPage("write"));
       $("tabMachine").addEventListener("click", () => switchPage("machine"));
+      $("tabWifi").addEventListener("click", () => switchPage("wifi"));
       try {
-        if (localStorage.getItem("wm-page") === "machine") {
-          switchPage("machine");
-        }
+        const saved = localStorage.getItem("wm-page");
+        if (saved === "machine" || saved === "wifi") switchPage(saved);
       } catch (e) { /* 忽略 */ }
       window.addEventListener("load", () => updatePreview());
       window.addEventListener("pageshow", () => updatePreview());

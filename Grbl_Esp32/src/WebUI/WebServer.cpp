@@ -104,6 +104,9 @@ namespace WebUI {
 
     bool Web_Server::begin() {
         bool no_error = true;
+#    ifdef ENABLE_SD_CARD
+        config_boot_apply();  // SPIFFS 已挂载：生成/应用 config.yaml
+#    endif
         _setupdone    = false;
         if (http_enable->get() == 0) {
             return false;
@@ -172,8 +175,16 @@ namespace WebUI {
         _webserver->on("/config", HTTP_GET, handle_config_get);
         _webserver->on("/config", HTTP_POST, handle_config_post);
         _webserver->on("/config/apply", HTTP_POST, handle_config_apply);
+        // 写字机：字体库管理（上传到 SD / 列表 / 删除整库）
+        _webserver->on("/fonts/list", HTTP_GET, handle_fonts_list);
+        _webserver->on("/fonts/upload", HTTP_POST, handle_fonts_upload, handle_fonts_upload_file);
+        _webserver->on("/fonts/delete", HTTP_POST, handle_fonts_delete);
         //_webserver->on("/SD", HTTP_ANY, handle_SDCARD);
 #    endif
+        // 写字机：WiFi 配置页
+        _webserver->on("/wifi/status", HTTP_GET, handle_wifi_status);
+        _webserver->on("/wifi/config", HTTP_POST, handle_wifi_config);
+        _webserver->on("/wifi/apply", HTTP_POST, handle_wifi_apply);
 
 #    ifdef ENABLE_CAPTIVE_PORTAL
         if (WiFi.getMode() == WIFI_AP) {
@@ -1824,7 +1835,7 @@ namespace WebUI {
         snprintf(penDown, sizeof(penDown), "%.3f", pen_z_get("pen_down_z", 0.0f));
         String t;
         t += "# 写字机配置文件 config.yaml（存 Flash SPIFFS）\n";
-        t += "# 改完先保存，再点应用生效；应用写入 Grbl 设置(NVS)，重启不丢。\n";
+        t += "# 开机自动读取并应用为默认参数；网页改完保存后点应用立即生效。\n";
         t += "# 格式：key: value，一行一个扁平键，# 开头是注释。\n";
         t += "# 未知键会被忽略并在应用结果里列出；也可用 $110: 8000 这种写法。\n\n";
         t += "# X/Y 最大速度 mm/min（$110/$111）\n";
@@ -1860,12 +1871,34 @@ namespace WebUI {
         return t;
     }
 
+    // 首次不存在时自动生成默认 config.yaml 落盘 Flash(SPIFFS)，
+    // 内容为当前机器参数。已存在不覆盖。返回文件是否可用。
+    static bool config_ensure_file() {
+        if (SPIFFS.exists(CONFIG_PATH)) {
+            return true;
+        }
+        String text = config_default_template();
+        File   f    = SPIFFS.open(CONFIG_PATH, FILE_WRITE);
+        if (!f) {
+            return false;
+        }
+        size_t written = f.print(text);
+        f.close();
+        if (written != text.length()) {
+            SPIFFS.remove(CONFIG_PATH);
+            return false;
+        }
+        grbl_send(CLIENT_ALL, "[MSG:config.yaml created with defaults]\r\n");
+        return true;
+    }
+
     void Web_Server::handle_config_get() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _webserver->send(401, "text/plain", "Authentication failed!");
             return;
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
+        config_ensure_file();
         if (SPIFFS.exists(CONFIG_PATH)) {
             File f = SPIFFS.open(CONFIG_PATH, FILE_READ);
             if (f && !f.isDirectory()) {
@@ -1939,30 +1972,8 @@ namespace WebUI {
     //  "errors":["x_max_rate: rejected"]}
     // 有 errors 时 status=partial（其余键已应用），HTTP 仍 200；
     // 配置文件不存在 404。
-    void Web_Server::handle_config_apply() {
-        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
-            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
-            return;
-        }
-        if (!SPIFFS.exists(CONFIG_PATH)) {
-            _webserver->send(404, "application/json", "{\"status\":\"no config file, save first\"}");
-            return;
-        }
-        File f = SPIFFS.open(CONFIG_PATH, FILE_READ);
-        if (!f || f.isDirectory()) {
-            if (f) {
-                f.close();
-            }
-            _webserver->send(500, "application/json", "{\"status\":\"cannot open config\"}");
-            return;
-        }
-        if (f.size() > CONFIG_MAX_SIZE) {
-            f.close();
-            _webserver->send(413, "application/json", "{\"status\":\"config too large, max 8192 bytes\"}");
-            return;
-        }
-        String text = f.readString();
-        f.close();
+    // 解析并应用配置文本，jsonOut 回结果 JSON；无 errors 返回 true。
+    static bool config_apply_text(const String& text, String& jsonOut) {
 
         struct ConfigKey {
             const char*   key;
@@ -2069,11 +2080,369 @@ namespace WebUI {
             }
         }
 
-        String json = "{\"status\":\"";
-        json += errors.length() > 0 ? "partial" : "Ok";
-        json += "\",\"applied\":[" + applied + "],\"unknown\":[" + unknown + "],\"errors\":[" + errors + "]}";
+        jsonOut = "{\"status\":\"";
+        jsonOut += errors.length() > 0 ? "partial" : "Ok";
+        jsonOut += "\",\"applied\":[" + applied + "],\"unknown\":[" + unknown + "],\"errors\":[" + errors + "]}";
+        return errors.length() == 0;
+    }
+
+    // 读 config.yaml 并应用（不存在先自动生成默认）。boot=true 为开机
+    // 自动应用：只打串口日志，不回 HTTP。
+    static bool config_load_and_apply(String* jsonOut) {
+        if (!config_ensure_file()) {
+            if (jsonOut) {
+                *jsonOut = "{\"status\":\"cannot create config\"}";
+            }
+            return false;
+        }
+        File f = SPIFFS.open(CONFIG_PATH, FILE_READ);
+        if (!f || f.isDirectory() || f.size() > CONFIG_MAX_SIZE) {
+            if (f) {
+                f.close();
+            }
+            if (jsonOut) {
+                *jsonOut = "{\"status\":\"cannot open config or too large\"}";
+            }
+            return false;
+        }
+        String text = f.readString();
+        f.close();
+        String json;
+        bool   ok = config_apply_text(text, json);
+        if (jsonOut) {
+            *jsonOut = json;
+        }
+        return ok;
+    }
+
+    void Web_Server::handle_config_apply() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String json;
+        config_load_and_apply(&json);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", json);
+    }
+
+    // 开机自动应用：Web_Server::begin 时调用（SPIFFS 已挂载、设置已
+    // 从 NVS 加载）。config.yaml 不存在先生成默认再应用，存在则以
+    // 文件为准覆盖为默认参数。只执行一次，防 WiFi 重连重复应用。
+    void Web_Server::config_boot_apply() {
+        static bool done = false;
+        if (done) {
+            return;
+        }
+        done    = true;
+        bool ok = config_load_and_apply(NULL);
+        grbl_sendf(CLIENT_ALL, "[MSG:config.yaml %s]\r\n", ok ? "applied" : "applied with errors, check values");
+    }
+
+    // 写字机：字体库管理（第二页）。库 = /fontdata 或 /fonts/<库名>/，
+    // 内含 latin.json + medians/2~9.json。
+    // GET  /fonts/list                 库列表：完整性/缺片/总字节/字数
+    // POST /fonts/upload?lib=名&rel=latin.json|medians/N.json
+    //      multipart 单文件流式写 SD（逐文件传，RAM 只占上传缓冲）
+    // POST /fonts/delete?lib=名        删除整库（fontdata 或 fonts/<名>）
+    // lib=fontdata 表示根目录库；其余为 /fonts/<lib>。库名与 rel 都
+    // 走白名单校验，防路径穿越；单文件上限 8MB。
+    static const size_t FONT_FILE_MAX = 8 * 1024 * 1024;
+
+    static bool valid_font_lib_name(const String& name) {
+        if (name.length() == 0 || name.length() > 48 || name[0] == '.') {
+            return false;
+        }
+        for (size_t i = 0; i < name.length(); i++) {
+            uint8_t c = (uint8_t)name[i];
+            if (c < 0x20 || c == '/' || c == '\\' || c == '"' || c == ':') {
+                return false;
+            }
+        }
+        return name.indexOf("..") < 0;
+    }
+    static String font_lib_path(const String& lib) {
+        return lib == "fontdata" ? String("/fontdata") : "/fonts/" + lib;
+    }
+    static bool valid_font_rel(const String& rel) {
+        if (rel == "latin.json") {
+            return true;
+        }
+        return rel.length() == 14 && rel.startsWith("medians/") && rel[8] >= '2' && rel[8] <= '9' &&
+               rel.substring(9) == ".json";
+    }
+    // 流式数字数：medians 分片里每个字形是 "字":[[[..]]]，数 ":[[ 出现
+    // 次数（值里只有数字/逗号/括号，不会误报）；latin 是 "字":{"o":..}，
+    // 数 ":{"o" 。分块读、跨块边界靠保留尾部 4 字节拼接匹配。
+    static uint32_t count_glyphs_in_file(const String& path, bool latin) {
+        File f = SD.open(path, FILE_READ);
+        if (!f || f.isDirectory()) {
+            if (f) {
+                f.close();
+            }
+            return 0;
+        }
+        const char* pat    = latin ? "\":{\"o\"" : "\":[[";
+        size_t      patLen = strlen(pat);
+        uint32_t    count  = 0;
+        char        buf[1024 + 8];
+        size_t      carry = 0;
+        while (f.available()) {
+            int v = f.read((uint8_t*)buf + carry, 1024);
+            if (v <= 0) {
+                break;
+            }
+            size_t total = carry + (size_t)v;
+            for (size_t i = 0; i + patLen <= total; i++) {
+                if (memcmp(buf + i, pat, patLen) == 0) {
+                    count++;
+                    i += patLen - 1;
+                }
+            }
+            carry = total > patLen - 1 ? patLen - 1 : total;
+            memmove(buf, buf + total - carry, carry);
+            COMMANDS::wait(0);  // 大分片让出 CPU 喂狗
+        }
+        f.close();
+        return count;
+    }
+
+    void Web_Server::handle_fonts_list() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        SDState state   = get_sd_state(true);
+        bool    mounted = state != SDState::NotPresent;
+        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
+        bool    busy    = mounted && !claimed;
+        String  json    = "{\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        if (!mounted) {
+            json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
+        }
+        json += ",\"libraries\":[";
+        if (claimed) {
+            // 先收集库名再逐库统计，免得目录迭代中开子文件干扰
+            String libs[17];
+            int    libCount = 0;
+            auto   isDir    = [](const String& p) {
+                File d  = SD.open(p);
+                bool ok = d && d.isDirectory();
+                if (d) {
+                    d.close();
+                }
+                return ok;
+            };
+            if (isDir("/fontdata")) {
+                libs[libCount++] = "fontdata";
+            }
+            File fontsDir = SD.open("/fonts");
+            if (fontsDir && fontsDir.isDirectory()) {
+                File entry = fontsDir.openNextFile();
+                while (entry && libCount < 17) {
+                    if (entry.isDirectory()) {
+                        String name = entry.name();
+                        while (name.length() > 1 && name.endsWith("/")) {
+                            name = name.substring(0, name.length() - 1);
+                        }
+                        int pos = name.lastIndexOf('/');
+                        if (pos >= 0) {
+                            name = name.substring(pos + 1);
+                        }
+                        if (valid_font_lib_name(name)) {
+                            libs[libCount++] = name;
+                        }
+                    }
+                    entry.close();
+                    entry = fontsDir.openNextFile();
+                    COMMANDS::wait(1);
+                }
+                if (entry) {
+                    entry.close();
+                }
+            }
+            if (fontsDir) {
+                fontsDir.close();
+            }
+            for (int i = 0; i < libCount; i++) {
+                String   path  = font_lib_path(libs[i]);
+                String   missing;
+                uint64_t bytes = 0;
+                uint32_t glyphs = 0;
+                auto     check  = [&](const String& rel, bool latin) {
+                    File f = SD.open(path + "/" + rel, FILE_READ);
+                    if (!f || f.isDirectory() || f.size() == 0) {
+                        if (missing.length()) {
+                            missing += ",";
+                        }
+                        missing += "\"" + rel + "\"";
+                    } else {
+                        bytes += f.size();
+                    }
+                    if (f) {
+                        f.close();
+                    }
+                    glyphs += count_glyphs_in_file(path + "/" + rel, latin);
+                };
+                check("latin.json", true);
+                for (char n = '2'; n <= '9'; n++) {
+                    check(String("medians/") + n + ".json", false);
+                }
+                if (i) {
+                    json += ",";
+                }
+                json += "{\"id\":\"sd:" + json_escape(path) + "\",\"lib\":\"" + json_escape(libs[i]) +
+                        "\",\"name\":\"SD·" + json_escape(libs[i]) + "\",\"path\":\"" + json_escape(path) +
+                        "\",\"complete\":";
+                json += missing.length() ? "false" : "true";
+                json += ",\"missing\":[" + missing + "],\"bytes\":" + String((uint32_t)bytes) +
+                        ",\"glyphs\":" + String(glyphs) + "}";
+                COMMANDS::wait(1);
+            }
+            set_sd_state(SDState::Idle);
+        }
+        json += "]}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    // 上传结果由 handle_fonts_upload 在 multipart 解析完后回 JSON；
+    // 文件内容在 handle_fonts_upload_file 里随到随写，不整文件进 RAM。
+    static String font_upload_error;
+    static size_t font_upload_bytes = 0;
+
+    void Web_Server::handle_fonts_upload() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        if (font_upload_error.length()) {
+            _webserver->send(400, "application/json",
+                             "{\"status\":\"" + json_escape(font_upload_error) + "\"}");
+        } else {
+            _webserver->send(200, "application/json",
+                             "{\"status\":\"Ok\",\"size\":" + String(font_upload_bytes) + "}");
+        }
+    }
+
+    void Web_Server::handle_fonts_upload_file() {
+        static File   upFile;
+        static bool   owned = false;
+        static String target;
+        HTTPUpload&   upload = _webserver->upload();
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            font_upload_error = "Authentication failed!";
+            return;
+        }
+        if (upload.status == UPLOAD_FILE_START) {
+            font_upload_error = "";
+            font_upload_bytes = 0;
+            owned             = false;
+            String lib        = _webserver->arg("lib");
+            String rel        = _webserver->arg("rel");
+            rel.replace("\\", "/");
+            if (!valid_font_lib_name(lib)) {
+                font_upload_error = "bad library name";
+                return;
+            }
+            if (!valid_font_rel(rel)) {
+                font_upload_error = "only latin.json or medians/2-9.json allowed";
+                return;
+            }
+            if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+                font_upload_error = "SD busy or not present";
+                return;
+            }
+            owned  = true;
+            target = font_lib_path(lib) + "/" + rel;
+            // 逐级建目录（/fonts、/fonts/<名>、.../medians）
+            String partial;
+            for (int i = 1; i < (int)target.length(); i++) {
+                if (target[i] == '/') {
+                    partial = target.substring(0, i);
+                    if (partial.length() && !SD.exists(partial) && !SD.mkdir(partial)) {
+                        font_upload_error = "mkdir failed: " + partial;
+                        set_sd_state(SDState::Idle);
+                        owned = false;
+                        return;
+                    }
+                }
+            }
+            if (SD.exists(target)) {
+                SD.remove(target);
+            }
+            upFile = SD.open(target, FILE_WRITE);
+            if (!upFile) {
+                font_upload_error = "cannot create " + target;
+                set_sd_state(SDState::Idle);
+                owned = false;
+            }
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            if (!owned || !upFile || font_upload_error.length()) {
+                return;
+            }
+            if (font_upload_bytes + upload.currentSize > FONT_FILE_MAX) {
+                font_upload_error = "file too large, max 8MB";
+                return;
+            }
+            if (upload.currentSize != upFile.write(upload.buf, upload.currentSize)) {
+                font_upload_error = "write failed (SD full?)";
+                return;
+            }
+            font_upload_bytes += upload.currentSize;
+            COMMANDS::wait(0);
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (upFile) {
+                upFile.close();
+            }
+            if (owned) {
+                if (font_upload_error.length() && SD.exists(target)) {
+                    SD.remove(target);  // 半成品不留
+                }
+                set_sd_state(SDState::Idle);
+                owned = false;
+            }
+        } else {  // UPLOAD_FILE_ABORTED
+            if (upFile) {
+                upFile.close();
+            }
+            if (owned) {
+                if (SD.exists(target)) {
+                    SD.remove(target);
+                }
+                set_sd_state(SDState::Idle);
+                owned = false;
+            }
+            if (!font_upload_error.length()) {
+                font_upload_error = "upload aborted";
+            }
+        }
+    }
+
+    void Web_Server::handle_fonts_delete() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String lib = _webserver->arg("lib");
+        if (!valid_font_lib_name(lib)) {
+            _webserver->send(400, "application/json", "{\"status\":\"bad library name\"}");
+            return;
+        }
+        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
+            _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
+            return;
+        }
+        String path = font_lib_path(lib);
+        bool   ok   = SD.exists(path) && deleteRecursive(path);
+        set_sd_state(SDState::Idle);
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(ok ? 200 : 404, "application/json",
+                         ok ? "{\"status\":\"Ok\"}" : "{\"status\":\"delete failed\"}");
     }
 
     //direct SD files list//////////////////////////////////////////////////
@@ -2455,6 +2824,106 @@ namespace WebUI {
         COMMANDS::wait(0);
     }
 #    endif
+
+    // 写字机：WiFi 配置页（第二页）。设置走现有 WebSettings/NVS：
+    // Sta/SSID、Sta/Password、Radio/Mode(STA/AP)。开机 WiFiConfig::begin
+    // 在 STA 连不上时自动回 AP（GRBL_ESP），兜底不另写。
+    // GET  /wifi/status  当前模式/IP/已存 SSID（密码永不回显）
+    // POST /wifi/config  form: mode=sta|ap, ssid, password(空=不改/开放)
+    // POST /wifi/apply   重启使新设置生效（回完响应再重启）
+    void Web_Server::handle_wifi_status() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        wifi_mode_t mode = WiFi.getMode();
+        String      json = "{\"mode\":\"";
+        json += mode == WIFI_MODE_APSTA ? "APSTA" : mode == WIFI_MODE_STA ? "STA" : mode == WIFI_MODE_AP ? "AP" : "OFF";
+        json += "\",\"connected\":";
+        json += WiFi.status() == WL_CONNECTED ? "true" : "false";
+        json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+        json += ",\"ssid\":\"" + json_escape(String(wifi_sta_ssid->get())) + "\"";
+        json += ",\"connectedSsid\":\"" + json_escape(WiFi.SSID()) + "\"";
+        json += ",\"apSsid\":\"" + json_escape(String(wifi_ap_ssid->get())) + "\"";
+        json += ",\"apIp\":\"" + WiFi.softAPIP().toString() + "\"";
+        json += ",\"hostname\":\"" + json_escape(String(wifi_hostname->get())) + "\"";
+        json += ",\"radioMode\":\"";
+#ifdef WIFI_OR_BLUETOOTH
+        json += wifi_radio_mode->get() == ESP_WIFI_STA ? "STA" : "AP";
+#else
+        json += "AP";
+#endif
+        json += "\",\"hasPassword\":";
+        json += strlen(wifi_sta_password->get()) > 0 ? "true" : "false";
+        json += "}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    void Web_Server::handle_wifi_config() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String mode = _webserver->arg("mode");
+        mode.toLowerCase();
+        if (mode != "sta" && mode != "ap") {
+            _webserver->send(400, "application/json", "{\"status\":\"mode must be sta or ap\"}");
+            return;
+        }
+        if (mode == "sta") {
+            String ssid = _webserver->arg("ssid");
+            ssid.trim();
+            if (ssid.length() == 0 || ssid.length() > 32) {
+                _webserver->send(400, "application/json", "{\"status\":\"SSID 1-32 chars\"}");
+                return;
+            }
+            char buf[96];
+            ssid.toCharArray(buf, sizeof(buf));
+            if (wifi_sta_ssid->setStringValue(buf) != Error::Ok) {
+                _webserver->send(400, "application/json", "{\"status\":\"SSID rejected\"}");
+                return;
+            }
+            // 密码留空 = 不改已存密码
+            if (_webserver->hasArg("password") && _webserver->arg("password").length() > 0) {
+                String pw = _webserver->arg("password");
+                if (pw.length() < 8 || pw.length() > 63) {
+                    _webserver->send(400, "application/json", "{\"status\":\"password 8-63 chars\"}");
+                    return;
+                }
+                pw.toCharArray(buf, sizeof(buf));
+                if (wifi_sta_password->setStringValue(buf) != Error::Ok) {
+                    _webserver->send(400, "application/json", "{\"status\":\"password rejected\"}");
+                    return;
+                }
+            }
+        }
+#ifdef WIFI_OR_BLUETOOTH
+        {
+            char mbuf[8];
+            String(mode == "sta" ? "STA" : "AP").toCharArray(mbuf, sizeof(mbuf));
+            if (wifi_radio_mode->setStringValue(mbuf) != Error::Ok) {
+                _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
+                return;
+            }
+        }
+#endif
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json",
+                         "{\"status\":\"Ok\",\"mode\":\"" + mode + "\",\"restartRequired\":true}");
+    }
+
+    void Web_Server::handle_wifi_apply() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", "{\"status\":\"restarting\"}");
+        _webserver->client().flush();
+        delay(300);  // 让响应发完再重启；STA 连不上开机自动回 AP
+        ESP.restart();
+    }
 
     void Web_Server::handle() {
         static uint32_t timeout = millis();

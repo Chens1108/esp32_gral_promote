@@ -103,10 +103,20 @@ namespace WebUI {
         static void handle_config_get();
         static void handle_config_post();
         static void handle_config_apply();
+        static void config_boot_apply();  // 开机自动生成/应用 config.yaml
         static void handle_direct_SDFileList();
         static void SDFile_direct_upload();
         static bool deleteRecursive(String path);
+        // 写字机：字体库管理（列表含字数 / 上传 / 删除）
+        static void handle_fonts_list();
+        static void handle_fonts_upload();
+        static void handle_fonts_upload_file();
+        static void handle_fonts_delete();
 #endif
+        // 写字机：WiFi 配置页（状态 / 保存 / 重启应用）
+        static void handle_wifi_status();
+        static void handle_wifi_config();
+        static void handle_wifi_apply();
     };
 
     extern Web_Server web_server;
