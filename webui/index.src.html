@@ -1234,7 +1234,7 @@
               <div class="cap-track"><div class="cap-fill" id="fontUpFill"></div></div>
               <div class="cap-text" id="fontUpText"></div>
             </div>
-            <div class="hint">选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。</div>
+            <div class="hint" id="fontLibSdHint">字体库只能上传到 SD 卡。选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。</div>
             <div>
               <label class="field-label">全部字体文件（Flash 内置 + SD 各库）</label>
               <div class="font-files-box" id="fontFilesBox">
@@ -8109,6 +8109,24 @@
 
       /* ---------------- 字体库管理 ---------------- */
       let fontLibUploading = false;
+      // 字体库只能传 SD 卡：null=未检测，false=未插 SD 卡（禁用上传），true=已插卡
+      let fontLibSdMounted = null;
+      function syncFontUploadState() {
+        const noSd = fontLibSdMounted === false;
+        for (const id of ["btnFontLibFolder", "btnFontLibFiles", "fontLibName"]) {
+          const el = $(id);
+          if (el) {
+            el.disabled = noSd;
+            el.title = noSd ? "未插 SD 卡，字体库只能上传到 SD 卡" : "";
+          }
+        }
+        const hint = $("fontLibSdHint");
+        if (hint) {
+          hint.textContent = noSd
+            ? "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」。"
+            : "字体库只能上传到 SD 卡。选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。";
+        }
+      }
       function renderFontFilesBox(data) {
         const box = $("fontFilesBox");
         if (!box) return;
@@ -8135,7 +8153,7 @@
           const d = document.createElement("div");
           d.className = "sd-empty";
           d.textContent = data && data.mounted === false
-            ? "SD 未挂载" : "暂无";
+            ? "未插 SD 卡" : "暂无";
           box.appendChild(d);
         }
         for (const lib of libs) {
@@ -8164,9 +8182,11 @@
           return;
         }
         const data = r.data || {};
+        fontLibSdMounted = data.mounted !== false;
+        syncFontUploadState();
         if (data.mounted === false) {
-          listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，插卡后刷新。</div>';
-          hint.textContent = "SD 未挂载。";
+          listEl.innerHTML = '<div class="sd-empty">未插 SD 卡，插卡后刷新。</div>';
+          hint.textContent = "未插 SD 卡，字体库不能上传。";
           renderFontFilesBox(data);
           return;
         }
@@ -8238,6 +8258,11 @@
         return picked;
       }
       async function uploadFontLib(fileList) {
+        if (fontLibSdMounted === false) {
+          log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+          $("fontLibHint").textContent = "未插 SD 卡，字体库不能上传。";
+          return;
+        }
         if (fontLibUploading) { log("warn", "字体库上传进行中"); return; }
         const lib = $("fontLibName").value.trim();
         if (!lib || lib.length > 48 || /[/\\":]/.test(lib) || lib.startsWith(".")) {
@@ -8267,7 +8292,14 @@
             const r = await Backend.uploadFontFile(lib, rel, f);
             if (!r.ok) {
               failed++;
-              log("err", "上传 " + rel + " 失败：" + r.reason);
+              // 上传中途拔卡/未插卡：固件回明确错误，同步禁用上传入口
+              if (/未插 SD 卡|no SD card/i.test(r.reason || "")) {
+                fontLibSdMounted = false;
+                syncFontUploadState();
+                log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+              } else {
+                log("err", "上传 " + rel + " 失败：" + r.reason);
+              }
               break;
             }
             done += f.size;
@@ -8287,10 +8319,17 @@
         refreshFontLibs();
       }
       $("btnFontLibRefresh").addEventListener("click", refreshFontLibs);
+      const fontUploadClick = (inputId) => () => {
+        if (fontLibSdMounted === false) {
+          log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+          return;
+        }
+        $(inputId).click();
+      };
       $("btnFontLibFolder").addEventListener("click",
-        () => $("fontLibFolderInput").click());
+        fontUploadClick("fontLibFolderInput"));
       $("btnFontLibFiles").addEventListener("click",
-        () => $("fontLibFilesInput").click());
+        fontUploadClick("fontLibFilesInput"));
       $("fontLibFolderInput").addEventListener("change", (e) => {
         // 文件夹名作默认库名（未填时）
         const first = e.target.files[0];

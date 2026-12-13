@@ -398,6 +398,7 @@ namespace WebUI {
     static size_t   font_upload_bytes    = 0;
     static bool     font_upload_seen     = false;
     static bool     font_upload_rejected = false;
+    static bool     font_upload_no_sd    = false;  // 本次失败因未插 SD 卡（回 503）
     static uint32_t font_upload_last_ms  = 0;
 
     // SD 剩余空间；查不到（total=0）返回 0，调用方按不足拒绝。
@@ -2643,7 +2644,8 @@ namespace WebUI {
         } else if (!font_upload_seen) {
             _webserver->send(400, "application/json", "{\"status\":\"no file uploaded\"}");
         } else if (font_upload_error.length()) {
-            _webserver->send(400, "application/json",
+            // 未插 SD 卡单独回 503，网页据此明确提示并禁用上传入口
+            _webserver->send(font_upload_no_sd ? 503 : 400, "application/json",
                              "{\"status\":\"" + json_escape(font_upload_error) + "\"}");
         } else {
             _webserver->send(200, "application/json",
@@ -2652,6 +2654,7 @@ namespace WebUI {
         // 消费本次结果，清零防下一次无文件请求回陈旧结果
         font_upload_seen     = false;
         font_upload_rejected = false;
+        font_upload_no_sd    = false;
         font_upload_error    = "";
         font_upload_bytes    = 0;
     }
@@ -2671,6 +2674,7 @@ namespace WebUI {
             if (font_upload_seen && !owned && (uint32_t)(millis() - prevMs) > 2000) {
                 font_upload_seen     = false;
                 font_upload_rejected = false;
+                font_upload_no_sd    = false;
                 font_upload_error    = "";
                 font_upload_bytes    = 0;
             }
@@ -2682,6 +2686,7 @@ namespace WebUI {
                 return;
             }
             font_upload_seen  = true;
+            font_upload_no_sd = false;
             font_upload_error = "";
             font_upload_bytes = 0;
             if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
@@ -2699,8 +2704,16 @@ namespace WebUI {
                 font_upload_error = "only latin.json or medians/2-9.json allowed";
                 return;
             }
-            if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
-                font_upload_error = "SD busy or not present";
+            // 字体库只能传 SD 卡（不进 Flash）：未插卡明确报错，
+            // 与 SD 忙区分开，网页据此提示「未插 SD 卡」。
+            SDState sdState = get_sd_state(true);
+            if (sdState == SDState::NotPresent) {
+                font_upload_no_sd = true;
+                font_upload_error = "未插 SD 卡：字体库只能上传到 SD 卡";
+                return;
+            }
+            if (sdState != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+                font_upload_error = "SD busy";
                 return;
             }
             owned   = true;
