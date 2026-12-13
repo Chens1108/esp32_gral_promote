@@ -21,7 +21,12 @@
 #include "Config.h"
 #ifdef ENABLE_SD_CARD
 #    include "SDCard.h"
-#    include <driver/gpio.h>  // gpio_pullup_en：只开上拉，不动 IO_MUX 功能选择
+#    include <driver/gpio.h>
+#    include <driver/sdspi_host.h>  // IDF sdmmc SPI host（FluidNC 同款）
+#    include <esp_vfs_fat.h>
+#    include <esp_err.h>
+#    include <vfs_api.h>            // Arduino FS 的 VFSImpl，文件层复用
+#    include <ff.h>  // f_getfree 算总/已用空间（IDF 3.2 无 statvfs）
 
 File                       myFile;
 bool                       SD_ready_next = false;  // Grbl has processed a line and is waiting for another
@@ -139,47 +144,109 @@ const char* sd_last_mount_error() {
     return sd_mount_error;
 }
 
-// SD 独占 HSPI 总线，不用全局 SPI(VSPI)。
-// 原因（C 思路）：全局 SPI 对象在 system_ini() 里 SPI.begin(16,15,21,22)
-// 只在开机执行一次，引脚矩阵只挂一次；之后任何代码对这四个脚调
-// pinMode()/ledcAttachPin() 都会把 IO_MUX 切回 GPIO，矩阵路由失效，
-// 而 SPIClass::begin() 有 if(_spi) return; 守卫，永远不会重新挂矩阵。
-// FluidNC 用 ESP-IDF sdmmc 驱动，每次挂载都重新配置 SPI host 与引脚，
-// 所以同硬件同卡它能认、我们不能。修法照 FluidNC：SD 用独立总线，
-// 每次挂载前 end()+begin() 把 SCK/MISO/MOSI 矩阵重新挂一遍。
-static SPIClass sd_spi(HSPI);
+// ---- sdmmc 挂载层（FluidNC 同款路径）----
+// IDF 3.2.3 的 sdspi 接口与 4.x 不同：引脚和 DMA 通道全在
+// sdspi_slot_config_t 里，esp_vfs_fat_sdmmc_mount 内部依次做
+// sdspi_host_init_slot（spi_bus_initialize + 引脚矩阵）-> 卡初始化
+// （CMD0/CMD8/ACMD41，驱动自己压到 400kHz 走完再升速）-> FAT 挂载
+// -> 注册 VFS /sd。每次 begin() 都是一套全新初始化，和 FluidNC 一样。
+static sdmmc_card_t* sd_card    = NULL;
+static bool          sd_mounted = false;
 static volatile bool sd_mounting = false;
 
-// 原始 CMD0 探针：绕开 SD 库直接发 GO_IDLE_STATE，把 MISO 回读字节
-// 打到串口。回 0x01 = 卡活着且 SPI 通路正常；全 0xFF = 卡没回话
-// （供电/接线/时钟没到卡）；全 0x00 = MISO 被拉死。
-static uint8_t sd_probe_cmd0(int cs_pin) {
-    uint8_t resp[16];
-    sd_spi.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
-    digitalWrite(cs_pin, HIGH);
-    for (int i = 0; i < 32; i++) {
-        sd_spi.transfer(0xFF);  // CS 高 dummy clocks，规范 >=74 个
+SdMmcFS::SdMmcFS() : ::fs::FS(std::shared_ptr<::fs::FSImpl>(new VFSImpl())) {}
+
+bool SdMmcFS::isMounted() {
+    return sd_mounted;
+}
+
+bool SdMmcFS::begin() {
+    if (sd_mounted) {
+        return true;
     }
-    digitalWrite(cs_pin, LOW);
-    const uint8_t cmd0[6] = { 0x40, 0x00, 0x00, 0x00, 0x00, 0x95 };
-    for (int i = 0; i < 6; i++) {
-        sd_spi.transfer(cmd0[i]);
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.slot         = HSPI_HOST;
+    host.max_freq_khz = GRBL_SPI_FREQ / 1000;  // 与 FluidNC 一致 1MHz
+
+    sdspi_slot_config_t slot = SDSPI_SLOT_CONFIG_DEFAULT();
+    slot.gpio_miso           = (gpio_num_t)GRBL_SPI_MISO;
+    slot.gpio_mosi           = (gpio_num_t)GRBL_SPI_MOSI;
+    slot.gpio_sck            = (gpio_num_t)GRBL_SPI_SCK;
+    slot.gpio_cs             = (gpio_num_t)GRBL_SPI_SS;
+    slot.gpio_cd             = SDSPI_SLOT_NO_CD;
+    slot.gpio_wp             = SDSPI_SLOT_NO_WP;
+    slot.dma_channel         = 1;
+
+    esp_vfs_fat_mount_config_t mount_config = {};
+    mount_config.format_if_mount_failed     = false;  // 绝不格式化用户的卡
+    mount_config.max_files                  = 5;
+    mount_config.allocation_unit_size       = 0;
+
+    esp_err_t err = esp_vfs_fat_sdmmc_mount("/sd", &host, &slot, &mount_config, &sd_card);
+    if (err != ESP_OK) {
+        // 失败后清掉半成品注册状态，否则下次 mount 报 INVALID_STATE
+        esp_vfs_fat_sdmmc_unmount();
+        sd_card = NULL;
+        snprintf(sd_mount_error, sizeof(sd_mount_error),
+                 "sdmmc mount failed: %s (0x%x)", esp_err_to_name(err), (unsigned)err);
+        return false;
     }
-    uint8_t token = 0xFF;
-    for (int i = 0; i < 16; i++) {
-        resp[i] = sd_spi.transfer(0xFF);
-        if (token == 0xFF && resp[i] != 0xFF) {
-            token = resp[i];
+    _impl->mountpoint("/sd");
+    sd_mounted        = true;
+    sd_mount_error[0] = '\0';
+    return true;
+}
+
+void SdMmcFS::end() {
+    if (!sd_mounted) {
+        return;
+    }
+    _impl->mountpoint(NULL);
+    esp_vfs_fat_sdmmc_unmount();
+    sd_card    = NULL;
+    sd_mounted = false;
+}
+
+uint64_t SdMmcFS::cardSize() {
+    if (!sd_mounted || sd_card == NULL) {
+        return 0;
+    }
+    return (uint64_t)sd_card->csd.capacity * (uint64_t)sd_card->csd.sector_size;
+}
+
+// FATFS 驱动号由 esp_vfs_fat 动态分配（通常是 0），逐个试 f_getfree
+static bool sd_fatfs_space(uint64_t* total, uint64_t* used) {
+    for (int drv = 0; drv < 4; drv++) {
+        char     path[4] = { (char)('0' + drv), ':', '\0', '\0' };
+        FATFS*   fsinfo  = NULL;
+        DWORD    fre_clust;
+        if (f_getfree(path, &fre_clust, &fsinfo) == FR_OK && fsinfo != NULL) {
+            uint64_t cluster_bytes = (uint64_t)fsinfo->csize * 512;
+            *total                 = cluster_bytes * (uint64_t)(fsinfo->n_fatent - 2);
+            *used                  = cluster_bytes * (uint64_t)(fsinfo->n_fatent - 2 - fre_clust);
+            return true;
         }
     }
-    digitalWrite(cs_pin, HIGH);
-    sd_spi.transfer(0xFF);
-    sd_spi.endTransaction();
-    grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
-                   "SD probe CMD0 resp: %02X %02X %02X %02X %02X %02X %02X %02X",
-                   resp[0], resp[1], resp[2], resp[3], resp[4], resp[5], resp[6], resp[7]);
-    return token;
+    return false;
 }
+
+uint64_t SdMmcFS::totalBytes() {
+    uint64_t total = 0, used = 0;
+    if (!sd_mounted || !sd_fatfs_space(&total, &used)) {
+        return 0;
+    }
+    return total;
+}
+
+uint64_t SdMmcFS::usedBytes() {
+    uint64_t total = 0, used = 0;
+    if (!sd_mounted || !sd_fatfs_space(&total, &used)) {
+        return 0;
+    }
+    return used;
+}
+
+SdMmcFS SD;
 
 SDState get_sd_state(bool refresh) {
     if (SDCARD_DET_PIN != UNDEFINED_PIN) {
@@ -194,8 +261,8 @@ SDState get_sd_state(bool refresh) {
     if (!refresh) {
         return sd_state;
     }
-    if (sd_state == SDState::Idle && SD.cardType() != CARD_NONE) {
-        return sd_state;  // 已挂载绝不卸载重挂（上一轮修复保留）
+    if (sd_state == SDState::Idle && SD.isMounted()) {
+        return sd_state;  // 已挂载绝不卸载重挂
     }
     if (sd_mounting) {
         return SDState::NotPresent;  // 并发请求直接返回，不互踩
@@ -203,49 +270,23 @@ SDState get_sd_state(bool refresh) {
     sd_mounting = true;
     sd_state    = SDState::NotPresent;
 
-    const int cs_pin = (GRBL_SPI_SS == -1) ? SS : GRBL_SPI_SS;
-    const uint32_t freqs[] = { 400000, GRBL_SPI_FREQ, 400000 };
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (SD.cardType() != CARD_NONE) {
-            SD.end();
+        if (attempt > 0) {
+            delay(100);
         }
-        // 每次尝试都把总线拆了重建：end() 摘矩阵，begin() 按
-        // SCK/MISO/MOSI 重新挂矩阵，任何先前 pinMode 的破坏都被覆盖。
-        sd_spi.end();
-        pinMode(cs_pin, OUTPUT);
-        digitalWrite(cs_pin, HIGH);
-        sd_spi.begin(GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI, cs_pin);
-        if (GRBL_SPI_MISO != -1) {
-            gpio_pullup_en((gpio_num_t)GRBL_SPI_MISO);  // 只置上拉位，不动 IO_MUX
-        }
-        delay(attempt == 0 ? 250 : 100);
-        uint8_t probe = sd_probe_cmd0(cs_pin);
-        if (probe != 0x01) {
-            snprintf(sd_mount_error, sizeof(sd_mount_error),
-                     "CMD0 probe no idle response (token 0x%02X)", probe);
-            continue;  // 卡没回话就别进 SD 库，下一轮重建总线再探
-        }
-        if (SD.begin(cs_pin, sd_spi, freqs[attempt], "/sd", 2)) {
-            if (SD.cardSize() > 0) {
-                sd_state          = SDState::Idle;
-                sd_mount_error[0] = '\0';
-                sd_mounting       = false;
-                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
-                               "SD card mounted: %llu MB (attempt %d, %lu Hz, HSPI)",
-                               SD.cardSize() / (1024ULL * 1024ULL), attempt + 1,
-                               (unsigned long)freqs[attempt]);
-                return sd_state;
-            }
-            snprintf(sd_mount_error, sizeof(sd_mount_error),
-                     "card responds but size is 0 (format?)");
-        } else {
-            snprintf(sd_mount_error, sizeof(sd_mount_error),
-                     "SD.begin failed after CMD0 ok (attempt %d)", attempt + 1);
+        if (SD.begin()) {
+            sd_state    = SDState::Idle;
+            sd_mounting = false;
+            grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                           "SD card mounted: %llu MB (sdmmc, attempt %d, %lu Hz)",
+                           SD.cardSize() / (1024ULL * 1024ULL), attempt + 1,
+                           (unsigned long)GRBL_SPI_FREQ);
+            return sd_state;
         }
     }
     sd_mounting = false;
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
-                   sd_mount_error, cs_pin, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
+                   sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
     return sd_state;
 }
 

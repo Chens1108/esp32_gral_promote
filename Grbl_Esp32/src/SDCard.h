@@ -17,8 +17,26 @@
 
 #include "Grbl.h"
 #include <FS.h>
-#include <SD.h>
-#include <SPI.h>
+
+// SD 挂载层走 ESP-IDF sdmmc 驱动（FluidNC 同款路径），不再用 Arduino
+// SD 库。原因：Arduino SD 库（core 1.0.4 手写 SPI 协议层）在这块板上
+// CMD0 探针全 0xFF 无应答，而 FluidNC 的 sdmmc 驱动同硬件同卡能认。
+// 文件层仍用 Arduino fs::FS/VFSImpl：sdmmc 把 FAT 挂到 VFS 的 /sd，
+// 上层 SD.open/exists/remove 等调用全部不变，只是底层换了驱动。
+// 用 C 的话说：SD 这个全局对象还是那个对象，begin()/end() 内部实现
+// 从 Arduino 库换成 IDF 驱动，接口签名保持兼容。
+class SdMmcFS : public ::fs::FS {
+public:
+    SdMmcFS();
+    bool     begin();   // sdmmc 挂载到 /sd，已挂载直接返回 true
+    void     end();     // 卸载；未挂载时无操作
+    bool     isMounted();
+    uint64_t cardSize();
+    uint64_t totalBytes();
+    uint64_t usedBytes();
+};
+
+extern SdMmcFS SD;
 
 //#define SDCARD_DET_PIN -1
 const int SDCARD_DET_VAL = 0;  // for now, CD is close to ground

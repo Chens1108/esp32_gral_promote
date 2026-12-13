@@ -98,10 +98,9 @@ void system_ini() {  // Renamed from system_init() due to conflict with esp32 fi
                 NULL);
 #endif
 
-    //customize pin definition if needed
-#if (GRBL_SPI_SS != -1) || (GRBL_SPI_MISO != -1) || (GRBL_SPI_MOSI != -1) || (GRBL_SPI_SCK != -1)
-    SPI.begin(GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI, GRBL_SPI_SS);
-#endif
+    // SD 卡改走 IDF sdmmc 驱动（SDCard.cpp），挂载时自己初始化
+    // HSPI 总线和引脚矩阵；这里不再用 Arduino 全局 SPI(VSPI) 占
+    // 同样四个脚，避免两个 SPI host 抢引脚矩阵。
 
     // Setup M62,M63,M64,M65 pins
     myDigitalOutputs[0] = new UserOutput::DigitalOutput(0, USER_DIGITAL_PIN_0);

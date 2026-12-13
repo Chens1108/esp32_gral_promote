@@ -1223,6 +1223,89 @@
         },
 
 
+        /* ---- 直连逐行发送（无 SD 卡时的不流式书写） ---- */
+        // 网页经 WebSocket 逐行发 G-code，每行等固件回 ok 再发下一行
+        // （Grbl 的 ok 表示该行已进规划缓冲，缓冲满时 ok 会延迟，
+        // 天然形成流控，不会溢出）。不可脱机：关网页/断 WiFi 即中断。
+        // 暂停/继续仍走 ! / ~ 实时指令；急停置 _streamAborted 停发。
+        _streamWaiter: null,
+        _streamAborted: false,
+        _streamActive: false,
+        abortStream() {
+          this._streamAborted = true;
+          if (this._streamWaiter) this._streamWaiter("aborted");
+        },
+        _waitOk(timeoutMs) {
+          return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              if (this._streamWaiter === done) this._streamWaiter = null;
+              resolve("timeout");
+            }, timeoutMs);
+            const done = (err) => {
+              clearTimeout(timer);
+              if (this._streamWaiter === done) this._streamWaiter = null;
+              resolve(err);
+            };
+            this._streamWaiter = done;
+          });
+        },
+        async streamJob(gcode, onProgress) {
+          const lines = gcode.split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith(";") && !l.startsWith("("));
+          if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+            log("err", "直连书写需要固件状态通道（WebSocket）已连接，当前未连接，未开始");
+            return { ok: false, stage: "stream", reason: "ws not connected" };
+          }
+          this._streamAborted = false;
+          this._streamActive = true;
+          log("warn", "开始直连书写（不流式）：共 " + lines.length
+            + " 行，逐行发送。不可脱机，关网页/断 WiFi 会中断书写");
+          try {
+            for (let i = 0; i < lines.length; i++) {
+              if (this._streamAborted) {
+                log("err", "直连书写已急停中断（第 " + i + "/" + lines.length + " 行）");
+                return { ok: false, stage: "stream", reason: "aborted" };
+              }
+              const line = lines[i];
+              if (/^M0\b/i.test(line)) {
+                // 页间暂停：不发给固件，网页弹窗等换纸确认
+                const go = window.confirm("一页写完了。请换纸，换好后点「确定」继续写下一页；点「取消」停止书写。");
+                if (!go) {
+                  log("warn", "直连书写已在换纸处停止");
+                  return { ok: false, stage: "stream", reason: "cancelled at M0" };
+                }
+                continue;
+              }
+              const wait = this._waitOk(120000);
+              this._ws.send(line + "\n");
+              const err = await wait;
+              if (err === "aborted") {
+                log("err", "直连书写已急停中断（第 " + i + "/" + lines.length + " 行）");
+                return { ok: false, stage: "stream", reason: "aborted" };
+              }
+              if (err === "timeout") {
+                log("err", "直连书写超时：固件 120 秒未应答（第 " + (i + 1)
+                  + " 行：" + line + "），已停止发送");
+                return { ok: false, stage: "stream", reason: "timeout" };
+              }
+              if (err) {
+                log("err", "直连书写中断：第 " + (i + 1) + " 行「" + line
+                  + "」固件报错 " + err);
+                return { ok: false, stage: "stream", reason: err };
+              }
+              if (onProgress && (i % 20 === 0 || i === lines.length - 1)) {
+                onProgress(Math.round(((i + 1) / lines.length) * 100));
+              }
+            }
+            log("ok", "直连书写发送完成（" + lines.length + " 行），机器写完最后一笔即结束");
+            return { ok: true, streamed: true };
+          } finally {
+            this._streamActive = false;
+            this._streamWaiter = null;
+          }
+        },
+
         /* ---- SD 卡 G-code 文件管理 ---- */
         // 固件接口：GET /sd/gcode/list 列根目录 .gcode/.nc（原始字节数）；
         // GET /sd/gcode/view?file=名&max=65536 流式回文本（超限截断，
@@ -1353,8 +1436,14 @@
           const reports = text.match(/<[^>]+>/g) || [];
           for (const report of reports) this._applyStatusReport(report);
           for (const line of text.split(/\r?\n/)) {
-            if (/^ALARM/i.test(line)) log("err", "固件报警：" + line.trim());
-            else if (/^error[:\s]/i.test(line)) log("err", "固件报错：" + line.trim());
+            const t = line.trim();
+            if (/^ALARM/i.test(t)) log("err", "固件报警：" + t);
+            else if (/^error[:\s]/i.test(t)) {
+              log("err", "固件报错：" + t);
+              if (this._streamWaiter) this._streamWaiter(t);
+            } else if (t === "ok" && this._streamWaiter) {
+              this._streamWaiter(null);
+            }
           }
         },
         _applyStatusReport(report) {
@@ -6661,7 +6750,38 @@
         const originalText = btn.textContent;
         btn.textContent = "上传并启动中…";
         try {
-          const result = await Backend.sendJob(gcode);
+          // 先查 SD 卡挂载状态：已挂载走脱机流程（上传校验后
+          // $SD/Run）；未挂载弹窗询问是否改用直连逐行发送
+          // （不流式、不可脱机）；固件不可达则维持原兜底。
+          let sdMounted = null;
+          try {
+            const res = await fetch("/fontdata/status");
+            if (res.ok) sdMounted = !!(await res.json()).mounted;
+          } catch (e) { /* 固件不可达，sdMounted 保持 null */ }
+          let result;
+          if (sdMounted === false) {
+            const go = window.confirm(
+              "未检测到 SD 卡（未挂载）。\n\n"
+              + "是否采用不流式书写？即网页直连逐行发送 G-code 给写字机。\n"
+              + "注意：不可脱机，书写期间不能关网页、不能断 WiFi，否则会中断。\n\n"
+              + "点「确定」开始直连书写，点「取消」不开始。");
+            if (!go) {
+              log("warn", "已取消：未开始书写（SD 卡未挂载，也未采用直连）");
+              return;
+            }
+            btn.textContent = "直连书写中…";
+            setMachineStatus("书写中");
+            result = await Backend.streamJob(gcode,
+              (pct) => setProgress(pct, "直连书写中（不可脱机）"));
+            if (result.ok) {
+              setProgress(100, "直连书写发送完成");
+            } else if (result.reason !== "aborted"
+                && result.reason !== "cancelled at M0") {
+              showGcodeViewer(gcode, "直连书写中断，本地保存兜底", "writing.gcode");
+            }
+            return;
+          }
+          result = await Backend.sendJob(gcode);
           if (result.ok) {
             setMachineStatus("书写中");
             setProgress(0, "书写中：writing.gcode");
@@ -6716,7 +6836,7 @@
           $("penText").textContent = "笔状态：已落下";
         }
       });
-      $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.emergencyStop(); });
+      $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.abortStream(); Backend.emergencyStop(); });
 
 
       /* ---------------- SD 卡 G-code 文件管理 ---------------- */
