@@ -759,9 +759,11 @@
       <span class="app-title">写字机</span>
       <div class="seg tab-seg" role="tablist" aria-label="页面">
         <button type="button" role="tab" id="tabWrite" data-page="write"
-          aria-selected="true" aria-pressed="true">排版书写</button>
+          aria-selected="true" aria-pressed="true">文档</button>
+        <button type="button" role="tab" id="tabImage" data-page="image"
+          aria-selected="false" aria-pressed="false">图片</button>
         <button type="button" role="tab" id="tabMachine" data-page="machine"
-          aria-selected="false" aria-pressed="false">机器管理</button>
+          aria-selected="false" aria-pressed="false">机器</button>
         <button type="button" role="tab" id="tabWifi" data-page="wifi"
           aria-selected="false" aria-pressed="false">WiFi</button>
       </div>
@@ -803,37 +805,6 @@
               <option value="sign">落款</option>
             </select>
             <button type="button" class="btn" id="btnTplInsert">插入</button>
-          </div>
-        </section>
-
-        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
-        <section class="section" aria-labelledby="h-image">
-          <h2 id="h-image">图片解析</h2>
-          <div class="stack">
-            <div class="dropzone" id="imgDropzone">
-              <div class="dz-main">上传图片</div>
-              <div class="dz-sub" id="imgDzSub">png / jpg 等，只传一张，预览为书写轨迹</div>
-              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
-            </div>
-            <div class="img-list" id="imgList"></div>
-            <div>
-              <label class="field-label" for="imgMode">描绘方式</label>
-              <select id="imgMode">
-                <option value="outline">轮廓描边（推荐）</option>
-                <option value="scan">扫描线填充</option>
-              </select>
-            </div>
-            <div class="grid-2">
-              <div>
-                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
-                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
-              </div>
-              <div>
-                <label class="field-label" for="imgLineSpacing">线距 mm</label>
-                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
-              </div>
-            </div>
-            <div class="hint">改宽高/描绘设置，纸面轨迹实时更新；删除后可再传一张。</div>
           </div>
         </section>
 
@@ -1021,6 +992,77 @@
           <span>共 <b id="statPages">1</b> 页</span>
           <span>预计 <b id="statEst">—</b></span>
         </div>
+      </main>
+    </div>
+
+
+    <!-- ================= 图片页：独立画一张图 ================= -->
+    <div class="page" id="pageImage" hidden>
+      <aside class="side">
+        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
+        <section class="section" aria-labelledby="h-image">
+          <h2 id="h-image">图片</h2>
+          <div class="stack">
+            <div class="dropzone" id="imgDropzone">
+              <div class="dz-main">上传图片</div>
+              <div class="dz-sub" id="imgDzSub">png / jpg 等，只传一张，预览为书写轨迹</div>
+              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
+            </div>
+            <div class="img-list" id="imgList"></div>
+            <div>
+              <label class="field-label" for="imgMode">描绘方式</label>
+              <select id="imgMode">
+                <option value="outline">轮廓描边（推荐）</option>
+                <option value="scan">扫描线填充</option>
+              </select>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
+                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
+              </div>
+              <div>
+                <label class="field-label" for="imgLineSpacing">线距 mm</label>
+                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div><label class="field-label" for="soloW">宽 mm（长宽比锁定）</label>
+              <input type="number" id="soloW" min="5" max="600" step="1" /></div>
+              <div><label class="field-label" for="soloH">高 mm</label>
+              <input type="number" id="soloH" min="5" max="600" step="1" /></div>
+            </div>
+            <div>
+              <label class="field-label" for="soloPaper">纸张</label>
+              <select id="soloPaper"><option>A4</option><option>B5</option><option>A5</option><option value="custom">自定义</option></select>
+            </div>
+            <div>
+              <span class="field-label">页边距（上 / 右 / 下 / 左）</span>
+              <div class="grid-4">
+                <input type="number" id="soloMarginTop" min="0" max="100" step="1" aria-label="上边距 mm" />
+                <input type="number" id="soloMarginRight" min="0" max="100" step="1" aria-label="右边距 mm" />
+                <input type="number" id="soloMarginBottom" min="0" max="100" step="1" aria-label="下边距 mm" />
+                <input type="number" id="soloMarginLeft" min="0" max="100" step="1" aria-label="左边距 mm" />
+              </div>
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnSoloDownload">下载 G-code</button>
+              <button type="button" class="btn primary" id="btnSoloStart">开始书写</button>
+            </div>
+            <div class="hint">默认等比适配版心居中；改宽高自动按比例；删除后可再传一张。</div>
+          </div>
+        </section>
+
+      </aside>
+      <main class="preview" aria-label="图片预览">
+        <div class="preview-bar"><span class="paper-info" id="soloPaperInfo">—</span>
+        <span class="paper-hint">预览为书写轨迹</span></div>
+        <div class="preview-scroll"><div class="paper" id="soloPaperEl">
+          <canvas class="stroke-canvas" id="soloCanvas" aria-label="图片轨迹预览"></canvas>
+          <div class="margin-box" id="soloMarginBox"></div>
+        </div></div>
+        <div class="stats-bar"><span id="soloStats">未上传图片</span>
+        <span>预计 <b id="soloEst">—</b></span></div>
       </main>
     </div>
 
@@ -7506,68 +7548,58 @@
       $("btnGenerateAll").addEventListener("click", () => {
         generateGcode({ scope: "all" });
       });
-      $("btnStart").addEventListener("click", async () => {
-        const btn = $("btnStart");
-        if (btn.disabled) return;
-        // 生成/下载按钮的 finally 会把 btnStart 重新启用，
-        // 直连书写途中点过下载就可能绕过 disabled 重入
-        if (Backend._streamActive) {
-          log("warn", "直连书写进行中");
-          return;
-        }
-        // 开始书写始终按整个文档：先按当前纸面文字与排版重新生成
-        // （不自动下载），再上传 SD 卡并启动书写；失败时本地下载兜底
-        const gcode = await generateGcode({
-          scope: "all", download: false, showViewer: false,
-          triggerId: "btnStart",
-        });
-        if (!gcode) return;
+      async function startJobWithGcode(gcode, btn, filename) {
+        filename = filename || "writing.gcode";
+        if (!gcode || btn.disabled) return;
+        if (Backend._streamActive) { log("warn", "直连书写进行中"); return; }
         btn.disabled = true;
         const originalText = btn.textContent;
         btn.textContent = "上传并启动中…";
         try {
-          // 先查 SD 卡挂载状态：已挂载走脱机流程（上传校验后
-          // $SD/Run）；未挂载弹窗询问是否改用直连逐行发送
-          // （不流式、不可脱机）；固件不可达则维持原兜底。
           let sdMounted = null;
           const sdInfo = await checkFontLibrary(true).catch(() => null);
           if (sdInfo) sdMounted = !!sdInfo.mounted;
           let result;
           if (sdMounted === false) {
             const go = window.confirm("未检测到 SD 卡。\n直连逐行书写？不可脱机，不能关网页/断 WiFi。");
-            if (!go) {
-              log("warn", "已取消，未开始");
-              return;
-            }
+            if (!go) { log("warn", "已取消，未开始"); return; }
             btn.textContent = "直连书写中…";
             setMachineStatus("书写中");
             result = await Backend.streamJob(gcode,
               (pct) => setProgress(pct, "直连书写中（不可脱机）"));
-            if (result.ok) {
-              setProgress(100, "直连书写发送完成");
-            } else if (result.reason !== "aborted"
-                && result.reason !== "cancelled at M0") {
-              // 与脱机失败一致：展开查看区并本地下载兜底
-              // （含 WS 未连接这类根本没开始写的情况）
-              showGcodeViewer(gcode, "直连书写中断，本地保存兜底", "writing.gcode");
-              await downloadGcode(gcode, "writing.gcode");
-              log("warn", "writing.gcode 已保存，可拷入 SD 运行");
+            if (result.ok) setProgress(100, "直连书写发送完成");
+            else if (result.reason !== "aborted" && result.reason !== "cancelled at M0") {
+              showGcodeViewer(gcode, "直连书写中断，本地保存兜底", filename);
+              await downloadGcode(gcode, filename);
+              log("warn", filename + " 已保存，可拷入 SD 运行");
             }
             return;
           }
           result = await Backend.sendJob(gcode);
           if (result.ok) {
             setMachineStatus("书写中");
-            setProgress(0, "书写中：writing.gcode");
+            setProgress(0, "书写中：" + filename);
           } else {
-            showGcodeViewer(gcode, "上传/启动失败，本地保存兜底", "writing.gcode");
-            await downloadGcode(gcode, "writing.gcode");
-            log("warn", "writing.gcode 已保存，可拷入 SD 运行");
+            showGcodeViewer(gcode, "上传/启动失败，本地保存兜底", filename);
+            await downloadGcode(gcode, filename);
+            log("warn", filename + " 已保存，可拷入 SD 运行");
           }
         } finally {
           btn.disabled = false;
           btn.textContent = originalText;
         }
+      }
+      $("btnStart").addEventListener("click", async () => {
+        const btn = $("btnStart");
+        if (btn.disabled || Backend._streamActive) {
+          if (Backend._streamActive) log("warn", "直连书写进行中");
+          return;
+        }
+        const gcode = await generateGcode({
+          scope: "all", download: false, showViewer: false,
+          triggerId: "btnStart",
+        });
+        if (gcode) await startJobWithGcode(gcode, btn, "writing.gcode");
       });
       const doPause = async () => {
         const r = await Backend.pause();
@@ -8217,144 +8249,121 @@
         }
       });
 
-      /* ---------------- 图片解析区 ---------------- */
-      // 与文档图片同一管线：正文 \uFFFC 占位 + state.docImages，
-      // 预览书写轨迹、生成时同管线描绘
-      function imgPlaceholderIndex(ord) {
-        const chars = Array.from(editorEl.value);
-        let n = -1;
-        for (let i = 0; i < chars.length; i++) {
-          if (chars[i] === "\uFFFC" && ++n === ord) return i;
-        }
-        return -1;
+      /* ---------------- 图片页：独立一张图 ---------------- */
+      let soloImg = null; // {img,url,name,wMm,hMm,ratio}
+      function soloFitSize() {
+        const s = getSettings(), m = s.marginsMm;
+        const uw = s.paperWidthMm - m.left - m.right;
+        const uh = s.paperHeightMm - m.top - m.bottom;
+        const r = soloImg.ratio;
+        let w = uw, h = w / r;
+        if (h > uh) { h = uh; w = h * r; }
+        soloImg.wMm = Math.max(5, w); soloImg.hMm = Math.max(5, h);
       }
-      function imgRunAt(idx) {
-        return state.styleRuns.find((r) => idx >= r.start && idx < r.end) || null;
+      function syncSoloInputs() {
+        if (soloImg) {
+          $("soloW").value = Math.round(soloImg.wMm * 10) / 10;
+          $("soloH").value = Math.round(soloImg.hMm * 10) / 10;
+        }
+        $("soloPaper").value = state.paper;
+        $("soloMarginTop").value = $("marginTop").value;
+        $("soloMarginRight").value = $("marginRight").value;
+        $("soloMarginBottom").value = $("marginBottom").value;
+        $("soloMarginLeft").value = $("marginLeft").value;
       }
       function syncImgUploadState() {
-        const has = state.docImages.some((i) => i.source === "upload");
-        const dz = $("imgDropzone"), input = $("imgFileInput");
-        if (dz) dz.classList.toggle("disabled", has);
-        if (input) input.disabled = has;
-        const sub = $("imgDzSub");
-        if (sub) sub.textContent = has
+        const has = !!soloImg;
+        $("imgDropzone").classList.toggle("disabled", has);
+        $("imgFileInput").disabled = has;
+        $("imgDzSub").textContent = has
           ? "已有一张，删除后可再上传"
           : "png / jpg 等，只传一张，预览为书写轨迹";
       }
       function renderImgList() {
-        syncImgUploadState();
-        const list = $("imgList");
-        if (!list) return;
-        list.innerHTML = "";
-        state.docImages.forEach((im, ord) => {
-          const row = document.createElement("div");
-          row.className = "img-row";
-          const name = document.createElement("span");
-          name.className = "img-name";
-          name.textContent = im.name || ("图片 " + (ord + 1));
-          row.appendChild(name);
-          const mkNum = (val, title, onChange) => {
-            const inp = document.createElement("input");
-            inp.type = "number"; inp.min = "5"; inp.max = "290"; inp.step = "1";
-            inp.value = Math.round(val); inp.title = title;
-            inp.setAttribute("aria-label", title);
-            inp.addEventListener("change", () => {
-              const v = parseFloat(inp.value);
-              if (Number.isFinite(v)) onChange(Math.min(290, Math.max(5, v)));
-            });
-            return inp;
-          };
-          const applySize = () => {
-            const idx = imgPlaceholderIndex(ord);
-            const run = idx >= 0 ? imgRunAt(idx) : null;
-            if (run) {
-              run.fontSizePt = im.hMm / 0.3528;
-              run.widthScale = im.wMm / im.hMm;
-              delete run.fontScale;
-            }
-            updatePreview();
-          };
-          row.appendChild(mkNum(im.wMm, "宽 mm", (v) => { im.wMm = v; applySize(); }));
-          const x = document.createElement("span"); x.textContent = "×";
-          row.appendChild(x);
-          row.appendChild(mkNum(im.hMm, "高 mm", (v) => { im.hMm = v; applySize(); }));
-          const mkBtn = (label, fn) => {
-            const b = document.createElement("button");
-            b.type = "button"; b.className = "btn"; b.textContent = label;
-            b.addEventListener("click", fn);
-            row.appendChild(b);
-          };
-          const swap = (other) => {
-            if (other < 0 || other >= state.docImages.length) return;
-            const a = state.docImages[ord], b = state.docImages[other];
-            state.docImages[ord] = b; state.docImages[other] = a;
-            // 占位符相同，交换尺寸样式即交换位置
-            const ra = imgRunAt(imgPlaceholderIndex(ord));
-            const rb = imgRunAt(imgPlaceholderIndex(other));
-            if (ra && rb) {
-              [ra.fontSizePt, rb.fontSizePt] = [rb.fontSizePt, ra.fontSizePt];
-              [ra.widthScale, rb.widthScale] = [rb.widthScale, ra.widthScale];
-            }
-            renderImgList(); updatePreview();
-          };
-          mkBtn("↑", () => swap(ord - 1));
-          mkBtn("↓", () => swap(ord + 1));
-          mkBtn("删除", () => {
-            const idx = imgPlaceholderIndex(ord);
-            if (idx < 0) return;
-            const chars = Array.from(editorEl.value);
-            const oldText = editorEl.value;
-            chars.splice(idx, 1);
-            editorEl.value = chars.join("");
-            adjustStyleRunsForEdit(oldText, editorEl.value);
-            prevEditorText = editorEl.value;
-            state.docImages.splice(ord, 1);
-            renderImgList(); updatePreview();
-            log("info", "已删除图片 " + (ord + 1));
-          });
-          list.appendChild(row);
+        syncImgUploadState(); syncSoloInputs();
+        const list = $("imgList"); list.innerHTML = "";
+        if (!soloImg) { drawSolo(); return; }
+        const row = document.createElement("div"); row.className = "img-row";
+        const name = document.createElement("span"); name.className = "img-name";
+        name.textContent = soloImg.name; row.appendChild(name);
+        const del = document.createElement("button");
+        del.type = "button"; del.className = "btn"; del.textContent = "删除";
+        del.addEventListener("click", () => {
+          URL.revokeObjectURL(soloImg.url); soloImg = null;
+          renderImgList(); log("info", "已删除图片");
         });
+        row.appendChild(del); list.appendChild(row);
+        drawSolo();
+      }
+      function drawSolo() {
+        const s = getSettings(), m = s.marginsMm;
+        const paper = $("soloPaperEl"), canvas = $("soloCanvas");
+        if (!paper || $("pageImage").hidden) return;
+        paper.style.aspectRatio = s.paperWidthMm + " / " + s.paperHeightMm;
+        const box = $("soloMarginBox");
+        box.style.left = m.left / s.paperWidthMm * 100 + "%";
+        box.style.right = m.right / s.paperWidthMm * 100 + "%";
+        box.style.top = m.top / s.paperHeightMm * 100 + "%";
+        box.style.bottom = m.bottom / s.paperHeightMm * 100 + "%";
+        $("soloPaperInfo").textContent = s.paper + " · "
+          + s.paperWidthMm + " × " + s.paperHeightMm + " mm";
+        const rect = paper.getBoundingClientRect();
+        if (rect.width < 10) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (!soloImg) {
+          $("soloStats").textContent = "未上传图片";
+          $("soloEst").textContent = "—"; return;
+        }
+        const segs = imageSegments(soloImg, soloImg.wMm, soloImg.hMm) || [];
+        const uw = s.paperWidthMm - m.left - m.right;
+        const uh = s.paperHeightMm - m.top - m.bottom;
+        const ox = m.left + (uw - soloImg.wMm) / 2;
+        const oy = m.top + (uh - soloImg.hMm) / 2;
+        const scale = canvas.width / s.paperWidthMm;
+        ctx.strokeStyle = "#222"; ctx.lineWidth = Math.max(1, dpr * 0.7);
+        ctx.beginPath();
+        let drawMm = 0;
+        for (const ln of segs) {
+          ctx.moveTo((ox + ln.x1) * scale, (oy + ln.y1) * scale);
+          ctx.lineTo((ox + ln.x2) * scale, (oy + ln.y2) * scale);
+          drawMm += Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1);
+        }
+        ctx.stroke();
+        $("soloStats").textContent = soloImg.name + " · "
+          + Math.round(soloImg.wMm) + "×" + Math.round(soloImg.hMm)
+          + "mm · " + segs.length + " 条线";
+        const est = drawMm / 1200 * 60 + segs.length * 0.35;
+        $("soloEst").textContent = est < 90
+          ? "约 " + Math.max(1, Math.round(est)) + " 秒"
+          : "约 " + Math.round(est / 60) + " 分钟";
       }
       async function insertImageFile(file) {
         if (!file) return;
-        if (state.docImages.some((i) => i.source === "upload")) {
-          log("warn", "已有一张图片，删除后可再上传");
-          return;
-        }
+        if (soloImg) { log("warn", "已有一张图片，删除后可再上传"); return; }
         try {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           const r = await Backend._readImageFile(file, ext);
           const im = r.rich.images[0];
           const url = URL.createObjectURL(new Blob([im.bytes], { type: im.mime }));
           const img = new Image();
-          img.onload = () => updatePreview();
+          soloImg = { img, url, name: file.name,
+            wMm: im.wMm, hMm: im.hMm, ratio: im.wMm / im.hMm };
+          img.onload = () => {
+            soloImg.ratio = img.naturalWidth / img.naturalHeight;
+            soloFitSize(); renderImgList();
+          };
           img.onerror = () => log("warn", "图片解码失败：" + file.name);
           img.src = url;
-          // 追加到文末（新起一行），尺寸样式与文档图片一致
-          const oldText = editorEl.value;
-          const prefix = oldText && !oldText.endsWith("\n") ? "\n" : "";
-          const start = Array.from(oldText + prefix).length;
-          editorEl.value = oldText + prefix + "\uFFFC\n";
-          adjustStyleRunsForEdit(oldText, editorEl.value);
-          state.styleRuns.push({ start, end: start + 1,
-            fontSizePt: im.hMm / 0.3528, widthScale: im.wMm / im.hMm,
-            letterSpacingMm: 0 });
-          mergeStyleRuns();
-          state.docImages.push({ wMm: im.wMm, hMm: im.hMm, url, img,
-            name: file.name, source: "upload" });
-          prevEditorText = editorEl.value;
-          renderImgList();
-          state.currentPage = Math.max(0, computeLayout().contentPages - 1);
-          updatePreview();
-          log("ok", "已插入图片 " + file.name + "（"
-            + Math.round(im.wMm) + "×" + Math.round(im.hMm) + "mm）");
-        } catch (err) {
-          log("err", "图片解析失败：" + err.message);
-        }
+          soloFitSize(); renderImgList();
+          log("ok", "已上传图片 " + file.name);
+        } catch (err) { log("err", "图片解析失败：" + err.message); }
       }
       $("imgFileInput").addEventListener("change", (e) => {
-        insertImageFile(e.target.files && e.target.files[0]);
-        e.target.value = "";
+        insertImageFile(e.target.files && e.target.files[0]); e.target.value = "";
       });
       ["dragenter", "dragover"].forEach((ev) =>
         $("imgDropzone").addEventListener(ev, (e) => {
@@ -8365,18 +8374,85 @@
           e.preventDefault(); $("imgDropzone").classList.remove("dragging");
         }));
       $("imgDropzone").addEventListener("drop", (e) => {
-        if (state.docImages.some((i) => i.source === "upload")) {
-          log("warn", "已有一张图片，删除后可再上传");
-          return;
-        }
+        if (soloImg) { log("warn", "已有一张图片，删除后可再上传"); return; }
         insertImageFile(e.dataTransfer.files[0]);
+      });
+      // 尺寸锁定长宽比
+      $("soloW").addEventListener("change", () => {
+        if (!soloImg) return;
+        const v = parseFloat($("soloW").value);
+        if (!(v > 0)) return;
+        soloImg.wMm = v; soloImg.hMm = v / soloImg.ratio;
+        syncSoloInputs(); drawSolo();
+      });
+      $("soloH").addEventListener("change", () => {
+        if (!soloImg) return;
+        const v = parseFloat($("soloH").value);
+        if (!(v > 0)) return;
+        soloImg.hMm = v; soloImg.wMm = v * soloImg.ratio;
+        syncSoloInputs(); drawSolo();
+      });
+      // 纸张/边距与文档页同步
+      $("soloPaper").addEventListener("change", () => {
+        state.paper = $("soloPaper").value;
+        $("customSize").hidden = state.paper !== "custom";
+        document.querySelectorAll("#paperSeg button").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.paper === state.paper)));
+        if (soloImg) soloFitSize();
+        syncSoloInputs(); drawSolo(); updatePreview(); saveUiSettings();
+      });
+      [["soloMarginTop","marginTop"],["soloMarginRight","marginRight"],
+       ["soloMarginBottom","marginBottom"],["soloMarginLeft","marginLeft"]]
+      .forEach(([a,b]) => $(a).addEventListener("change", () => {
+        $(b).value = $(a).value;
+        if (soloImg) soloFitSize();
+        syncSoloInputs(); drawSolo(); updatePreview(); saveUiSettings();
+      }));
+      function generateSoloGcode() {
+        if (!soloImg || !soloImg.img.complete) {
+          log("warn", "先上传图片"); return null;
+        }
+        const s = getSettings(), m = s.marginsMm;
+        const segs = imageSegments(soloImg, soloImg.wMm, soloImg.hMm) || [];
+        if (!segs.length) { log("err", "无描绘线条，调阈值"); return null; }
+        const uw = s.paperWidthMm - m.left - m.right;
+        const uh = s.paperHeightMm - m.top - m.bottom;
+        const ox = m.left + (uw - soloImg.wMm) / 2;
+        const oy = m.top + (uh - soloImg.hMm) / 2;
+        const f = (v) => v.toFixed(2);
+        const lines = ["; Writing machine G-code (image)",
+          "; Image " + soloImg.name + " " + Math.round(soloImg.wMm)
+            + "x" + Math.round(soloImg.hMm) + "mm, " + segs.length + " segments",
+          "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm",
+          "G21 ; mm", "G90 ; absolute", "G0 Z" + PEN_UP_Z + " ; pen up"];
+        for (const ln of segs) {
+          const x1 = ox + ln.x1, x2 = ox + ln.x2;
+          const y1 = s.paperHeightMm - (oy + ln.y1);
+          const y2 = s.paperHeightMm - (oy + ln.y2);
+          lines.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
+          lines.push("G1 Z" + PEN_DOWN_Z + " F600");
+          lines.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);
+          lines.push("G1 X" + f(x2) + " Y" + f(y2) + " F" + WRITE_FEED);
+          lines.push("G0 Z" + PEN_UP_Z);
+        }
+        lines.push("G0 X0 Y0 ; return to origin", "M2");
+        return lines.join("\n") + "\n";
+      }
+      $("btnSoloDownload").addEventListener("click", async () => {
+        const g = generateSoloGcode(); if (!g) return;
+        showGcodeViewer(g, "图片 · " + soloImg.name, "image.gcode");
+        await downloadGcode(g, "image.gcode");
+      });
+      $("btnSoloStart").addEventListener("click", async () => {
+        const g = generateSoloGcode(); if (!g) return;
+        await startJobWithGcode(g, $("btnSoloStart"), "image.gcode");
       });
       let imgSettingTimer = null;
       ["imgMode", "imgThreshold", "imgLineSpacing"].forEach((id) => {
         const onSetting = () => {
           clearTimeout(imgSettingTimer);
           imgSettingTimer = setTimeout(() => {
-            updatePreview(); saveUiSettings();
+            updatePreview(); drawSolo(); saveUiSettings();
           }, 120);
         };
         $(id).addEventListener("input", onSetting);
@@ -8496,20 +8572,21 @@
       document.querySelectorAll(".side .section").forEach((sec) => {
         const h = sec.querySelector("h2");
         if (!h) return;
-        if (["h-image"].includes(h.id)) {
+        if ([].includes(h.id)) {
           sec.classList.add("folded");
         }
         h.title = "点击折叠/展开";
         h.addEventListener("click", () => sec.classList.toggle("folded"));
       });
-      /* ---------------- 页签切换（三页） ---------------- */
+      /* ---------------- 页签切换（四页） ---------------- */
       let machinePageLoaded = false, wifiPageLoaded = false;
       function switchPage(page) {
-        if (!["write", "machine", "wifi"].includes(page)) page = "write";
+        if (!["write", "image", "machine", "wifi"].includes(page)) page = "write";
         $("pageWrite").hidden = page !== "write";
+        $("pageImage").hidden = page !== "image";
         $("pageMachine").hidden = page !== "machine";
         $("pageWifi").hidden = page !== "wifi";
-        [["tabWrite", "write"], ["tabMachine", "machine"],
+        [["tabWrite", "write"], ["tabImage", "image"], ["tabMachine", "machine"],
          ["tabWifi", "wifi"]].forEach(([id, p]) => {
           $(id).setAttribute("aria-selected", String(page === p));
           $(id).setAttribute("aria-pressed", String(page === p));
@@ -8519,6 +8596,8 @@
         } catch (e) { /* 忽略 */ }
         if (page === "write") {
           updatePreview(); // 隐藏期间没画的预览切回时补画
+        } else if (page === "image") {
+          syncSoloInputs(); drawSolo();
         } else if (page === "machine" && !machinePageLoaded) {
           machinePageLoaded = true;
           refreshFileList();
@@ -8530,11 +8609,12 @@
         }
       }
       $("tabWrite").addEventListener("click", () => switchPage("write"));
+      $("tabImage").addEventListener("click", () => switchPage("image"));
       $("tabMachine").addEventListener("click", () => switchPage("machine"));
       $("tabWifi").addEventListener("click", () => switchPage("wifi"));
       try {
         const saved = localStorage.getItem("wm-page");
-        if (saved === "machine" || saved === "wifi") switchPage(saved);
+        if (["image","machine","wifi"].includes(saved)) switchPage(saved);
       } catch (e) { /* 忽略 */ }
       window.addEventListener("load", () => updatePreview());
       window.addEventListener("pageshow", () => updatePreview());
