@@ -733,7 +733,18 @@
         font-family:var(--mono); font-size:12px; line-height:1.55;
         white-space:pre; overflow:auto; resize:vertical;
         border-radius:10px; padding:9px 11px; }
+      .tabbar .tab-seg button { white-space:nowrap; }
+      .dropzone.disabled { opacity:.55; cursor:not-allowed; }
+      .dropzone.disabled:hover { border-color:var(--line-strong); background:var(--panel-2); }
+      .dropzone.disabled input[type="file"] { pointer-events:none; }
       @media (max-width: 880px) {
+        .tabbar { gap:8px; padding:8px 10px; }
+        .tabbar .app-title { font-size:14px; white-space:nowrap; }
+        .tabbar .tab-seg button { padding:5px 6px; font-size:13px; min-height:34px; }
+        .side { padding:12px 12px 18px; gap:10px; }
+        .section { padding:12px; }
+        .stack { gap:10px; }
+        .dropzone { padding:16px 12px; min-height:84px; }
         .bottom { position:sticky; bottom:0; z-index:6;
           backdrop-filter:blur(20px) saturate(1.6);
           -webkit-backdrop-filter:blur(20px) saturate(1.6); }
@@ -801,7 +812,7 @@
           <div class="stack">
             <div class="dropzone" id="imgDropzone">
               <div class="dz-main">上传图片</div>
-              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
+              <div class="dz-sub" id="imgDzSub">png / jpg 等，只传一张，预览为书写轨迹</div>
               <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
             </div>
             <div class="img-list" id="imgList"></div>
@@ -822,7 +833,7 @@
                 <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
               </div>
             </div>
-            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
+            <div class="hint">改宽高/描绘设置，纸面轨迹实时更新；删除后可再传一张。</div>
           </div>
         </section>
 
@@ -6162,6 +6173,27 @@
         return segs;
       }
 
+      // 图片书写轨迹（与 G-code 同一管线）：按描绘方式/阈值/线距/
+      // 占位尺寸缓存，光标闪烁等重绘不重复二值化；改设置即换键重算
+      function imageSegments(docImg, wMm, hMm) {
+        if (!docImg || !docImg.img || !docImg.img.complete
+            || !docImg.img.naturalWidth) return null;
+        const spacing = parseFloat(($("imgLineSpacing") || {}).value) || 0.5;
+        const mode = ($("imgMode") || {}).value || "outline";
+        const threshold = ($("imgThreshold") || {}).value || "170";
+        const key = [mode, threshold, spacing,
+          wMm.toFixed(2), hMm.toFixed(2)].join("|");
+        if (docImg._trajKey === key && docImg._trajSegs) {
+          return docImg._trajSegs;
+        }
+        const segs = mode === "scan"
+          ? imageScanLines(docImg.img, wMm, hMm, spacing)
+              .map((ln) => ({ x1: ln.x1, y1: ln.y, x2: ln.x2, y2: ln.y }))
+          : imageOutlineLines(docImg.img, wMm, hMm, spacing);
+        docImg._trajKey = key;
+        docImg._trajSegs = segs;
+        return segs;
+      }
       function drawPreview(layout) {
         const canvas = $("strokeCanvas");
         const paper = $("paper");
@@ -6252,6 +6284,12 @@
         let strokeCount = (layout.underlineSegments || []).length;
         let loading = 0;
         for (const p of layout.placements) {
+          if (p.ch === "\uFFFC") {
+            const segs = imageSegments(imageForPlacement(p),
+              p.cellW, p.fontMm);
+            if (segs) { writtenChars += 1; strokeCount += segs.length; }
+            continue;
+          }
           const medians = strokeCache.get(p.ch);
           if (medians) {
             writtenChars += 1;
@@ -6264,6 +6302,14 @@
         // 预计时长：落笔路程/书写速度 + 空走估算 + 每笔抬落约 0.35 秒
         let drawMm = 0;
         for (const p of layout.placements) {
+          if (p.ch === "\uFFFC") {
+            const segs = imageSegments(imageForPlacement(p),
+              p.cellW, p.fontMm);
+            if (segs) for (const ln of segs) {
+              drawMm += Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1);
+            }
+            continue;
+          }
           const medians = strokeCache.get(p.ch);
           if (!medians) continue;
           const k = (p.fontMm || layout.fontMm) / 1024;
@@ -6324,16 +6370,34 @@
           }
         }
         for (const p of pagePlacements) {
-          const docImg = imageForPlacement(p);
-          if (docImg) {
+          if (p.ch === "\uFFFC") {
+            // 纸面只画 G-code 实际书写轨迹，不贴原图缩略图
+            const segs = imageSegments(imageForPlacement(p),
+              p.cellW, p.fontMm);
             ctx.save();
-            if (docImg.img && docImg.img.complete && docImg.img.naturalWidth) {
-              ctx.drawImage(docImg.img, p.cellLeft * scale,
-                p.cellTop * scale, p.cellW * scale, p.fontMm * scale);
+            if (segs) {
+              ctx.strokeStyle = "#232a35";
+              ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
+              ctx.beginPath();
+              for (const ln of segs) {
+                ctx.moveTo((p.cellLeft + ln.x1) * scale,
+                  (p.cellTop + ln.y1) * scale);
+                ctx.lineTo((p.cellLeft + ln.x2) * scale,
+                  (p.cellTop + ln.y2) * scale);
+              }
+              ctx.stroke();
             } else {
               ctx.strokeStyle = "rgba(120,128,140,0.7)";
+              ctx.setLineDash([5 * dpr, 4 * dpr]);
               ctx.strokeRect(p.cellLeft * scale, p.cellTop * scale,
                 p.cellW * scale, p.fontMm * scale);
+              ctx.fillStyle = "rgba(120,128,140,0.9)";
+              ctx.font = Math.max(11 * dpr, 3.2 * scale) + "px sans-serif";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText("图片加载中",
+                (p.cellLeft + p.cellW / 2) * scale,
+                (p.cellTop + p.fontMm / 2) * scale);
             }
             ctx.restore();
             continue;
@@ -6652,10 +6716,7 @@
                 && docImg.img.naturalWidth) {
               const spacing = parseFloat(($("imgLineSpacing") || {}).value) || 0.5;
               const mode = ($("imgMode") || {}).value || "outline";
-              const segs = mode === "scan"
-                ? imageScanLines(docImg.img, p.cellW, p.fontMm, spacing)
-                    .map((ln) => ({ x1: ln.x1, y1: ln.y, x2: ln.x2, y2: ln.y }))
-                : imageOutlineLines(docImg.img, p.cellW, p.fontMm, spacing);
+              const segs = imageSegments(docImg, p.cellW, p.fontMm) || [];
               log("info", "图片" + (mode === "scan" ? "扫描线填充" : "轮廓描边")
                 + "：" + p.cellW.toFixed(0) + "x" + p.fontMm.toFixed(0)
                 + "mm，线距 " + spacing + "mm，" + segs.length + " 条线段");
@@ -7000,7 +7061,7 @@
           mergeStyleRuns();
           state.docImages = (rich.images || []).map((im, idx) => {
             if (!im.bytes) { // 未导入的图片保留占位框
-              return { wMm: im.wMm, hMm: im.hMm, url: null, img: null };
+              return { wMm: im.wMm, hMm: im.hMm, url: null, img: null, source: "doc" };
             }
             const url = URL.createObjectURL(
               new Blob([im.bytes], { type: im.mime }));
@@ -7009,12 +7070,12 @@
             img.onerror = () => log("warn", "第 " + (idx + 1)
               + " 张图片浏览器解码失败，预览留占位框，生成 G-code 时跳过该图");
             img.src = url;
-            return { wMm: im.wMm, hMm: im.hMm, url, img };
+            return { wMm: im.wMm, hMm: im.hMm, url, img, source: "doc" };
           });
           const okImages = state.docImages.filter((i) => i.img).length;
           if (okImages) {
             log("info", "已导入图片 " + okImages
-              + " 张，预览显示缩略图，生成 G-code 时按扫描线距描绘");
+              + " 张，预览显示书写轨迹");
           }
         } else {
           state.docImages = [];
@@ -7035,6 +7096,20 @@
       }
 
       editorEl.addEventListener("input", (e) => {
+        // 纸面手动删掉图片占位：同步删对应图片，预览/列表即时更新
+        const oldPh = (prevEditorText.match(/\uFFFC/g) || []).length;
+        const newPh = (editorEl.value.match(/\uFFFC/g) || []).length;
+        if (newPh < oldPh && state.docImages.length) {
+          const a = Array.from(prevEditorText), b = Array.from(editorEl.value);
+          let d = 0;
+          while (d < a.length && d < b.length && a[d] === b[d]) d++;
+          let ord = 0;
+          for (let i = 0; i < d; i++) if (a[i] === "\uFFFC") ord++;
+          for (let k = 0; k < oldPh - newPh; k++) {
+            if (ord < state.docImages.length) state.docImages.splice(ord, 1);
+          }
+          if (typeof renderImgList === "function") renderImgList();
+        }
         // 先按编辑位置平移/收缩选区样式区间，再重排版
         adjustStyleRunsForEdit(prevEditorText, editorEl.value);
         prevEditorText = editorEl.value;
@@ -8144,7 +8219,7 @@
 
       /* ---------------- 图片解析区 ---------------- */
       // 与文档图片同一管线：正文 \uFFFC 占位 + state.docImages，
-      // 预览缩略图、生成时按描绘方式/阈值/线距描绘
+      // 预览书写轨迹、生成时同管线描绘
       function imgPlaceholderIndex(ord) {
         const chars = Array.from(editorEl.value);
         let n = -1;
@@ -8156,7 +8231,18 @@
       function imgRunAt(idx) {
         return state.styleRuns.find((r) => idx >= r.start && idx < r.end) || null;
       }
+      function syncImgUploadState() {
+        const has = state.docImages.some((i) => i.source === "upload");
+        const dz = $("imgDropzone"), input = $("imgFileInput");
+        if (dz) dz.classList.toggle("disabled", has);
+        if (input) input.disabled = has;
+        const sub = $("imgDzSub");
+        if (sub) sub.textContent = has
+          ? "已有一张，删除后可再上传"
+          : "png / jpg 等，只传一张，预览为书写轨迹";
+      }
       function renderImgList() {
+        syncImgUploadState();
         const list = $("imgList");
         if (!list) return;
         list.innerHTML = "";
@@ -8231,8 +8317,8 @@
       }
       async function insertImageFile(file) {
         if (!file) return;
-        if (state.docImages.length >= 10) {
-          log("warn", "图片已达上限 10 张");
+        if (state.docImages.some((i) => i.source === "upload")) {
+          log("warn", "已有一张图片，删除后可再上传");
           return;
         }
         try {
@@ -8255,9 +8341,10 @@
             letterSpacingMm: 0 });
           mergeStyleRuns();
           state.docImages.push({ wMm: im.wMm, hMm: im.hMm, url, img,
-            name: file.name });
+            name: file.name, source: "upload" });
           prevEditorText = editorEl.value;
           renderImgList();
+          state.currentPage = Math.max(0, computeLayout().contentPages - 1);
           updatePreview();
           log("ok", "已插入图片 " + file.name + "（"
             + Math.round(im.wMm) + "×" + Math.round(im.hMm) + "mm）");
@@ -8277,10 +8364,24 @@
         $("imgDropzone").addEventListener(ev, (e) => {
           e.preventDefault(); $("imgDropzone").classList.remove("dragging");
         }));
-      $("imgDropzone").addEventListener("drop", (e) =>
-        insertImageFile(e.dataTransfer.files[0]));
-      ["imgMode", "imgThreshold", "imgLineSpacing"].forEach((id) =>
-        $(id).addEventListener("change", () => { updatePreview(); saveUiSettings(); }));
+      $("imgDropzone").addEventListener("drop", (e) => {
+        if (state.docImages.some((i) => i.source === "upload")) {
+          log("warn", "已有一张图片，删除后可再上传");
+          return;
+        }
+        insertImageFile(e.dataTransfer.files[0]);
+      });
+      let imgSettingTimer = null;
+      ["imgMode", "imgThreshold", "imgLineSpacing"].forEach((id) => {
+        const onSetting = () => {
+          clearTimeout(imgSettingTimer);
+          imgSettingTimer = setTimeout(() => {
+            updatePreview(); saveUiSettings();
+          }, 120);
+        };
+        $(id).addEventListener("input", onSetting);
+        $(id).addEventListener("change", onSetting);
+      });
 
       /* ---------------- 预设 / 设置记忆 / 模板 ---------------- */
       const UI_SETTINGS_KEY = "wm-ui-settings";
