@@ -1136,10 +1136,9 @@
             </div>
             <div class="pen-row">
               <button type="button" class="btn" id="btnConfigLoad">重新读取</button>
-              <button type="button" class="btn" id="btnConfigSave">保存</button>
               <button type="button" class="btn primary" id="btnConfigApply">应用</button>
             </div>
-            <div class="hint" id="configHint">config.yaml 存 Flash，开机自动应用；保存后点应用立即生效。</div>
+            <div class="hint" id="configHint">config.yaml 存 Flash，开机自动应用；点应用立即写入并生效。</div>
           </div>
         </section>
 
@@ -7786,7 +7785,7 @@
           rawLines.push(field.appendKey + ": " + value);
           $("configHint").textContent = "文本无「" + field.label
             + "」对应键，已在末尾追加 " + field.appendKey
-            + "，请确认固件识别此键再保存。";
+            + "，请确认固件识别此键再应用。";
           log("warn", "配置无 " + field.label + " 键，已追加 " + field.appendKey);
         }
         ta.value = rawLines.join("\n");
@@ -7800,7 +7799,7 @@
             return;
           }
           applyConfigField(field, v);
-          log("info", "配置表单：" + field.label + " = " + v + "（已同步文本，未保存）");
+          log("info", "配置表单：" + field.label + " = " + v + "（已同步文本，未应用）");
         });
       }
       let configSyncTimer = null;
@@ -7855,36 +7854,31 @@
         $("configText").value = r.text;
         syncConfigForm();
         $("configHint").textContent = "已读取（" + formatFileSize(r.text.length)
-          + "）。开机自动应用；改完点「保存」，再点「应用」立即生效。";
+          + "）。开机自动应用；改完点「应用」，立即写入 Flash 并生效。";
         log("ok", "配置已读取");
       }
       $("btnConfigLoad").addEventListener("click", loadConfig);
-      $("btnConfigSave").addEventListener("click", async () => {
+      $("btnConfigApply").addEventListener("click", async () => {
         const text = $("configText").value;
         if (!text.trim()) {
-          log("warn", "配置文本为空，不保存");
-          $("configHint").textContent = "文本为空，已阻止保存。";
+          log("warn", "配置文本为空，不应用");
+          $("configHint").textContent = "文本为空，已阻止。";
           return;
         }
-        if (!window.confirm("保存配置到固件？将覆盖现有 /config。")) return;
-        const r = await Backend.saveConfig(text);
-        if (r.ok) {
-          configLoaded = true;
-          $("configHint").textContent = "已保存。点「应用」使配置生效。";
-          log("ok", "配置已保存");
-        } else {
-          $("configHint").textContent = "保存失败（" + r.reason + "）：未连接或旧固件。";
-          log("err", "配置保存失败：" + r.reason);
+        if (!window.confirm("应用配置？将写入 Flash 并立即生效，确认机器空闲。")) return;
+        const sv = await Backend.saveConfig(text);
+        if (!sv.ok) {
+          $("configHint").textContent = "写入失败（" + sv.reason + "）：未连接或旧固件。";
+          log("err", "配置写入失败：" + sv.reason);
+          return;
         }
-      });
-      $("btnConfigApply").addEventListener("click", async () => {
-        if (!window.confirm("应用配置？确认机器空闲（应用可能重启固件）。")) return;
+        configLoaded = true;
         const r = await Backend.applyConfig();
         if (r.ok) {
-          $("configHint").textContent = "已应用。";
+          $("configHint").textContent = "已写入 Flash 并应用。";
           log("ok", "配置已应用");
         } else {
-          $("configHint").textContent = "应用失败（" + r.reason + "）：未连接或旧固件。";
+          $("configHint").textContent = "已写入 Flash，应用失败（" + r.reason + "）：重启后生效。";
           log("err", "配置应用失败：" + r.reason);
         }
       });
