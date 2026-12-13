@@ -923,10 +923,6 @@
               <button type="button" class="btn primary" id="btnGenerateAll">下载整个文档</button>
             </div>
             <button type="button" class="btn primary block" id="btnStart">开始书写</button>
-            <div class="pen-row">
-              <button type="button" class="btn" id="btnPause">暂停</button>
-              <button type="button" class="btn" id="btnResume">继续</button>
-            </div>
             <div class="hint">开始书写：有 SD 卡脱机写，无卡弹窗选直连（不可脱机）。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
@@ -7506,8 +7502,6 @@
         const r = await Backend.resume();
         if (r.ok) setMachineStatus("书写中");
       };
-      $("btnPause").addEventListener("click", doPause);
-      $("btnResume").addEventListener("click", doResume);
       $("btnTaskPause").addEventListener("click", doPause);
       $("btnTaskResume").addEventListener("click", doResume);
       $("btnTaskStop").addEventListener("click", () => Backend.stopJob());
