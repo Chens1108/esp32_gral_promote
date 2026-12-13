@@ -186,7 +186,6 @@ namespace WebUI {
         _webserver->on("/wifi/config", HTTP_POST, handle_wifi_config);
         _webserver->on("/wifi/apply", HTTP_POST, handle_wifi_apply);
         _webserver->on("/wifi/ap", HTTP_POST, handle_wifi_ap_config);
-        _webserver->on("/wifi/admin", HTTP_POST, handle_wifi_admin);
 
 #    ifdef ENABLE_CAPTIVE_PORTAL
         if (WiFi.getMode() == WIFI_AP) {
@@ -2930,22 +2929,12 @@ namespace WebUI {
     }
 
     // 写字机：热点设置（机器自己发 AP 时的名称/密码）。
-    // 管理员密码存 NVS（与 Grbl 设置同一 namespace，键 admin_pw），
-    // 首次未设置时默认 8 个 0；密码永不回显。
+    // 管理员密码固定，不可修改；密码永不回显。
     // POST /wifi/ap    form: apSsid, apPassword(空=不改), adminPassword
-    // POST /wifi/admin form: oldAdmin, newAdmin(4-63 位)
     // 保存后重启生效（/wifi/apply）。
-    static String admin_password_get() {
-        char   buf[80];
-        size_t len = sizeof(buf);
-        if (nvs_get_str(Setting::_handle, "admin_pw", buf, &len) != ESP_OK || buf[0] == '\0') {
-            return "00000000";
-        }
-        return String(buf);
-    }
     static bool admin_password_check(const String& input) {
         // 定长比较，避免逐字短路泄露匹配长度
-        String stored = admin_password_get();
+        const String stored = "00000000";
         if (input.length() != stored.length()) {
             return false;
         }
@@ -2994,28 +2983,6 @@ namespace WebUI {
                          "{\"status\":\"Ok\",\"apSsid\":\"" + json_escape(ssid) + "\",\"restartRequired\":true}");
     }
 
-    void Web_Server::handle_wifi_admin() {
-        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
-            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
-            return;
-        }
-        if (!admin_password_check(_webserver->arg("oldAdmin"))) {
-            _webserver->send(403, "application/json", "{\"status\":\"原管理员密码错误\"}");
-            return;
-        }
-        String nw = _webserver->arg("newAdmin");
-        if (nw.length() < 4 || nw.length() > 63) {
-            _webserver->send(400, "application/json", "{\"status\":\"新管理员密码须 4-63 位\"}");
-            return;
-        }
-        if (nvs_set_str(Setting::_handle, "admin_pw", nw.c_str()) != ESP_OK ||
-            nvs_commit(Setting::_handle) != ESP_OK) {
-            _webserver->send(500, "application/json", "{\"status\":\"管理员密码保存失败\"}");
-            return;
-        }
-        _webserver->sendHeader("Cache-Control", "no-cache");
-        _webserver->send(200, "application/json", "{\"status\":\"Ok\"}");
-    }
 
     void Web_Server::handle() {
         static uint32_t timeout = millis();
