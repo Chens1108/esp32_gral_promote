@@ -1050,24 +1050,12 @@
               <div><label class="field-label" for="soloH">高 mm</label>
               <input type="number" id="soloH" min="5" max="600" step="1" /></div>
             </div>
-            <div>
-              <label class="field-label" for="soloPaper">纸张</label>
-              <select id="soloPaper"><option>A4</option><option>B5</option><option>A5</option><option value="custom">自定义</option></select>
-            </div>
-            <div>
-              <span class="field-label">页边距（上 / 右 / 下 / 左）</span>
-              <div class="grid-4">
-                <input type="number" id="soloMarginTop" min="0" max="100" step="1" aria-label="上边距 mm" />
-                <input type="number" id="soloMarginRight" min="0" max="100" step="1" aria-label="右边距 mm" />
-                <input type="number" id="soloMarginBottom" min="0" max="100" step="1" aria-label="下边距 mm" />
-                <input type="number" id="soloMarginLeft" min="0" max="100" step="1" aria-label="左边距 mm" />
-              </div>
-            </div>
+            <button type="button" class="btn" id="btnSoloFit">适配纸面可用区</button>
             <div class="pen-row">
               <button type="button" class="btn" id="btnSoloDownload">下载 G-code</button>
               <button type="button" class="btn primary" id="btnSoloStart">开始书写</button>
             </div>
-            <div class="hint">默认等比适配版心居中；改宽高自动按比例；删除后可再传一张。</div>
+            <div class="hint">默认等比适配文档纸张可用区；改宽高自动按比例；删除后可再传一张。</div>
           </div>
         </section>
 
@@ -8291,6 +8279,7 @@
 
       /* ---------------- 图片页：独立一张图 ---------------- */
       let soloImg = null; // {img,url,name,wMm,hMm,ratio}
+      // 适配：等比装进文档页纸张的可用区（纸张/边距在文档页设置）
       function soloFitSize() {
         const s = getSettings(), m = s.marginsMm;
         const uw = s.paperWidthMm - m.left - m.right;
@@ -8305,11 +8294,6 @@
           $("soloW").value = Math.round(soloImg.wMm * 10) / 10;
           $("soloH").value = Math.round(soloImg.hMm * 10) / 10;
         }
-        $("soloPaper").value = state.paper;
-        $("soloMarginTop").value = $("marginTop").value;
-        $("soloMarginRight").value = $("marginRight").value;
-        $("soloMarginBottom").value = $("marginBottom").value;
-        $("soloMarginLeft").value = $("marginLeft").value;
       }
       function syncImgUploadState() {
         const has = !!soloImg;
@@ -8335,18 +8319,23 @@
         row.appendChild(del); list.appendChild(row);
         drawSolo();
       }
+      const SOLO_PAD_MM = 10; // 预览纸面四周留白（仅显示，不进 G-code）
       function drawSolo() {
-        const s = getSettings(), m = s.marginsMm;
         const paper = $("soloPaperEl"), canvas = $("soloCanvas");
         if (!paper || $("pageImage").hidden) return;
-        paper.style.aspectRatio = s.paperWidthMm + " / " + s.paperHeightMm;
+        // 纸面按图片尺寸 + 留白适配；未上传时给占位尺寸
+        const sheetW = soloImg ? soloImg.wMm + SOLO_PAD_MM * 2 : 190;
+        const sheetH = soloImg ? soloImg.hMm + SOLO_PAD_MM * 2 : 240;
+        paper.style.aspectRatio = sheetW + " / " + sheetH;
         const box = $("soloMarginBox");
-        box.style.left = m.left / s.paperWidthMm * 100 + "%";
-        box.style.right = m.right / s.paperWidthMm * 100 + "%";
-        box.style.top = m.top / s.paperHeightMm * 100 + "%";
-        box.style.bottom = m.bottom / s.paperHeightMm * 100 + "%";
-        $("soloPaperInfo").textContent = s.paper + " · "
-          + s.paperWidthMm + " × " + s.paperHeightMm + " mm";
+        box.style.left = SOLO_PAD_MM / sheetW * 100 + "%";
+        box.style.right = SOLO_PAD_MM / sheetW * 100 + "%";
+        box.style.top = SOLO_PAD_MM / sheetH * 100 + "%";
+        box.style.bottom = SOLO_PAD_MM / sheetH * 100 + "%";
+        $("soloPaperInfo").textContent = soloImg
+          ? "图片 " + Math.round(soloImg.wMm) + " × "
+            + Math.round(soloImg.hMm) + " mm"
+          : "未上传图片";
         const scroll = $("soloPreviewScroll");
         if (scroll && scroll.clientWidth > 0) {
           let width;
@@ -8355,8 +8344,7 @@
           } else {
             const availW = Math.max(240, scroll.clientWidth - 40);
             const availH = Math.max(240, scroll.clientHeight - 48);
-            width = Math.min(availW,
-              availH * s.paperWidthMm / s.paperHeightMm);
+            width = Math.min(availW, availH * sheetW / sheetH);
           }
           const px = Math.round(width) + "px";
           if (paper.style.width !== px) paper.style.width = px;
@@ -8373,11 +8361,8 @@
           $("soloEst").textContent = "—"; return;
         }
         const segs = imageSegments(soloImg, soloImg.wMm, soloImg.hMm) || [];
-        const uw = s.paperWidthMm - m.left - m.right;
-        const uh = s.paperHeightMm - m.top - m.bottom;
-        const ox = m.left + (uw - soloImg.wMm) / 2;
-        const oy = m.top + (uh - soloImg.hMm) / 2;
-        const scale = canvas.width / s.paperWidthMm;
+        const ox = SOLO_PAD_MM, oy = SOLO_PAD_MM;
+        const scale = canvas.width / sheetW;
         ctx.strokeStyle = "#222"; ctx.lineWidth = Math.max(1, dpr * 0.7);
         ctx.beginPath();
         let drawMm = 0;
@@ -8446,43 +8431,29 @@
         soloImg.hMm = v; soloImg.wMm = v * soloImg.ratio;
         syncSoloInputs(); drawSolo();
       });
-      // 纸张/边距与文档页同步
-      $("soloPaper").addEventListener("change", () => {
-        state.paper = $("soloPaper").value;
-        $("customSize").hidden = state.paper !== "custom";
-        document.querySelectorAll("#paperSeg button").forEach((b) =>
-          b.setAttribute("aria-pressed", String(b.dataset.paper === state.paper)));
-        if (soloImg) soloFitSize();
-        syncSoloInputs(); drawSolo(); updatePreview(); saveUiSettings();
+      // 适配按钮：按文档页纸张可用区等比缩放图片
+      $("btnSoloFit").addEventListener("click", () => {
+        if (!soloImg) { log("warn", "先上传图片"); return; }
+        soloFitSize(); syncSoloInputs(); drawSolo();
+        log("ok", "已适配纸面可用区："
+          + Math.round(soloImg.wMm) + "×" + Math.round(soloImg.hMm) + "mm");
       });
-      [["soloMarginTop","marginTop"],["soloMarginRight","marginRight"],
-       ["soloMarginBottom","marginBottom"],["soloMarginLeft","marginLeft"]]
-      .forEach(([a,b]) => $(a).addEventListener("change", () => {
-        $(b).value = $(a).value;
-        if (soloImg) soloFitSize();
-        syncSoloInputs(); drawSolo(); updatePreview(); saveUiSettings();
-      }));
       function generateSoloGcode() {
         if (!soloImg || !soloImg.img.complete) {
           log("warn", "先上传图片"); return null;
         }
-        const s = getSettings(), m = s.marginsMm;
         const segs = imageSegments(soloImg, soloImg.wMm, soloImg.hMm) || [];
         if (!segs.length) { log("err", "无描绘线条，调阈值"); return null; }
-        const uw = s.paperWidthMm - m.left - m.right;
-        const uh = s.paperHeightMm - m.top - m.bottom;
-        const ox = m.left + (uw - soloImg.wMm) / 2;
-        const oy = m.top + (uh - soloImg.hMm) / 2;
         const f = (v) => v.toFixed(2);
         const lines = ["; Writing machine G-code (image)",
           "; Image " + soloImg.name + " " + Math.round(soloImg.wMm)
             + "x" + Math.round(soloImg.hMm) + "mm, " + segs.length + " segments",
-          "; Paper " + s.paperWidthMm + "x" + s.paperHeightMm + "mm",
+          "; Origin at image bottom-left",
           "G21 ; mm", "G90 ; absolute", "G0 Z" + PEN_UP_Z + " ; pen up"];
         for (const ln of segs) {
-          const x1 = ox + ln.x1, x2 = ox + ln.x2;
-          const y1 = s.paperHeightMm - (oy + ln.y1);
-          const y2 = s.paperHeightMm - (oy + ln.y2);
+          const x1 = ln.x1, x2 = ln.x2;
+          const y1 = soloImg.hMm - ln.y1;
+          const y2 = soloImg.hMm - ln.y2;
           lines.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
           lines.push("G1 Z" + PEN_DOWN_Z + " F600");
           lines.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);
