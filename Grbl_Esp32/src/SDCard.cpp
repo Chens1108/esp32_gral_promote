@@ -21,6 +21,7 @@
 #include "Config.h"
 #ifdef ENABLE_SD_CARD
 #    include "SDCard.h"
+#    include <driver/gpio.h>  // gpio_pullup_en：只开上拉，不动 IO_MUX 功能选择
 
 File                       myFile;
 bool                       SD_ready_next = false;  // Grbl has processed a line and is waiting for another
@@ -154,31 +155,41 @@ SDState get_sd_state(bool refresh) {
     if (!refresh) {
         return sd_state;  //to avoid refresh=true + busy to reset SD and waste time
     }
+    // 已挂载且空闲：直接返回，绝不卸载重挂。旧逻辑 Idle+refresh
+    // 每次都走 SD.end()+SD.begin()，网页轮询 /fontdata/status、
+    // SD 列表时会反复卸载/重挂，并发请求互相踩（一个在挂、一个
+    // SD.end()），老卡重挂成功率低，表现为永远挂不上。
+    if (sd_state == SDState::Idle && SD.cardType() != CARD_NONE) {
+        return sd_state;
+    }
 
     //SD is idle or not detected, let see if still the case
     sd_state = SDState::NotPresent;
-    // Mount with retries. The same card/wiring works under FluidNC
-    // (SdFat) but a single Arduino SD.begin() attempt can fail on
-    // older/slower cards: MISO (GPIO15, a strapping pin) has no
-    // pull-up by default in the Arduino SPI driver, and a card that
-    // was just unmounted needs CS-high dummy clocks before CMD0.
-    // So: enable MISO pull-up, clock out dummy bytes with CS high,
-    // retry a few times, and fall back to 400kHz on the last try.
+    // Mount with retries. 硬件上 CS/MOSI/MISO 已有 10k 上拉到 3V3，
+    // 不需要再开内部上拉；更不能对 MISO 调 pinMode()——那会重写
+    // IO_MUX 功能选择（MCU_SEL=GPIO），干扰 SPI 外设引脚配置。
+    // 真要开内部上拉只能用 gpio_pullup_en() 只置上拉位。
+    // 老 SDSC 卡上电/重挂需要更长稳定时间 + CS 高电平 dummy
+    // clocks（规范至少 74 个时钟 = 10 字节，这里给 32 字节），
+    // 首次尝试就降到 400kHz（SD 规范初始化时钟 100~400kHz）。
     const int cs_pin = (GRBL_SPI_SS == -1) ? SS : GRBL_SPI_SS;
     if (GRBL_SPI_MISO != -1) {
-        pinMode(GRBL_SPI_MISO, INPUT_PULLUP);
+        gpio_pullup_en((gpio_num_t)GRBL_SPI_MISO);
     }
     pinMode(cs_pin, OUTPUT);
-    const uint32_t freqs[] = { GRBL_SPI_FREQ, GRBL_SPI_FREQ, 400000 };
+    digitalWrite(cs_pin, HIGH);
+    const uint32_t freqs[] = { 400000, GRBL_SPI_FREQ, 400000 };
     for (int attempt = 0; attempt < 3; attempt++) {
-        SD.end();
+        if (SD.cardType() != CARD_NONE) {
+            SD.end();
+        }
         digitalWrite(cs_pin, HIGH);
+        delay(attempt == 0 ? 250 : 100);
         SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 32; i++) {
             SPI.transfer(0xFF);
         }
         SPI.endTransaction();
-        delay(attempt == 0 ? 10 : 100);
         if (SD.begin(cs_pin, SPI, freqs[attempt], "/sd", 2)) {
             if (SD.cardSize() > 0) {
                 sd_state            = SDState::Idle;

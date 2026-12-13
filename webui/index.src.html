@@ -4430,6 +4430,9 @@
         if (shardPending.has(name)) return shardPending.get(name);
         const task = shardQueue.then(async () => {
           if (shardCache.has(name)) return shardCache.get(name);
+          if (fontStatusInfo && !fontStatusInfo.mounted && fontPrimary !== "sd") {
+            return null;  // SD 未挂载且非主字体：静默，不 fetch 不报错
+          }
           if (fontStatusInfo && fontStatusInfo.missing
               && fontStatusInfo.missing.includes("medians/" + name + ".json")) {
             throw new Error("SD 卡缺字体分片 medians/" + name + ".json");
@@ -4473,6 +4476,12 @@
           return map.get(ch) || null;
         }
         if (src === "sd") {
+          // SD 未挂载时次要库静默跳过：返回 null（当作无此字），
+          // 不要去 fetch 分片报 404 弹「笔画加载失败」——主字体
+          // 是 Flash 时 SD 只是兜底，没卡不该报错。先等状态
+          // 检测完成再判断，避免检测未回时盲目请求。
+          const info = await checkFontLibrary();
+          if (info && !info.mounted && fontPrimary !== "sd") return null;
           if (isLatin) {
             const ok = await loadLatin();
             if (!ok) return false;
