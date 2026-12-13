@@ -117,6 +117,8 @@ namespace WebUI {
         static void handle_wifi_status();
         static void handle_wifi_config();
         static void handle_wifi_apply();
+        static void handle_wifi_ap_config();   // 热点名称/密码（管理员密码校验）
+        static void handle_wifi_admin();       // 修改管理员密码（需旧密码）
     };
 
     extern Web_Server web_server;

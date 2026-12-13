@@ -795,6 +795,37 @@
           </div>
         </section>
 
+        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
+        <section class="section" aria-labelledby="h-image">
+          <h2 id="h-image">图片解析</h2>
+          <div class="stack">
+            <div class="dropzone" id="imgDropzone">
+              <div class="dz-main">上传图片</div>
+              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
+              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
+            </div>
+            <div class="img-list" id="imgList"></div>
+            <div>
+              <label class="field-label" for="imgMode">描绘方式</label>
+              <select id="imgMode">
+                <option value="outline">轮廓描边（推荐）</option>
+                <option value="scan">扫描线填充</option>
+              </select>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
+                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
+              </div>
+              <div>
+                <label class="field-label" for="imgLineSpacing">线距 mm</label>
+                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
+              </div>
+            </div>
+            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
+          </div>
+        </section>
+
         <!-- 排版设置 -->
         <section class="section" aria-labelledby="h-layout">
           <h2 id="h-layout">
@@ -938,37 +969,6 @@
             </div>
             <div class="hint" id="fontSrcHint">SD 字体库放根目录 fontdata/，或 fonts/字体名/（各含 latin.json + medians/）。</div>
             <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
-          </div>
-        </section>
-
-        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
-        <section class="section" aria-labelledby="h-image">
-          <h2 id="h-image">图片解析</h2>
-          <div class="stack">
-            <div class="dropzone" id="imgDropzone">
-              <div class="dz-main">上传图片</div>
-              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
-              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
-            </div>
-            <div class="img-list" id="imgList"></div>
-            <div>
-              <label class="field-label" for="imgMode">描绘方式</label>
-              <select id="imgMode">
-                <option value="outline">轮廓描边（推荐）</option>
-                <option value="scan">扫描线填充</option>
-              </select>
-            </div>
-            <div class="grid-2">
-              <div>
-                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
-                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
-              </div>
-              <div>
-                <label class="field-label" for="imgLineSpacing">线距 mm</label>
-                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
-              </div>
-            </div>
-            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
           </div>
         </section>
 
@@ -1214,12 +1214,43 @@
             <div class="hint" id="wifiHint">连不上路由器会自动回到热点 GRBL_ESP（192.168.0.1）。</div>
           </div>
         </section>
+        <!-- 热点设置：机器自己发 AP 时的名称/密码，须管理员密码 -->
+        <section class="section" aria-labelledby="h-ap">
+          <h2 id="h-ap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M5 12.9a10 10 0 0 1 14 0"/></svg>
+            热点设置
+          </h2>
+          <div class="stack">
+            <div>
+              <label class="field-label" for="apSsid">热点名称（SSID）</label>
+              <input type="text" id="apSsid" maxlength="32" autocomplete="off" placeholder="GRBL_ESP" />
+              <label class="field-label" for="apPassword" style="margin-top:8px">热点密码（留空不改已存密码）</label>
+              <input type="password" id="apPassword" maxlength="63" autocomplete="new-password" placeholder="••••••••" />
+              <label class="field-label" for="apAdmin" style="margin-top:8px">管理员密码（默认 8 个 0）</label>
+              <input type="password" id="apAdmin" maxlength="63" autocomplete="current-password" placeholder="管理员密码" />
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn primary" id="btnApSave">保存热点设置</button>
+            </div>
+            <div class="hint" id="apHint">保存后点上方「重启应用」，新热点名称/密码生效。</div>
+            <div>
+              <label class="field-label" for="adminOld">修改管理员密码：原密码</label>
+              <input type="password" id="adminOld" maxlength="63" autocomplete="current-password" placeholder="原管理员密码" />
+              <label class="field-label" for="adminNew" style="margin-top:8px">新管理员密码（4–63 位）</label>
+              <input type="password" id="adminNew" maxlength="63" autocomplete="new-password" placeholder="新管理员密码" />
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnAdminSave">修改管理员密码</button>
+            </div>
+          </div>
+        </section>
       </aside>
       <aside class="log-panel" aria-label="说明">
         <div class="log-head"><span>说明</span></div>
         <div class="log-body" style="padding:14px 16px;font-size:13px;line-height:1.8">
           连路由器：机器加入家里 WiFi，手机/电脑连同一 WiFi 后用局域网 IP 打开网页，不用切热点。<br/>
-          热点：机器自己发 GRBL_ESP，连接后打开 192.168.0.1。<br/>
+          热点：机器自己发热点（默认 GRBL_ESP），连接后打开 192.168.0.1。<br/>
+          热点名称/密码在左侧「热点设置」改，须输入管理员密码（默认 8 个 0，建议改掉）。<br/>
           保存后点「重启应用」生效；连不上路由器会自动回到热点，不会失联。
         </div>
       </aside>
@@ -1908,6 +1939,34 @@
           const body = new URLSearchParams({ mode, ssid, password });
           try {
             const res = await fetchWithTimeout("/wifi/config", 15000, {
+              method: "POST", body });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true, data };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async wifiApSave(apSsid, apPassword, adminPassword) {
+          const body = new URLSearchParams({ apSsid, apPassword, adminPassword });
+          try {
+            const res = await fetchWithTimeout("/wifi/ap", 15000, {
+              method: "POST", body });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true, data };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async wifiAdminSave(oldAdmin, newAdmin) {
+          const body = new URLSearchParams({ oldAdmin, newAdmin });
+          try {
+            const res = await fetchWithTimeout("/wifi/admin", 15000, {
               method: "POST", body });
             const data = await res.json().catch(() => ({}));
             if (!res.ok || data.status !== "Ok") {
@@ -8059,6 +8118,7 @@
             + (d.connected ? "，IP " + d.ip : "，未连上")
           : "当前：热点 " + (d.apSsid || "GRBL_ESP") + "，IP " + (d.apIp || "192.168.0.1");
         if (d.ssid && !$("wifiSsid").value) $("wifiSsid").value = d.ssid;
+        if (d.apSsid && !$("apSsid").value) $("apSsid").value = d.apSsid;
         setWifiMode(d.radioMode === "STA" ? "sta" : "ap");
         log("ok", "WiFi 状态已读取");
       }
@@ -8090,6 +8150,42 @@
         log("info", "重启中…稍后按新地址打开网页");
         $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
         await Backend.wifiApply();
+      });
+      $("btnApSave").addEventListener("click", async () => {
+        const apSsid = $("apSsid").value.trim();
+        const apPw = $("apPassword").value;
+        const admin = $("apAdmin").value;
+        if (!apSsid) { log("err", "填热点名称"); $("apSsid").focus(); return; }
+        if (apPw && (apPw.length < 8 || apPw.length > 63)) {
+          log("err", "热点密码须 8–63 位（留空不改已存密码）"); return;
+        }
+        if (!admin) { log("err", "输入管理员密码（默认 8 个 0）"); $("apAdmin").focus(); return; }
+        const r = await Backend.wifiApSave(apSsid, apPw, admin);
+        if (r.ok) {
+          $("apPassword").value = ""; $("apAdmin").value = "";
+          $("apHint").textContent = "已保存。点上方「重启应用」，新热点 " + apSsid + " 生效。";
+          log("ok", "热点设置已保存，重启后生效");
+        } else {
+          $("apHint").textContent = "保存失败（" + r.reason + "）。";
+          log("err", "热点设置失败：" + r.reason);
+        }
+      });
+      $("btnAdminSave").addEventListener("click", async () => {
+        const oldAdmin = $("adminOld").value;
+        const newAdmin = $("adminNew").value;
+        if (!oldAdmin) { log("err", "输入原管理员密码"); $("adminOld").focus(); return; }
+        if (newAdmin.length < 4 || newAdmin.length > 63) {
+          log("err", "新管理员密码须 4–63 位"); $("adminNew").focus(); return;
+        }
+        const r = await Backend.wifiAdminSave(oldAdmin, newAdmin);
+        if (r.ok) {
+          $("adminOld").value = ""; $("adminNew").value = "";
+          $("apHint").textContent = "管理员密码已修改，下次改热点设置用新密码。";
+          log("ok", "管理员密码已修改");
+        } else {
+          $("apHint").textContent = "修改失败（" + r.reason + "）。";
+          log("err", "管理员密码修改失败：" + r.reason);
+        }
       });
 
       /* ---------------- 图片解析区 ---------------- */
