@@ -690,6 +690,25 @@
         border-color:var(--line); color:var(--ink-2); box-shadow:var(--shadow); }
       .font-status.error { color:var(--ink); border-color:var(--line); }
       .font-status button { border-color:transparent; background:rgba(120,120,128,.14); color:var(--accent); }
+      select { width:100%; min-height:38px; padding:6px 10px; }
+      .task-ctl { display:flex; gap:8px; flex:none; }
+      .task-ctl .btn { min-height:38px; padding:6px 16px; }
+      .img-list { display:flex; flex-direction:column; gap:6px; }
+      .img-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+        border:1px solid var(--line); border-radius:10px; padding:7px 9px; font-size:12.5px; }
+      .img-row .img-name { flex:1 1 90px; min-width:0; font-weight:600;
+        white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .img-row input[type="number"] { width:64px; min-height:32px; padding:3px 6px; }
+      .img-row .btn { padding:4px 10px; min-height:32px; font-size:12.5px; }
+      .preset-row { display:flex; gap:6px; flex-wrap:wrap; }
+      .preset-row .btn { flex:1; padding:4px 6px; min-height:34px; font-size:12.5px; }
+      @media (max-width: 880px) {
+        .bottom { position:sticky; bottom:0; z-index:6;
+          backdrop-filter:blur(20px) saturate(1.6);
+          -webkit-backdrop-filter:blur(20px) saturate(1.6); }
+        .task-ctl { flex:1 1 100%; }
+        .task-ctl .btn { flex:1; min-height:44px; }
+      }
     </style>
   </head>
   <body>
@@ -710,7 +729,7 @@
           <div class="dropzone" id="dropzone">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
-            <div class="dz-sub">支持 .txt / .doc / .docx / .pdf / 图片（png/jpg），导入后按文档排版填入纸面，可继续编辑</div>
+            <div class="dz-sub">.txt / .doc / .docx / 图片</div>
             <input type="file" id="fileInput" aria-label="选择要导入的文档（.txt / .doc / .docx / .pdf）"
               accept=".txt,.doc,.docx,.pdf,.png,.jpg,.jpeg,.bmp,.gif,.webp,text/plain,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
           </div>
@@ -723,6 +742,16 @@
             <button type="button" class="icon-btn" id="fileRemove" aria-label="移除文件">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
             </button>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <select id="tplSelect" class="grow" aria-label="文本模板">
+              <option value="">文本模板…</option>
+              <option value="title">标题 + 正文</option>
+              <option value="letter">书信</option>
+              <option value="poem">古诗</option>
+              <option value="sign">落款</option>
+            </select>
+            <button type="button" class="btn" id="btnTplInsert">插入</button>
           </div>
         </section>
 
@@ -760,6 +789,15 @@
               </div>
             </div>
             <div>
+              <span class="field-label">常用预设</span>
+              <div class="preset-row" id="presetRow">
+                <button type="button" class="btn" data-preset="a4note">A4 笔记</button>
+                <button type="button" class="btn" data-preset="a4title">A4 大字</button>
+                <button type="button" class="btn" data-preset="a5note">A5 便签</button>
+                <button type="button" class="btn" data-preset="landscape">横向</button>
+              </div>
+            </div>
+            <div>
               <span class="field-label">页边距（上 / 右 / 下 / 左）</span>
               <div class="grid-4">
                 <div class="unit-input"><input type="number" id="marginTop" value="25" min="0" max="100" step="1" aria-label="上边距 mm" /><span class="unit">mm</span></div>
@@ -767,9 +805,6 @@
                 <div class="unit-input"><input type="number" id="marginBottom" value="25" min="0" max="100" step="1" aria-label="下边距 mm" /><span class="unit">mm</span></div>
                 <div class="unit-input"><input type="number" id="marginLeft" value="20" min="0" max="100" step="1" aria-label="左边距 mm" /><span class="unit">mm</span></div>
               </div>
-            </div>
-            <div>
-              <div class="font-fixed">字体：标准楷体笔画 + 内置单线字形<span>汉字为 Make Me a Hanzi 笔画中线；字母、数字、标点与数学符号为内置单线笔画，预览轨迹即实际书写轨迹</span></div>
             </div>
             <div>
               <label class="field-label" for="fontSize">字号</label>
@@ -793,13 +828,13 @@
               </div>
             </div>
             <div class="style-scope">
-              <span id="styleScopeText">滑杆作用范围：<b>全文</b>（在纸面上拖拽框选文字后，只改选中部分）</span>
+              <span id="styleScopeText">滑杆作用：<b>全文</b>（框选后只改选中）</span>
               <button type="button" class="btn" id="btnClearSelStyle" disabled>清除选区样式</button>
             </div>
             <div class="style-scope" id="fitScope">
               <button type="button" class="fit-switch" id="fitToggle" role="switch" aria-checked="false" aria-label="整页适配开关"></button>
               <span class="fit-name">整页适配</span>
-              <span id="fitInfo">未开启：按原始字号排版，字多时会溢出到下一页</span>
+              <span id="fitInfo">关：原始字号，溢出分页</span>
               <button type="button" class="btn" id="btnFitOne">适配到一页</button>
             </div>
           </div>
@@ -821,7 +856,7 @@
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机 Edge/Chrome 等浏览器点下载会直接下载 .gcode（看浏览器下载提示）；在微信等 App 内打开时则弹出系统分享，请选「保存到文件」等位置保存；「开始书写」按整个文档：有 SD 卡时上传到卡上脱机启动；未检测到 SD 卡时弹窗询问是否直连逐行发送（不可脱机，不能关网页/断 WiFi）；未连接固件或失败时自动本地下载兜底。</div>
+            <div class="hint">开始书写：有 SD 卡脱机写，无卡弹窗选直连（不可脱机）。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -884,31 +919,56 @@
           </div>
         </section>
 
-                <!-- 字体来源：主次字体库 -->
+        <!-- 字体：主要/次要字体库统一选择（Flash 内置 + SD 各库） -->
         <section class="section" aria-labelledby="h-fontsrc">
-          <h2 id="h-fontsrc">字体来源</h2>
+          <h2 id="h-fontsrc">字体</h2>
           <div class="stack">
-            <label class="field-label" for="fontPrimary">主要字体库</label>
-            <select id="fontPrimary">
-              <option value="flash">Flash 内置字体（全量 9574 字）</option>
-              <option value="sd">SD 卡字体库</option>
-            </select>
-            <label class="field-label" for="fontSecondary">次要字体库（主要库缺字时查）</label>
-            <select id="fontSecondary">
-              <option value="sd">SD 卡字体库</option>
-              <option value="flash">Flash 内置字体</option>
-              <option value="none">不使用次要库</option>
-            </select>
-            <label class="field-label" for="imgMode">图片描绘方式</label>
-            <select id="imgMode">
-              <option value="outline">轮廓描边（笔写推荐，像雕刻软件描边）</option>
-              <option value="scan">扫描线填充</option>
-            </select>
-            <label class="field-label" for="imgThreshold">图片二值化阈值（0-255，越大线条越多）</label>
-            <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
-            <label class="field-label" for="imgLineSpacing">图片线距 (mm，扫描线/描边采样)</label>
-            <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
-            <div class="hint" id="fontSrcHint">默认主要=Flash 内置、次要=SD 卡：没插 SD 卡也能写。选择保存在浏览器本地。</div>
+            <div>
+              <label class="field-label" for="fontPrimary">主要字体</label>
+              <select id="fontPrimary">
+                <option value="flash">Flash 内置（9574 字）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="fontSecondary">次要字体（主要缺字时查）</label>
+              <select id="fontSecondary">
+                <option value="none">无</option>
+                <option value="flash">Flash 内置（9574 字）</option>
+              </select>
+            </div>
+            <div class="hint" id="fontSrcHint">SD 字体库放根目录 fontdata/，或 fonts/字体名/（各含 latin.json + medians/）。</div>
+            <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
+          </div>
+        </section>
+
+        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
+        <section class="section" aria-labelledby="h-image">
+          <h2 id="h-image">图片解析</h2>
+          <div class="stack">
+            <div class="dropzone" id="imgDropzone">
+              <div class="dz-main">上传图片</div>
+              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
+              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
+            </div>
+            <div class="img-list" id="imgList"></div>
+            <div>
+              <label class="field-label" for="imgMode">描绘方式</label>
+              <select id="imgMode">
+                <option value="outline">轮廓描边（推荐）</option>
+                <option value="scan">扫描线填充</option>
+              </select>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
+                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
+              </div>
+              <div>
+                <label class="field-label" for="imgLineSpacing">线距 mm</label>
+                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
+              </div>
+            </div>
+            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
           </div>
         </section>
 
@@ -920,9 +980,9 @@
           </h2>
           <div class="stack">
             <button type="button" class="btn block" id="btnSdRefresh">刷新 SD 卡文件列表</button>
-            <div class="hint">列出 SD 卡根目录的 .gcode / .nc 文件，可查看、下载、直接运行或删除。书写进行中 SD 卡忙，列表/查看/删除会暂时不可用。</div>
+            <div class="hint">根目录 .gcode / .nc，可查看、下载、运行、删除。</div>
             <div class="sd-file-list" id="sdFileList">
-              <div class="sd-empty">尚未刷新，点上方按钮加载列表。</div>
+              <div class="sd-empty">未刷新。</div>
             </div>
             <div class="gcode-viewer" id="sdViewer" hidden>
               <div class="gcode-head">
@@ -943,7 +1003,7 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点击纸面直接打字，回车换行，Ctrl+Enter 分页，拖拽框选可局部调字号/间距/行距；放大后拖动纸面平移查看</span>
+          <span class="paper-hint">点纸面打字，Ctrl+Enter 分页，框选调局部样式</span>
           <span class="spacer"></span>
           <div class="page-ctl" role="group" aria-label="分页">
             <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
@@ -970,13 +1030,14 @@
           </div>
         </div>
         <div class="stats-bar" id="statsBar">
-          <span>字体 <b>楷体笔画 + 单线字母数字</b></span>
+          <span>字体 <b id="statFont">Flash 内置</b></span>
           <span>书写 <b id="statWrite">—</b></span>
           <span>版心 <b id="statArea">—</b></span>
           <span>每行约 <b id="statChars">—</b> 字</span>
           <span>每页约 <b id="statLines">—</b> 行</span>
           <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
           <span>共 <b id="statPages">1</b> 页</span>
+          <span>预计 <b id="statEst">—</b></span>
         </div>
       </main>
 
@@ -1004,9 +1065,14 @@
               <div class="progress-fill" id="progressFill"></div>
             </div>
             <div class="progress-meta" style="margin-top: 5px">
-              <span id="progressLabel">无正在执行的任务</span>
+              <span id="progressLabel">无任务</span>
               <span class="pct" id="progressPct">0%</span>
             </div>
+          </div>
+          <div class="task-ctl">
+            <button type="button" class="btn" id="btnTaskPause">暂停</button>
+            <button type="button" class="btn" id="btnTaskResume">继续</button>
+            <button type="button" class="btn danger" id="btnTaskStop">停止</button>
           </div>
         </div>
       </footer>
@@ -1093,12 +1159,11 @@
             if (/^error\b/im.test(text) || /^invalid command/im.test(text)) {
               throw new Error(text.trim().split("\n")[0]);
             }
-            if (!opts.quiet) log("ok", "指令已发送到固件：" + label);
+            if (!opts.quiet) log("ok", "已发送：" + label);
             return { ok: true, response: text };
           } catch (err) {
             if (!opts.quiet) {
-              log("warn", "未连接到固件（演示环境无此接口）：指令「" + label
-                + "」未送达（" + err.message + "）");
+              log("warn", "指令未送达「" + label + "」：" + err.message);
             }
             return { ok: false, reason: err.message };
           }
@@ -1108,7 +1173,7 @@
         // 回零：Grbl $H（需固件开启归位并接限位开关）
         home() {
           if (this._streamActive) {
-            log("warn", "直连书写中，不能回零（暂停/继续/急停可用）");
+            log("warn", "直连中不能回零");
             return Promise.resolve({ ok: false, reason: "streaming" });
           }
           return this.sendCommand("$H", { label: "回零 $H" });
@@ -1117,7 +1182,7 @@
         // distanceMm 带符号表示方向，步长由界面步长选择决定
         jog(axis, distanceMm) {
           if (this._streamActive) {
-            log("warn", "直连书写中，不能点动（暂停/继续/急停可用）");
+            log("warn", "直连中不能点动");
             return Promise.resolve({ ok: false, reason: "streaming" });
           }
           const cmd = "$J=G91 " + axis
@@ -1131,14 +1196,14 @@
         // 具体角度待硬件定版。
         penUp() {
           if (this._streamActive) {
-            log("warn", "直连书写中，不能手动抬笔（暂停/继续/急停可用）");
+            log("warn", "直连中不能手动抬笔");
             return Promise.resolve({ ok: false, reason: "streaming" });
           }
           return this.sendCommand("G0 Z8", { label: "抬笔 G0 Z8" });
         },
         penDown() {
           if (this._streamActive) {
-            log("warn", "直连书写中，不能手动落笔（暂停/继续/急停可用）");
+            log("warn", "直连中不能手动落笔");
             return Promise.resolve({ ok: false, reason: "streaming" });
           }
           return this.sendCommand("G1 Z0 F600", { label: "落笔 G1 Z0 F600" });
@@ -1151,18 +1216,66 @@
           const r = await this.sendCommand("\x18",
             { label: "急停（软复位 0x18）", quiet: true });
           if (r.ok) {
-            log("ok", "急停已发送（软复位 0x18）");
+            log("ok", "急停已发送，确认安全后手动抬笔回零");
             return r;
           }
-          log("warn", "软复位（0x18）未送达，改发 M112 急停");
+          log("warn", "急停未送达，改发 M112");
           return this.sendCommand("M112", { label: "急停 M112" });
         },
-        // 暂停/继续：Grbl 实时指令 !（进给保持）/ ~（恢复运行）
-        pause() {
-          return this.sendCommand("!", { label: "暂停 !" });
+        // 暂停：! 进给保持，停稳后抬笔防洇纸；继续：先 ~ 恢复，
+        // 规划缓冲里下一条落笔指令会把笔落回原位衔接（暂停时
+        // 抬的 Z8 被后续 G1 Z0 覆盖，不丢位置）。直连时同理：
+        // 抬笔指令排队进缓冲，继续后按序执行。
+        _penLiftedForPause: false,
+        async pause() {
+          const r = await this.sendCommand("!", { label: "暂停", quiet: true });
+          if (r.ok) {
+            log("info", "已暂停，抬笔防洇纸");
+            const up = await this.sendCommand("G0 Z8",
+              { label: "暂停抬笔", quiet: true });
+            this._penLiftedForPause = up.ok;
+            if (!up.ok) log("warn", "暂停抬笔未送达，笔可能还压在纸上");
+          } else log("warn", "暂停未送达：" + r.reason);
+          return r;
         },
-        resume() {
-          return this.sendCommand("~", { label: "继续 ~" });
+        async resume() {
+          const r = await this.sendCommand("~", { label: "继续", quiet: true });
+          if (r.ok) {
+            log("info", "已继续" + (this._penLiftedForPause
+              ? "，落笔衔接原位置" : ""));
+            this._penLiftedForPause = false;
+          } else log("warn", "继续未送达：" + r.reason);
+          return r;
+        },
+        // 停止书写（非急停）：软复位停任务 -> 抬笔 Z8 -> 回原点。
+        // 复位后坐标保持（Grbl 软复位不清零 MPos），回原点安全。
+        async stopJob() {
+          this.abortStream();
+          this._penLiftedForPause = false;
+          log("warn", "停止书写：复位停任务，抬笔回原点…");
+          const r = await this.emergencyStop();
+          if (!r.ok) {
+            log("err", "停止失败：复位未送达，请用急停或断电");
+            return r;
+          }
+          // 等固件复位完成（状态回 Idle 或超时 3 秒）再发抬笔/回原点，
+          // 复位瞬间发的指令会被固件丢弃
+          const t0 = Date.now();
+          while (Date.now() - t0 < 3000) {
+            if (this._lastState === "Idle") break;
+            await new Promise((res) => setTimeout(res, 200));
+          }
+          const up = await this.sendCommand("G0 Z8",
+            { label: "停止抬笔", quiet: true });
+          const home = await this.sendCommand("G0 X0 Y0",
+            { label: "回原点", quiet: true });
+          if (up.ok && home.ok) {
+            log("ok", "已停止：笔已抬起并回原点，可换纸/重新开始");
+            setProgress(0, "已停止");
+          } else {
+            log("warn", "已停止任务，但抬笔/回原点未确认，请手动抬笔回零");
+          }
+          return { ok: true };
         },
 
         /* ---- 开始书写：上传 SD 卡 + 启动 ---- */
@@ -1217,27 +1330,23 @@
           // 网页/断 WiFi 都不影响书写，网页只做状态监控。
           const lines = gcode ? gcode.split("\n").length - 1 : 0;
           const bytes = new Blob([gcode]).size;
-          log("info", "第 1/3 步：上传 writing.gcode 到 SD 卡（"
-            + lines + " 行，" + bytes + " 字节）…");
+          log("info", "上传 SD（" + lines + " 行）…");
           const up = await this.uploadGcode(gcode, "writing.gcode");
           if (!up.ok) {
-            log("err", "上传到 SD 卡失败（" + up.reason + "），未开始书写；"
-              + "未连接到固件时（演示环境无此接口）会出现此提示");
+            log("err", "上传 SD 失败：" + up.reason);
             return { ok: false, stage: "upload", reason: up.reason };
           }
-          log("info", "第 2/3 步：校验 SD 卡上的文件大小…");
+          log("info", "校验文件大小…");
           const list = await this.listSdGcode();
           const entry = list.ok && list.data && Array.isArray(list.data.files)
             ? list.data.files.find((f) => f.name === "writing.gcode")
             : null;
           if (!entry || entry.size !== bytes) {
-            log("err", "SD 卡文件校验失败（期望 " + bytes + " 字节，卡上 "
-              + (entry ? entry.size + " 字节" : "找不到文件")
-              + "），未开始书写，请检查 SD 卡后重试");
+            log("err", "SD 校验失败：期望 " + bytes + " 字节，卡上 " + (entry ? entry.size : "无文件"));
             return { ok: false, stage: "verify", reason: "size mismatch" };
           }
-          log("ok", "校验通过：writing.gcode 已完整写入 SD 卡（" + bytes + " 字节）");
-          log("info", "第 3/3 步：启动脱机书写 $SD/Run=/writing.gcode …");
+          log("ok", "校验通过（" + bytes + " 字节）");
+          log("info", "启动脱机书写…");
           // $SD/Run 的语义失败（报警/忙/文件打不开）只经 WS
           // 回 error，HTTP 响应看不到：先挂 ack 等待再下发，
           // 收到 error 才算启动失败，不误报「已启动」
@@ -1246,17 +1355,15 @@
             { label: "启动书写 $SD/Run=/writing.gcode", quiet: true });
           if (!run.ok) {
             this._cancelAck(ack);
-            log("err", "文件已上传到 SD 卡，但启动书写失败（" + run.reason
-              + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
+            log("err", "启动失败：" + run.reason + "（文件已在 SD）");
             return { ok: false, stage: "run", reason: run.reason };
           }
           const ackErr = await this._finishAck(ack);
           if (ackErr) {
-            log("err", "文件已上传到 SD 卡，但启动书写失败（固件回 "
-              + ackErr + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
+            log("err", "启动失败：固件回 " + ackErr + "（文件已在 SD）");
             return { ok: false, stage: "run", reason: ackErr };
           }
-          log("ok", "已启动脱机书写：机器从 SD 卡读 /writing.gcode 执行，关网页/断 WiFi 不影响");
+          log("ok", "脱机书写已启动，可关网页");
           return { ok: true };
         },
 
@@ -1320,7 +1427,7 @@
           ]);
           if (err === "timeout") {
             this._cancelAck(ack);
-            log("warn", "启动指令已下发，但 5 秒内未收到固件确认，请看机器状态确认是否已开始");
+            log("warn", "启动未收到确认，看机器状态");
             return null;
           }
           return err === "cancelled" ? null : err;
@@ -1330,7 +1437,7 @@
         // 必须等状态报告变 Idle 再弹窗，否则用户换纸时笔
         // 还在上一张纸上写。返回 null=可弹窗，字符串=中断原因
         async _waitIdleForPaperChange() {
-          log("info", "本页已发送完，等待机器写完并回原点后提示换纸…");
+          log("info", "等本页写完…");
           let holdWarned = false;
           const startedAt = Date.now();
           const deadline = startedAt + 180000;
@@ -1343,12 +1450,12 @@
             if ((this._lastState === "Hold" || this._lastState === "Door")
                 && !holdWarned) {
               holdWarned = true;
-              log("warn", "机器处于暂停状态，点「继续」写完本页后才会提示换纸");
+              log("warn", "暂停中，点继续写完本页");
             }
             // 状态报告长时间不来（通道异常）就不再死等，
             // 退回旧行为直接弹窗，避免卡死 3 分钟
             if (Date.now() - Math.max(this._lastStateAt, startedAt) > 10000) {
-              log("warn", "状态报告已 10 秒未更新，无法确认本页是否写完，请看机器停稳后再换纸");
+              log("warn", "状态未更新，停稳后再换纸");
               return null;
             }
             await new Promise((r) => setTimeout(r, 250));
@@ -1360,29 +1467,27 @@
             .map((l) => l.trim())
             .filter((l) => l && !l.startsWith(";") && !l.startsWith("("));
           if (this._streamActive) {
-            log("warn", "直连书写已在进行中，未重复开始");
+            log("warn", "直连书写进行中");
             return { ok: false, stage: "stream", reason: "already streaming" };
           }
           if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
-            log("err", "直连书写需要固件状态通道（WebSocket）已连接，当前未连接，未开始");
+            log("err", "直连失败：固件未连接");
             return { ok: false, stage: "stream", reason: "ws not connected" };
           }
           // 机器忙/报警/暂停中不能再塞直连行：会与正在执行的
           // SD 任务交错，或整批排进暂停的规划缓冲。状态未知
           // （刚连上还没收到报告）时放行，首行 error 会中断
           if (this._lastState && this._lastState !== "Idle") {
-            log("err", "机器当前状态为 " + this._lastState
-              + "，未开始直连书写；请等空闲（或先继续/急停处理当前任务）后重试");
+            log("err", "机器 " + this._lastState + "，等空闲再直连");
             return { ok: false, stage: "stream", reason: "machine not idle: " + this._lastState };
           }
           this._streamAborted = false;
           this._streamActive = true;
-          log("warn", "开始直连书写（不流式）：共 " + lines.length
-            + " 行，逐行发送。不可脱机，关网页/断 WiFi 会中断书写");
+          log("warn", "直连书写 " + lines.length + " 行，不可脱机");
           try {
             for (let i = 0; i < lines.length; i++) {
               if (this._streamAborted) {
-                log("err", "直连书写已急停中断（第 " + i + "/" + lines.length + " 行）");
+                log("err", "直连已停止（第 " + i + "/" + lines.length + " 行）");
                 return { ok: false, stage: "stream", reason: "aborted" };
               }
               const line = lines[i];
@@ -1395,16 +1500,16 @@
                   return { ok: false, stage: "stream", reason: "aborted" };
                 }
                 if (waitErr === "ws-closed") {
-                  log("err", "直连书写中断：固件状态通道已断开（换纸等待处），已停止发送");
+                  log("err", "直连中断：连接断开");
                   return { ok: false, stage: "stream", reason: "ws-closed" };
                 }
                 if (waitErr) {
-                  log("err", "直连书写中断：等待本页写完超时（180 秒），已停止发送");
+                  log("err", "直连中断：等本页写完超时");
                   return { ok: false, stage: "stream", reason: "timeout" };
                 }
-                const go = window.confirm("一页写完了。请换纸，换好后点「确定」继续写下一页；点「取消」停止书写。");
+                const go = window.confirm("一页写完，换纸后点确定继续，取消停止。");
                 if (!go) {
-                  log("warn", "直连书写已在换纸处停止");
+                  log("warn", "已在换纸处停止");
                   return { ok: false, stage: "stream", reason: "cancelled at M0" };
                 }
                 continue;
@@ -1422,7 +1527,7 @@
               }
               const err = await wait;
               if (err === "aborted") {
-                log("err", "直连书写已急停中断（第 " + i + "/" + lines.length + " 行）");
+                log("err", "直连已停止（第 " + i + "/" + lines.length + " 行）");
                 return { ok: false, stage: "stream", reason: "aborted" };
               }
               if (err === "ws-closed") {
@@ -1444,7 +1549,7 @@
                 onProgress(Math.round(((i + 1) / lines.length) * 100));
               }
             }
-            log("ok", "直连书写发送完成（" + lines.length + " 行），机器写完最后一笔即结束");
+            log("ok", "直连发送完成（" + lines.length + " 行）");
             return { ok: true, streamed: true };
           } finally {
             this._streamActive = false;
@@ -1498,7 +1603,7 @@
         },
         async runSdGcode(name) {
           if (this._streamActive) {
-            log("warn", "直连书写中，不能再运行 SD 文件");
+            log("warn", "直连中不能运行 SD 文件");
             return { ok: false, reason: "streaming" };
           }
           const ack = this._beginAck();
@@ -1537,9 +1642,7 @@
             setMachineStatus("未连接固件");
             if (!this._statusWarned) {
               this._statusWarned = true;
-              log("warn", "未连接固件：当前不是写字机提供的页面，机器状态不可用；"
-                + "嵌入 ESP32 后将自动连接 ws://"
-                + (location.host || "<写字机地址>") + ":81");
+              log("warn", "未连接固件（演示环境）");
             }
             return;
           }
@@ -1553,7 +1656,7 @@
           this._ws = ws;
           ws.onopen = () => {
             this._wsConnectedOnce = true;
-            log("ok", "已连接固件状态通道（ws://" + location.host + ":81）");
+            log("ok", "固件已连接");
             const query = () => {
               if (ws.readyState === WebSocket.OPEN) ws.send("?");
             };
@@ -1584,7 +1687,7 @@
               // 曾经连上又断开（固件重启/掉线）：提示一次并自动重连；
               // 从未连上（演示环境）不重试、不刷屏
               setMachineStatus("未连接固件");
-              log("warn", "固件状态通道已断开，10 秒后自动重连");
+              log("warn", "固件连接断开，10 秒后重连");
               setTimeout(() => this.connectStatus(), 10000);
             } else {
               this._statusUnavailable();
@@ -1595,8 +1698,7 @@
           setMachineStatus("未连接固件");
           if (!this._statusWarned) {
             this._statusWarned = true;
-            log("warn", "未连接固件状态通道（ws://" + location.host
-              + ":81 无响应，演示环境无此接口），机器状态不可用");
+            log("warn", "未连接固件");
           }
         },
         _handleStatusData(text) {
@@ -1639,6 +1741,14 @@
           const fields = report.slice(1, -1).split("|");
           const rawState = (fields[0] || "").split(":")[0];
           if (rawState) {
+            if (rawState === "Alarm" && this._lastState !== "Alarm") {
+              log("err", "报警：抬笔移开，点停止回原点");
+            }
+            if (rawState === "Idle" && this._lastState === "Run"
+                && !this._streamActive) {
+              setProgress(100, "书写完成");
+              log("ok", "书写完成");
+            }
             this._lastState = rawState;
             this._lastStateAt = Date.now();
           }
@@ -1690,8 +1800,7 @@
                 rich: r.rich || null, notes: r.notes || [] };
             }
             if (ext === "pdf") {
-              log("warn", "PDF 解析待接入：暂无法提取「" + file.name
-                + "」的文字，请先转成 .docx / .txt，或直接在纸面打字");
+              log("warn", "PDF 暂不支持，转 docx/txt");
               return { ok: false, reason: "pdf-not-implemented" };
             }
             log("err", "不支持的文件类型：" + file.name);
@@ -3748,6 +3857,7 @@
           $("gcodeMeta").textContent = "文字/设置已变更，以下为上次生成结果，请重新生成";
         }
         drawPreview(layout);
+        saveUiSettings();
       }
 
       function bindSeg(id, attr, onPick) {
@@ -3784,7 +3894,7 @@
             // 否则适配会反向缩放把手动调整抵消掉
             state.fit.enabled = false;
             state.fit.mode = null;
-            log("info", "已手动调整排版滑杆，整页适配自动关闭，恢复按滑杆值排版（需要时可重新打开适配开关）");
+            log("info", "整页适配已关（手动调了滑杆）");
           }
           if (state.selRange) {
             upsertStyleRun(state.selRange.start, state.selRange.end, prop, v);
@@ -3798,12 +3908,12 @@
       $("btnClearSelStyle").addEventListener("click", () => {
         if (state.selRange) {
           clearStyleRange(state.selRange.start, state.selRange.end);
-          log("info", "已清除选中文字的局部样式，恢复全文默认");
+          log("info", "已清除选区样式");
         } else if (state.styleRuns.length || state.paraStyles.length) {
           state.styleRuns = [];
           state.paraStyles = [];
           state.docBase = null;
-          log("info", "已清除全部局部与段落样式，恢复全文统一排版");
+          log("info", "已清除全部局部样式");
         }
         syncTypeSliders();
         updatePreview();
@@ -3817,7 +3927,7 @@
         if (state.fit.enabled) {
           setFit(false, null);
           updatePreview();
-          log("info", "整页适配已关闭，恢复 100% 原始字号排版");
+          log("info", "整页适配已关");
         } else {
           const breaks = ($("writeText").value.match(/\f/g) || []).length;
           setFit(true, breaks > 0 ? "pages" : "one");
@@ -3832,7 +3942,7 @@
         if (state.fit.enabled && state.fit.mode === "one") {
           setFit(false, null);
           updatePreview();
-          log("info", "已取消适配到一页，恢复 100% 原始字号排版");
+          log("info", "已取消适配到一页");
           return;
         }
         const breaks = ($("writeText").value.match(/\f/g) || []).length;
@@ -4255,15 +4365,38 @@
       const shardCache = new Map();    // 分片名 -> {字: medians}
       const shardPending = new Map();  // 分片名 -> Promise
       let shardQueue = Promise.resolve(); // 分片串行加载队列（限并发=1）
-      let latinPromise = null;
-      let fontStatusInfo = null;       // /fontdata/status 检测结果
-      // 主次字体库：主要先查，缺字再查次要；默认 Flash 为主、SD 为次
-      let fontPrimary = "flash", fontSecondary = "sd";
+      let fontStatusInfo = null;       // /fontdata/status 检测结果（含 libraries）
+      // 字体库 id：flash=内置；sd:<路径>=SD 库（/fontdata 或 /fonts/<名>）；
+      // none=无次要。主要先查，缺字查次要。旧值 "sd" 迁移为 sd:/fontdata
+      let fontPrimary = "flash", fontSecondary = "sd:/fontdata";
+      const normFontId = (v, allowNone) => {
+        if (v === "flash") return v;
+        if (v === "sd") return "sd:/fontdata";
+        if (typeof v === "string" && /^sd:\/(fontdata|fonts\/[^/]+)$/.test(v)) return v;
+        return allowNone && v === "none" ? "none" : null;
+      };
       try {
         const saved = JSON.parse(localStorage.getItem("wm-font-src") || "null");
-        if (saved && ["flash", "sd"].includes(saved.primary)) fontPrimary = saved.primary;
-        if (saved && ["flash", "sd", "none"].includes(saved.secondary)) fontSecondary = saved.secondary;
+        if (saved) {
+          fontPrimary = normFontId(saved.primary) || fontPrimary;
+          fontSecondary = normFontId(saved.secondary, true) || fontSecondary;
+        }
       } catch (e) { /* 本地存储不可用时用默认 */ }
+      const fontLibPath = (id) => id && id.startsWith("sd:") ? id.slice(3) : null;
+      const fontLibName = (id) => {
+        if (id === "flash") return "Flash 内置";
+        if (id === "none") return "无";
+        const lib = ((fontStatusInfo && fontStatusInfo.libraries) || [])
+          .find((l) => l.id === id);
+        if (lib) return lib.name;
+        const path = fontLibPath(id) || "";
+        return "SD·" + (path.split("/").pop() || path);
+      };
+      // 库路径 -> fetch URL（字体名段编码，固件 urlDecode 还原）
+      const fontLibUrl = (path, rel) => path.split("/").map(encodeURIComponent).join("/")
+        + "/" + rel;
+      const latinCache = new Map();    // 库路径 -> latin 字形表
+      const latinPending = new Map();  // 库路径 -> Promise
       let flashFontMap = null;         // Flash 内置汉字 Map<char, medians>
       let flashFontPromise = null;
       let flashFontFailed = false;
@@ -4515,9 +4648,9 @@
             if (v === false) strokeCache.delete(ch);
           }
           shardPending.clear();
-          latinPromise = null;
+          latinPending.clear();
           fontStatusInfo = null;
-          log("info", "手动重试加载笔画数据…");
+          log("info", "重试加载笔画…");
           checkFontLibrary(true);
           refreshStrokes().catch((err) => {
             log("err", "笔画数据重试失败："
@@ -4555,40 +4688,47 @@
             const res = await fetchWithTimeout("/fontdata/status", 10000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             const info = await res.json();
-            fontStatusInfo = info;
-            if (!info.mounted) {
-              const sdNeeded = fontPrimary === "sd";
-              log(sdNeeded ? "err" : "warn", "SD 卡未挂载：SD 字体库不可用"
-                + (info.error ? "（固件报告：" + info.error + "）" : "")
-                + (sdNeeded ? "，请插卡后点「重试」"
-                            : "，将只用 Flash 内置字体"));
-              if (sdNeeded) setFontStatus("SD 卡未挂载，字体库不可用：请插卡后重试", true, true);
-            } else if (info.busy) {
-              log("warn", "SD 卡忙（书写中），字体库检测稍后再试");
-            } else {
-              const missing = [];
-              if (!info.latin || !info.latin.exists) missing.push("latin.json");
-              for (const n of "23456789") {
-                const f = info.medians && info.medians[n];
-                if (!f || !f.exists) missing.push("medians/" + n + ".json");
-              }
-              info.missing = missing;
-              if (missing.length) {
-                log(fontPrimary === "sd" ? "err" : "warn", "SD 卡字体库不全，缺：" + missing.join("、")
-                  + "。请把仓库 fontdata 文件夹整体拷到 SD 卡根目录"
-                  + "（/fontdata/latin.json 与 /fontdata/medians/*.json），"
-                  + "拷好后点「重试」");
-                if (fontPrimary === "sd") setFontStatus("字体库不全，缺 " + missing.join("、")
-                  + "：请把 fontdata 拷到 SD 卡后重试", true, true);
-              } else {
-                log("ok", "SD 卡字体库齐全：latin.json + medians 8 个分片");
+            // 旧固件无 libraries：按原 latin/medians 合成 fontdata 库
+            if (!Array.isArray(info.libraries)) {
+              info.libraries = [];
+              if (info.mounted && !info.busy) {
+                const missing = [];
+                if (!info.latin || !info.latin.exists) missing.push("latin.json");
+                for (const n of "23456789") {
+                  const f = info.medians && info.medians[n];
+                  if (!f || !f.exists) missing.push("medians/" + n + ".json");
+                }
+                if (missing.length < 9) info.libraries.push({
+                  id: "sd:/fontdata", name: "SD·fontdata", path: "/fontdata",
+                  complete: !missing.length, missing });
               }
             }
+            fontStatusInfo = info;
+            const primaryIsSd = !!fontLibPath(fontPrimary);
+            if (!info.mounted) {
+              log(primaryIsSd ? "err" : "warn", "SD 未挂载"
+                + (info.error ? "：" + info.error : "")
+                + (primaryIsSd ? "，主要字体不可用" : "，只用 Flash 字体"));
+              if (primaryIsSd) setFontStatus("SD 未挂载，主要字体不可用", true, true);
+            } else if (info.busy) {
+              log("warn", "SD 忙，字体库稍后再检测");
+            } else {
+              const libs = info.libraries;
+              const bad = libs.filter((l) => !l.complete);
+              log(libs.length && !bad.length ? "ok" : "warn",
+                "SD 字体库 " + libs.length + " 个"
+                + (bad.length ? "，不全：" + bad.map((l) =>
+                    l.name + " 缺 " + (l.missing || []).join("、")).join("；") : ""));
+              const cur = libs.find((l) => l.id === fontPrimary);
+              if (primaryIsSd && (!cur || !cur.complete)) {
+                setFontStatus("主要字体库" + (cur ? "不全，缺 "
+                  + (cur.missing || []).join("、") : "未检测到"), true, true);
+              }
+            }
+            if (typeof refreshFontOptions === "function") refreshFontOptions();
             return info;
           } catch (err) {
-            log("warn", "字体库状态检测失败（" + err.message
-              + "）：演示环境或旧固件无 /fontdata/status 接口，"
-              + "将直接尝试加载分片");
+            log("warn", "字体库检测失败：" + err.message);
             return null;
           } finally {
             fontStatusPromise = null;
@@ -4668,7 +4808,7 @@
           }
           flashFontMap = decodeBuiltinFont(bytes);
           flashFontFailed = false;
-          log("ok", "Flash 内置字体加载完成（" + flashFontMap.size + " 字）");
+          log("ok", "Flash 字体就绪（" + flashFontMap.size + " 字）");
           return flashFontMap;
         })().catch((err) => {
           flashFontPromise = null;
@@ -4679,85 +4819,88 @@
         });
         return flashFontPromise;
       }
-      // 英文字体：启动/首次用到英文时从 SD 卡加载，只加载一次
-      function loadLatin() {
-        if (Object.keys(LATIN_GLYPHS).length) return Promise.resolve(true);
-        if (latinPromise) return latinPromise;
-        latinPromise = (async () => {
-          const res = await fetchWithTimeout("/fontdata/latin.json", 30000);
+      // 某 SD 库的 latin.json（英文/数字/ASCII 标点），按库缓存。
+      // 主要库的 latin 同时设为全局 LATIN_GLYPHS（排版字宽以它为准）
+      function loadLatin(libPath) {
+        if (latinCache.has(libPath)) return Promise.resolve(latinCache.get(libPath));
+        if (latinPending.has(libPath)) return latinPending.get(libPath);
+        const task = (async () => {
+          const res = await fetchWithTimeout(fontLibUrl(libPath, "latin.json"), 30000);
           if (!res.ok) throw new Error("latin.json HTTP " + res.status);
           const data = await res.json();
-          if (!data || typeof data !== "object") {
-            throw new Error("latin.json 格式不对");
+          if (!data || typeof data !== "object") throw new Error("latin.json 格式不对");
+          latinCache.set(libPath, data);
+          if (fontLibPath(fontPrimary) === libPath) {
+            LATIN_GLYPHS = data;
+            builtinCache.clear();
           }
-          LATIN_GLYPHS = data;
-          builtinCache.clear(); // 英文宽度/字形就绪，清掉占位缓存重排
-          log("ok", "英文字体 latin.json 加载完成（"
-            + Object.keys(data).length + " 个字形）");
-          return true;
+          return data;
         })().catch((err) => {
-          latinPromise = null;
-          log("warn", "SD 英文字体加载失败：" + err.message
-            + "（Flash 内置字体含英文字母，不影响使用）");
-          if (fontPrimary === "sd" && !flashFontMap) {
-            setFontStatus("英文字体加载失败，请检查 SD 卡 fontdata", true, true);
-          }
-          return false;
-        });
-        return latinPromise;
+          log("warn", fontLibName("sd:" + libPath) + " 英文字体加载失败：" + err.message);
+          return null;
+        }).finally(() => latinPending.delete(libPath));
+        latinPending.set(libPath, task);
+        return task;
       }
-      // 汉字分片：串行队列加载（ESP32 静态服务并发有限），缓存复用
-      function loadShard(name) {
-        if (shardCache.has(name)) return Promise.resolve(shardCache.get(name));
-        if (shardPending.has(name)) return shardPending.get(name);
+      // 用指定字形表换算 latin medians（次要库查字用，不动全局表）
+      function latinMediansFrom(glyphs, ch) {
+        let g = glyphs[ch];
+        if (!g) {
+          const code = ch.codePointAt(0);
+          if (code >= 0xff01 && code <= 0xff5e) {
+            g = glyphs[String.fromCharCode(code - 0xfee0)];
+          }
+        }
+        if (!g) return null;
+        const w = 2 * g.o;
+        return g.s.map((stroke) => stroke.map(([x, y]) => [
+          Math.round(x / w * GLYPH_GRID),
+          Math.round((1 - LATIN_BASELINE + y * LATIN_SCALE) * GLYPH_GRID
+            - GLYPH_Y_OFFSET),
+        ]));
+      }
+      // 汉字分片：按库串行加载（ESP32 并发有限），缓存键=库路径+分片
+      function loadShard(libPath, name) {
+        const key = libPath + "|" + name;
+        if (shardCache.has(key)) return Promise.resolve(shardCache.get(key));
+        if (shardPending.has(key)) return shardPending.get(key);
+        const isPrimary = fontLibPath(fontPrimary) === libPath;
         const task = shardQueue.then(async () => {
-          if (shardCache.has(name)) return shardCache.get(name);
-          if (fontStatusInfo && !fontStatusInfo.mounted && fontPrimary !== "sd") {
-            return null;  // SD 未挂载且非主字体：静默，不 fetch 不报错
+          if (shardCache.has(key)) return shardCache.get(key);
+          if (fontStatusInfo && !fontStatusInfo.mounted && !isPrimary) {
+            return null;  // SD 未挂载且非主要库：静默跳过
           }
-          if (fontStatusInfo && fontStatusInfo.missing
-              && fontStatusInfo.missing.includes("medians/" + name + ".json")) {
-            throw new Error("SD 卡缺字体分片 medians/" + name + ".json");
+          const lib = ((fontStatusInfo && fontStatusInfo.libraries) || [])
+            .find((l) => l.path === libPath);
+          if (lib && (lib.missing || []).includes("medians/" + name + ".json")) {
+            throw new Error("缺分片 medians/" + name + ".json");
           }
-          // SD 只是次要库时静默加载，不弹横幅（也没卡/忙时不报错）
-          if (fontPrimary === "sd") {
-            setFontStatus("正在从 SD 卡加载笔画分片 medians/" + name + ".json…");
-          }
-          const t0 = Date.now();
+          if (isPrimary) setFontStatus("加载笔画分片 medians/" + name + ".json…");
           const res = await fetchWithTimeout(
-            "/fontdata/medians/" + name + ".json", 60000);
-          if (!res.ok) {
-            throw new Error("medians/" + name + ".json HTTP " + res.status
-              + "（SD 卡缺此分片或 SD 忙）");
-          }
+            fontLibUrl(libPath, "medians/" + name + ".json"), 60000);
+          if (!res.ok) throw new Error("medians/" + name + ".json HTTP " + res.status);
           const data = await res.json();
           if (!data || typeof data !== "object" || Array.isArray(data)) {
             throw new Error("medians/" + name + ".json 格式不对");
           }
-          shardCache.set(name, data);
-          log("ok", "笔画分片 medians/" + name + ".json 加载完成（"
-            + Object.keys(data).length + " 字，耗时 "
-            + ((Date.now() - t0) / 1000).toFixed(1) + " 秒）");
-          if (fontPrimary === "sd") setFontStatus(null);
+          shardCache.set(key, data);
+          if (isPrimary) setFontStatus(null);
           return data;
         }).catch((err) => {
-          // SD 为次要库时失败只记日志：主字体照常书写，
-          // 没卡/卡忙/缺分片都不该弹「笔画加载失败」横幅；
-          // 返回 null 使该字记为可重试（false），插卡后能恢复
-          if (fontPrimary !== "sd") {
-            log("warn", "SD 次要字体分片加载失败（不影响主字体）：" + err.message);
+          // 次要库失败只记日志不弹横幅；主要库失败弹重试
+          if (!isPrimary) {
+            log("warn", fontLibName("sd:" + libPath) + " 分片失败："
+              + err.message);
             return null;
           }
-          log("err", "笔画分片加载失败：" + err.message
-            + "，请把仓库 fontdata 文件夹整体拷到 SD 卡根目录后点「重试」");
-          setFontStatus("笔画数据加载失败：" + err.message, true, true);
+          log("err", "笔画分片加载失败：" + err.message);
+          setFontStatus("笔画加载失败：" + err.message, true, true);
           return null;
-        }).finally(() => shardPending.delete(name));
+        }).finally(() => shardPending.delete(key));
         shardQueue = task.catch(() => null);
-        shardPending.set(name, task);
+        shardPending.set(key, task);
         return task;
       }
-
 
       // 单个字体源查字：返回 medians / null（该源无此字）/ false（源加载失败）
       async function lookupInSource(src, ch, isLatin, code) {
@@ -4767,21 +4910,20 @@
           if (isLatin) return builtinMedians(ch);
           return map.get(ch) || null;
         }
-        if (src === "sd") {
-          // SD 未挂载时次要库静默跳过：返回 null（当作无此字），
-          // 不要去 fetch 分片报 404 弹「笔画加载失败」——主字体
-          // 是 Flash 时 SD 只是兜底，没卡不该报错。先等状态
-          // 检测完成再判断，避免检测未回时盲目请求。
+        const libPath = fontLibPath(src);
+        if (libPath) {
+          // SD 未挂载时次要库静默跳过（当无此字），不 fetch 报错；
+          // 先等检测完成再判断
           const info = await checkFontLibrary();
-          if (info && !info.mounted && fontPrimary !== "sd") return null;
+          if (info && !info.mounted && src !== fontPrimary) return null;
           if (isLatin) {
-            const ok = await loadLatin();
-            if (!ok) return false;
-            return builtinMedians(ch);
+            const glyphs = await loadLatin(libPath);
+            if (!glyphs) return false;
+            return latinMediansFrom(glyphs, ch);
           }
           const shardName = (code >> 12).toString(16);
           if (!/^[2-9]$/.test(shardName)) return null;
-          const data = await loadShard(shardName);
+          const data = await loadShard(libPath, shardName);
           if (!data) return false;
           return Array.isArray(data[ch]) ? data[ch] : null;
         }
@@ -4833,7 +4975,7 @@
         if (key === lastMissingSummaryKey) return;
         lastMissingSummaryKey = key;
         if (missing.length) {
-          log("warn", "以下字符暂无笔画数据，预览以占位框显示、生成 G-code 时按原占位留空（不错位）："
+          log("warn", "无笔画数据，留空占位："
             + missing.join(" "));
         }
       }
@@ -5609,7 +5751,7 @@
               });
               runStart = -1;
               if (lines.length >= 20000) {
-                log("warn", "图片扫描线段超过 20000 条上限，已截断（可调大线距）");
+                log("warn", "扫描线超 20000 条，已截断，调大线距");
                 return lines;
               }
             }
@@ -5654,7 +5796,7 @@
           }
         }
         if (segs.length > 20000) {
-          log("warn", "图片描边线段超过 20000 条上限，已截断（可调大线距或减小阈值）");
+          log("warn", "描边超 20000 条，已截断，调大线距");
           return segs.slice(0, 20000);
         }
         return segs;
@@ -5682,7 +5824,7 @@
                 drawPreview();
               }, 300);
             } else {
-              log("err", "预览区尺寸异常（宽高为 0），纸面无法显示；请刷新页面或旋转屏幕后重试");
+              log("err", "预览区异常，刷新页面");
               setFontStatus("预览区尺寸异常，请刷新页面重试", true);
             }
           }
@@ -5756,8 +5898,28 @@
           } else if (medians === undefined) loading += 1;
         }
         const statText = () => loading && !isComposing
-          ? "笔画数据加载中…"
+          ? "笔画加载中…"
           : writtenChars + " 字 · " + strokeCount + " 笔";
+        // 预计时长：落笔路程/书写速度 + 空走估算 + 每笔抬落约 0.35 秒
+        let drawMm = 0;
+        for (const p of layout.placements) {
+          const medians = strokeCache.get(p.ch);
+          if (!medians) continue;
+          const k = (p.fontMm || layout.fontMm) / 1024;
+          for (const stroke of medians) {
+            for (let i = 1; i < stroke.length; i++) {
+              drawMm += Math.hypot(stroke[i][0] - stroke[i-1][0],
+                stroke[i][1] - stroke[i-1][1]) * k;
+            }
+          }
+          if (p.bold) drawMm *= 1; // 双线近似已含在笔数抬落里，不另算
+        }
+        const estSec = drawMm / 1200 * 60
+          + strokeCount * (layout.fontMm * 0.8) / 3000 * 60
+          + strokeCount * 0.35;
+        $("statEst").textContent = !writtenChars ? "—"
+          : estSec < 90 ? "约 " + Math.max(1, Math.round(estSec)) + " 秒"
+          : "约 " + Math.round(estSec / 60) + " 分钟";
         if (!pagePlacements.length && !pageSegments.length) {
           if (!$("writeText").value && state.currentPage === 0) {
             ctx.fillStyle = "#9aa3b0";
@@ -6038,8 +6200,7 @@
         const originalText = btn.textContent;
         for (const b of busyBtns) b.disabled = true;
         btn.textContent = "正在生成…";
-        log("info", "已点击" + (scopePage ? "「下载当前页」" : "「下载整个文档」")
-          + "，正在排版并生成 G-code…");
+        log("info", "生成 G-code…");
         // 本次要写的字：当前页模式只取该页，整文档取全部
         const pickPlacements = (lay) => scopePage
           ? lay.placements.filter((p) => p.page === targetPage)
@@ -6061,7 +6222,7 @@
           for (let attempt = 0; attempt < 3; attempt++) {
             layout = computeLayout();
             if (layout.usableW <= 5 || layout.usableH <= 5) {
-              log("err", "边距过大，版心无可用空间，无法生成 G-code");
+              log("err", "边距过大，版心无空间");
               return;
             }
             allPlacements = pickPlacements(layout);
@@ -6217,11 +6378,11 @@
               : "")
               + "没有可书写的笔画（文字均无笔画数据），未生成 G-code 文件");
             if (skippedUnique.length) {
-              log("warn", "以下字符无笔画数据，已按原占位留空：" + skippedUnique.join(" "));
+              log("warn", "无笔画，留空：" + skippedUnique.join(" "));
             }
             if (failedUnique.length) {
-              log("warn", "其中笔画数据未能就绪、按缺字处理：" + failedUnique.join(" ")
-                + "（笔画分片加载失败，见上方日志）");
+              log("warn", "其中加载失败：" + failedUnique.join(" ")
+                + "");
             }
             return;
           }
@@ -6301,55 +6462,24 @@
             savePath = await downloadGcode(gcode, filename);
           }
           drawPreview(layout);
-          log("ok", (opts.download === false
-              ? "G-code 已生成："
-              : savePath === "share"
-                ? "G-code 已生成并通过系统分享保存 " + filename + "："
-                : savePath === "open"
-                  ? "G-code 已生成并在新页面打开 " + filename
-                    + "（请在新页面长按保存）："
-                  : savePath === "cancelled"
-                    ? "G-code 已生成（本次未保存，可点查看区「下载 / 保存」重试）"
-                      + filename + "："
-                    : "G-code 已生成并触发下载 " + filename + "：")
-            + (scopePage
-              ? "第 " + (targetPage + 1) + " 页 / 共 " + contentPages + " 页，"
-              : "共 " + contentPages + " 页，")
-            + writtenChars + " 字，"
-            + strokeCount + " 笔，共 " + lines.length + " 行");
+          log("ok", "G-code " + filename + "：" + contentPages + " 页，"
+            + writtenChars + " 字，" + strokeCount + " 笔");
           if (state.fit.enabled && layout.fitScale < 0.999) {
-            log("info", "整页适配生效：G-code 坐标按缩放 "
-              + Math.round(layout.fitScale * 100)
-              + "% 后的字号/行距生成，与预览一致");
+            log("info", "整页适配缩放 " + Math.round(layout.fitScale * 100) + "%");
           }
-          log("info", "预估书写范围：X 最大 " + f(maxX) + " mm，Y 最大 " + f(maxY)
-            + " mm（X " + f(minX) + "–" + f(maxX) + "，Y " + f(minY) + "–"
-            + f(maxY) + "，原点为纸面左下角）");
-          log("info", "英文字体：Hershey Simplex 单线字体（公开领域），"
-            + "字母/数字/ASCII 标点按比例宽排版、与汉字等高同基线");
-          if (allSegments.length
-            || allPlacements.some((p) => p.bold)) {
-            log("info", "文档格式已写入 G-code：加粗以双线偏移书写"
-              + (allSegments.length
-                ? "，下划线 " + allSegments.length + " 段" : ""));
-          }
-          log("info", "每笔落笔后已重复起点坐标：外部查看器若只记录 G1 点列，"
-            + "也不会丢掉每笔第一段（-、7、a、t、l、b 等单段笔画完整显示）");
           if (skippedUnique.length) {
-            log("warn", "以下字符无笔画数据，已跳过占位：" + skippedUnique.join(" "));
+            log("warn", "无笔画，留空：" + skippedUnique.join(" "));
           }
           if (failedUnique.length) {
-            log("warn", "其中笔画数据未能就绪、按缺字处理：" + failedUnique.join(" ")
-              + "（笔画分片加载失败，见上方日志）");
+            log("warn", "其中加载失败：" + failedUnique.join(" ")
+              + "");
           }
           if (!scopePage && contentPages > 1) {
-            log("info", "共 " + contentPages + " 页：页与页之间已插入 M0 暂停"
-              + "并抬笔回原点，书写时换好下一张纸后点「继续」写下一页");
+            log("info", contentPages + " 页，页间暂停换纸");
           }
           return gcode;
         } catch (err) {
-          log("err", "生成 G-code 失败：" + (err && err.message ? err.message : err)
-            + "，未下载文件；请刷新页面后重试");
+          log("err", "生成失败：" + (err && err.message ? err.message : err));
           return undefined;
         } finally {
           for (const b of busyBtns) b.disabled = false;
@@ -6380,7 +6510,7 @@
       $("btnRedownload").addEventListener("click", () => {
         const text = $("gcodeText").value;
         if (!text) {
-          log("warn", "查看区暂无 G-code，请先点「下载当前页」或「下载整个文档」生成");
+          log("warn", "暂无 G-code，先生成");
           return;
         }
         // 按查看区这份内容生成时的文件名保存（当前页/整文档不混）；
@@ -6390,7 +6520,7 @@
         const originalText = btn.textContent;
         btn.disabled = true;
         btn.textContent = "保存中…";
-        log("info", "已点击「下载 / 保存」，正在保存 " + state.viewerGcodeFilename + "…");
+        log("info", "保存 " + state.viewerGcodeFilename + "…");
         Promise.resolve(downloadGcode(text, state.viewerGcodeFilename))
           .catch((err) => log("err", "保存失败："
             + (err && err.message ? err.message : err)
@@ -6533,6 +6663,7 @@
           state.docBase = null;
         }
         prevEditorText = editorEl.value;
+        if (typeof renderImgList === "function") renderImgList();
         state.selRange = null;
         cursorIndex = Array.from(editorEl.value).length;
         state.currentPage = 0; // 导入后先看第一页
@@ -6786,7 +6917,7 @@
                 { type: file.type });
             } catch (e) { /* 保持原文件，下方按 ext 继续 */ }
           } else {
-            log("err", "不支持的文件类型：" + file.name + "（仅支持 .txt / .doc / .docx / .pdf / 图片）");
+            log("err", "不支持：" + file.name);
             return;
           }
         }
@@ -6802,14 +6933,14 @@
         Backend.parseDocument(file).then((result) => {
           if (result && result.ok && typeof result.text === "string") {
             if (!result.text.trim()) {
-              log("warn", "文档中未提取到文字，纸面内容未改动");
+              log("warn", "文档无文字，未改动");
               return;
             }
             // 先自动匹配文档的纸张/边距/正文字号/字间距/行距，
             // 再按文档每字实际格式填入重新分页
             const matched = applyDocLayout(result.layout);
             if (!matched && (ext === "doc" || ext === "docx")) {
-              log("warn", "未能从文档读取页面设置，已保持当前纸张/边距/字号设置");
+              log("warn", "未读到文档页面设置，保持当前");
             }
             // 带分页符（含 Word 保存的原分页位置）的文档默认开启
             // 按原页适配：每原页等比缩放装进一页纸，不因排版度量
@@ -6890,12 +7021,12 @@
           + "application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*";
       }
       fileInput.addEventListener("click", () => {
-        log("info", "正在打开文件选择…（支持 .txt / .doc / .docx / .pdf）");
+        log("info", "选择文件…");
       });
       fileInput.addEventListener("change", () => {
         const file = fileInput.files && fileInput.files[0];
         if (file) acceptFile(file);
-        else log("warn", "未选择文件（或文件选择被取消）");
+        else log("warn", "未选择文件");
         fileInput.value = "";
       });
       ["dragenter", "dragover"].forEach((ev) =>
@@ -6945,7 +7076,7 @@
         // 生成/下载按钮的 finally 会把 btnStart 重新启用，
         // 直连书写途中点过下载就可能绕过 disabled 重入
         if (Backend._streamActive) {
-          log("warn", "直连书写已在进行中，未重复开始");
+          log("warn", "直连书写进行中");
           return;
         }
         // 开始书写始终按整个文档：先按当前纸面文字与排版重新生成
@@ -6963,29 +7094,13 @@
           // $SD/Run）；未挂载弹窗询问是否改用直连逐行发送
           // （不流式、不可脱机）；固件不可达则维持原兜底。
           let sdMounted = null;
-          try {
-            const res = await fetchWithTimeout("/fontdata/status", 10000);
-            if (res.ok) {
-              const info = await res.json();
-              sdMounted = !!info.mounted;
-              // 同步字体库缓存：卡是刚插/刚拔的，后续查字
-              // 按最新挂载状态走（保留已算好的 missing 列表）
-              if (fontStatusInfo && fontStatusInfo.missing
-                  && !!fontStatusInfo.mounted === sdMounted) {
-                info.missing = fontStatusInfo.missing;
-              }
-              fontStatusInfo = info;
-            }
-          } catch (e) { /* 固件不可达，sdMounted 保持 null */ }
+          const sdInfo = await checkFontLibrary(true).catch(() => null);
+          if (sdInfo) sdMounted = !!sdInfo.mounted;
           let result;
           if (sdMounted === false) {
-            const go = window.confirm(
-              "未检测到 SD 卡（未挂载）。\n\n"
-              + "是否采用不流式书写？即网页直连逐行发送 G-code 给写字机。\n"
-              + "注意：不可脱机，书写期间不能关网页、不能断 WiFi，否则会中断。\n\n"
-              + "点「确定」开始直连书写，点「取消」不开始。");
+            const go = window.confirm("未检测到 SD 卡。\n直连逐行书写？不可脱机，不能关网页/断 WiFi。");
             if (!go) {
-              log("warn", "已取消：未开始书写（SD 卡未挂载，也未采用直连）");
+              log("warn", "已取消，未开始");
               return;
             }
             btn.textContent = "直连书写中…";
@@ -7000,7 +7115,7 @@
               // （含 WS 未连接这类根本没开始写的情况）
               showGcodeViewer(gcode, "直连书写中断，本地保存兜底", "writing.gcode");
               await downloadGcode(gcode, "writing.gcode");
-              log("warn", "writing.gcode 已生成：保存后可手动拷入 SD 卡运行，查看区也可复制全文");
+              log("warn", "writing.gcode 已保存，可拷入 SD 运行");
             }
             return;
           }
@@ -7011,23 +7126,26 @@
           } else {
             showGcodeViewer(gcode, "上传/启动失败，本地保存兜底", "writing.gcode");
             await downloadGcode(gcode, "writing.gcode");
-            log("warn", "writing.gcode 已生成：按上方提示保存后可手动拷入 SD 卡运行，查看区也可复制全文");
+            log("warn", "writing.gcode 已保存，可拷入 SD 运行");
           }
         } finally {
           btn.disabled = false;
           btn.textContent = originalText;
         }
       });
-      $("btnPause").addEventListener("click", async () => {
-        log("info", "暂停书写");
+      const doPause = async () => {
         const r = await Backend.pause();
         if (r.ok) setMachineStatus("暂停");
-      });
-      $("btnResume").addEventListener("click", async () => {
-        log("info", "继续书写");
+      };
+      const doResume = async () => {
         const r = await Backend.resume();
         if (r.ok) setMachineStatus("书写中");
-      });
+      };
+      $("btnPause").addEventListener("click", doPause);
+      $("btnResume").addEventListener("click", doResume);
+      $("btnTaskPause").addEventListener("click", doPause);
+      $("btnTaskResume").addEventListener("click", doResume);
+      $("btnTaskStop").addEventListener("click", () => Backend.stopJob());
 
       /* ---------------- 手动控制 ---------------- */
       $("btnHome").addEventListener("click", () => {
@@ -7059,7 +7177,7 @@
           $("penText").textContent = "笔状态：已落下";
         }
       });
-      $("btnStop").addEventListener("click", () => { log("err", "急停"); Backend.abortStream(); Backend.emergencyStop(); });
+      $("btnStop").addEventListener("click", () => { Backend.abortStream(); Backend.emergencyStop(); });
 
 
       /* ---------------- SD 卡 G-code 文件管理 ---------------- */
@@ -7078,24 +7196,24 @@
         if (!r.ok) {
           listEl.innerHTML = '<div class="sd-empty">读取失败（' + r.reason
             + '）：未连接到固件（演示环境无此接口）或 SD 卡异常</div>';
-          log("warn", "SD 卡文件列表读取失败：" + r.reason);
+          log("warn", "SD 列表失败：" + r.reason);
           return;
         }
         const data = r.data;
         if (!data.mounted) {
           listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，请插卡后刷新。</div>';
-          log("warn", "SD 卡未挂载，无法列出文件");
+          log("warn", "SD 未挂载");
           return;
         }
         if (data.busy) {
           listEl.innerHTML = '<div class="sd-empty">SD 卡忙（书写进行中），结束后刷新。</div>';
-          log("warn", "SD 卡忙，文件列表暂时不可用");
+          log("warn", "SD 忙，稍后刷新");
           return;
         }
         const files = data.files || [];
         if (!files.length) {
           listEl.innerHTML = '<div class="sd-empty">SD 卡根目录没有 .gcode / .nc 文件。</div>';
-          log("info", "SD 卡根目录没有 .gcode / .nc 文件");
+          log("info", "SD 无 G-code 文件");
           return;
         }
         listEl.innerHTML = "";
@@ -7119,7 +7237,7 @@
             row.appendChild(b);
           };
           mkBtn("查看", async () => {
-            log("info", "正在读取 SD 卡文件 /" + f.name + " …");
+            log("info", "读取 /" + f.name + " …");
             const v = await Backend.viewSdGcode(f.name);
             if (!v.ok) {
               log("err", "查看 /" + f.name + " 失败：" + v.reason);
@@ -7154,7 +7272,7 @@
                 + " 吗？删除后无法恢复。")) return;
             const d = await Backend.deleteSdGcode(f.name);
             if (d.ok) {
-              log("ok", "已删除 SD 卡文件 /" + f.name);
+              log("ok", "已删除 /" + f.name);
               refreshSdFileList();
             } else {
               log("err", "删除 /" + f.name + " 失败：" + d.reason);
@@ -7162,19 +7280,257 @@
           }, true);
           listEl.appendChild(row);
         }
-        log("ok", "SD 卡文件列表已更新：共 " + files.length + " 个 G-code 文件");
+        log("ok", "SD 文件 " + files.length + " 个");
       }
       $("btnSdRefresh").addEventListener("click", refreshSdFileList);
       $("btnSdViewerClose").addEventListener("click", () => {
         $("sdViewer").hidden = true;
       });
 
+      /* ---------------- 图片解析区 ---------------- */
+      // 与文档图片同一管线：正文 \uFFFC 占位 + state.docImages，
+      // 预览缩略图、生成时按描绘方式/阈值/线距描绘
+      function imgPlaceholderIndex(ord) {
+        const chars = Array.from(editorEl.value);
+        let n = -1;
+        for (let i = 0; i < chars.length; i++) {
+          if (chars[i] === "\uFFFC" && ++n === ord) return i;
+        }
+        return -1;
+      }
+      function imgRunAt(idx) {
+        return state.styleRuns.find((r) => idx >= r.start && idx < r.end) || null;
+      }
+      function renderImgList() {
+        const list = $("imgList");
+        if (!list) return;
+        list.innerHTML = "";
+        state.docImages.forEach((im, ord) => {
+          const row = document.createElement("div");
+          row.className = "img-row";
+          const name = document.createElement("span");
+          name.className = "img-name";
+          name.textContent = im.name || ("图片 " + (ord + 1));
+          row.appendChild(name);
+          const mkNum = (val, title, onChange) => {
+            const inp = document.createElement("input");
+            inp.type = "number"; inp.min = "5"; inp.max = "290"; inp.step = "1";
+            inp.value = Math.round(val); inp.title = title;
+            inp.setAttribute("aria-label", title);
+            inp.addEventListener("change", () => {
+              const v = parseFloat(inp.value);
+              if (Number.isFinite(v)) onChange(Math.min(290, Math.max(5, v)));
+            });
+            return inp;
+          };
+          const applySize = () => {
+            const idx = imgPlaceholderIndex(ord);
+            const run = idx >= 0 ? imgRunAt(idx) : null;
+            if (run) {
+              run.fontSizePt = im.hMm / 0.3528;
+              run.widthScale = im.wMm / im.hMm;
+              delete run.fontScale;
+            }
+            updatePreview();
+          };
+          row.appendChild(mkNum(im.wMm, "宽 mm", (v) => { im.wMm = v; applySize(); }));
+          const x = document.createElement("span"); x.textContent = "×";
+          row.appendChild(x);
+          row.appendChild(mkNum(im.hMm, "高 mm", (v) => { im.hMm = v; applySize(); }));
+          const mkBtn = (label, fn) => {
+            const b = document.createElement("button");
+            b.type = "button"; b.className = "btn"; b.textContent = label;
+            b.addEventListener("click", fn);
+            row.appendChild(b);
+          };
+          const swap = (other) => {
+            if (other < 0 || other >= state.docImages.length) return;
+            const a = state.docImages[ord], b = state.docImages[other];
+            state.docImages[ord] = b; state.docImages[other] = a;
+            // 占位符相同，交换尺寸样式即交换位置
+            const ra = imgRunAt(imgPlaceholderIndex(ord));
+            const rb = imgRunAt(imgPlaceholderIndex(other));
+            if (ra && rb) {
+              [ra.fontSizePt, rb.fontSizePt] = [rb.fontSizePt, ra.fontSizePt];
+              [ra.widthScale, rb.widthScale] = [rb.widthScale, ra.widthScale];
+            }
+            renderImgList(); updatePreview();
+          };
+          mkBtn("↑", () => swap(ord - 1));
+          mkBtn("↓", () => swap(ord + 1));
+          mkBtn("删除", () => {
+            const idx = imgPlaceholderIndex(ord);
+            if (idx < 0) return;
+            const chars = Array.from(editorEl.value);
+            const oldText = editorEl.value;
+            chars.splice(idx, 1);
+            editorEl.value = chars.join("");
+            adjustStyleRunsForEdit(oldText, editorEl.value);
+            prevEditorText = editorEl.value;
+            state.docImages.splice(ord, 1);
+            renderImgList(); updatePreview();
+            log("info", "已删除图片 " + (ord + 1));
+          });
+          list.appendChild(row);
+        });
+      }
+      async function insertImageFile(file) {
+        if (!file) return;
+        if (state.docImages.length >= 10) {
+          log("warn", "图片已达上限 10 张");
+          return;
+        }
+        try {
+          const ext = (file.name.split(".").pop() || "").toLowerCase();
+          const r = await Backend._readImageFile(file, ext);
+          const im = r.rich.images[0];
+          const url = URL.createObjectURL(new Blob([im.bytes], { type: im.mime }));
+          const img = new Image();
+          img.onload = () => updatePreview();
+          img.onerror = () => log("warn", "图片解码失败：" + file.name);
+          img.src = url;
+          // 追加到文末（新起一行），尺寸样式与文档图片一致
+          const oldText = editorEl.value;
+          const prefix = oldText && !oldText.endsWith("\n") ? "\n" : "";
+          const start = Array.from(oldText + prefix).length;
+          editorEl.value = oldText + prefix + "\uFFFC\n";
+          adjustStyleRunsForEdit(oldText, editorEl.value);
+          state.styleRuns.push({ start, end: start + 1,
+            fontSizePt: im.hMm / 0.3528, widthScale: im.wMm / im.hMm,
+            letterSpacingMm: 0 });
+          mergeStyleRuns();
+          state.docImages.push({ wMm: im.wMm, hMm: im.hMm, url, img,
+            name: file.name });
+          prevEditorText = editorEl.value;
+          renderImgList();
+          updatePreview();
+          log("ok", "已插入图片 " + file.name + "（"
+            + Math.round(im.wMm) + "×" + Math.round(im.hMm) + "mm）");
+        } catch (err) {
+          log("err", "图片解析失败：" + err.message);
+        }
+      }
+      $("imgFileInput").addEventListener("change", (e) => {
+        insertImageFile(e.target.files && e.target.files[0]);
+        e.target.value = "";
+      });
+      ["dragenter", "dragover"].forEach((ev) =>
+        $("imgDropzone").addEventListener(ev, (e) => {
+          e.preventDefault(); $("imgDropzone").classList.add("dragging");
+        }));
+      ["dragleave", "drop"].forEach((ev) =>
+        $("imgDropzone").addEventListener(ev, (e) => {
+          e.preventDefault(); $("imgDropzone").classList.remove("dragging");
+        }));
+      $("imgDropzone").addEventListener("drop", (e) =>
+        insertImageFile(e.dataTransfer.files[0]));
+      ["imgMode", "imgThreshold", "imgLineSpacing"].forEach((id) =>
+        $(id).addEventListener("change", () => { updatePreview(); saveUiSettings(); }));
+
+      /* ---------------- 预设 / 设置记忆 / 模板 ---------------- */
+      const UI_SETTINGS_KEY = "wm-ui-settings";
+      let saveUiTimer = null;
+      function saveUiSettings() {
+        clearTimeout(saveUiTimer);
+        saveUiTimer = setTimeout(() => {
+          try {
+            localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({
+              paper: state.paper, orientation: state.orientation,
+              customW: $("customW").value, customH: $("customH").value,
+              margins: ["marginTop", "marginRight", "marginBottom", "marginLeft"]
+                .map((id) => $(id).value),
+              globalType: state.globalType,
+              imgMode: $("imgMode").value,
+              imgThreshold: $("imgThreshold").value,
+              imgLineSpacing: $("imgLineSpacing").value,
+            }));
+          } catch (e) { /* 忽略 */ }
+        }, 300);
+      }
+      function restoreUiSettings() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(UI_SETTINGS_KEY) || "null");
+          if (!saved) return;
+          if (["A4", "B5", "A5", "custom"].includes(saved.paper)) {
+            state.paper = saved.paper;
+            $("customSize").hidden = saved.paper !== "custom";
+            document.querySelectorAll("#paperSeg button").forEach((b) =>
+              b.setAttribute("aria-pressed", String(b.dataset.paper === saved.paper)));
+          }
+          if (["portrait", "landscape"].includes(saved.orientation)) {
+            state.orientation = saved.orientation;
+            document.querySelectorAll("#orientSeg button").forEach((b) =>
+              b.setAttribute("aria-pressed",
+                String(b.dataset.orient === saved.orientation)));
+          }
+          if (saved.customW) $("customW").value = saved.customW;
+          if (saved.customH) $("customH").value = saved.customH;
+          (saved.margins || []).forEach((v, i) => {
+            const id = ["marginTop", "marginRight", "marginBottom", "marginLeft"][i];
+            if (v != null) $(id).value = v;
+          });
+          if (saved.globalType) Object.assign(state.globalType, saved.globalType);
+          if (saved.imgMode) $("imgMode").value = saved.imgMode;
+          if (saved.imgThreshold) $("imgThreshold").value = saved.imgThreshold;
+          if (saved.imgLineSpacing) $("imgLineSpacing").value = saved.imgLineSpacing;
+          syncTypeSliders();
+        } catch (e) { /* 忽略 */ }
+      }
+      const PAPER_PRESETS = {
+        a4note: { paper: "A4", orientation: "portrait",
+          margins: [20, 18, 20, 18], type: { fontSizePt: 14, letterSpacingMm: 1.5, lineHeight: 1.7 } },
+        a4title: { paper: "A4", orientation: "portrait",
+          margins: [30, 25, 30, 25], type: { fontSizePt: 28, letterSpacingMm: 4, lineHeight: 1.8 } },
+        a5note: { paper: "A5", orientation: "portrait",
+          margins: [15, 14, 15, 14], type: { fontSizePt: 13, letterSpacingMm: 1.5, lineHeight: 1.7 } },
+        landscape: { paper: "A4", orientation: "landscape",
+          margins: [18, 20, 18, 20], type: { fontSizePt: 16, letterSpacingMm: 2, lineHeight: 1.6 } },
+      };
+      $("presetRow").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-preset]");
+        if (!btn) return;
+        const pr = PAPER_PRESETS[btn.dataset.preset];
+        state.paper = pr.paper; state.orientation = pr.orientation;
+        $("customSize").hidden = pr.paper !== "custom";
+        document.querySelectorAll("#paperSeg button").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.paper === pr.paper)));
+        document.querySelectorAll("#orientSeg button").forEach((b) =>
+          b.setAttribute("aria-pressed", String(b.dataset.orient === pr.orientation)));
+        ["marginTop", "marginRight", "marginBottom", "marginLeft"]
+          .forEach((id, i) => { $(id).value = pr.margins[i]; });
+        Object.assign(state.globalType, pr.type);
+        syncTypeSliders();
+        updatePreview();
+        saveUiSettings();
+        log("info", "已应用预设：" + btn.textContent);
+      });
+      const TEXT_TEMPLATES = {
+        title: "标题\n\n正文从这里开始。\n",
+        letter: "亲爱的朋友：\n\n　　见字如面。\n\n　　祝好！\n\n　　　　　　　　　　年　月　日\n",
+        poem: "春晓\n唐·孟浩然\n春眠不觉晓\n处处闻啼鸟\n夜来风雨声\n花落知多少\n",
+        sign: "\n　　　　　　　　　　老老鼠\n　　　　　　　　　　年　月　日\n",
+      };
+      $("btnTplInsert").addEventListener("click", () => {
+        const key = $("tplSelect").value;
+        if (!key) { log("warn", "先选模板"); return; }
+        const oldText = editorEl.value;
+        const prefix = oldText && !oldText.endsWith("\n") ? "\n" : "";
+        editorEl.value = oldText + prefix + TEXT_TEMPLATES[key];
+        adjustStyleRunsForEdit(oldText, editorEl.value);
+        prevEditorText = editorEl.value;
+        updatePreview();
+        scheduleStrokeRefresh();
+        log("ok", "已插入模板");
+      });
+
       /* ---------------- 初始化 ---------------- */
+      restoreUiSettings();
+      renderImgList();
       try {
         updatePreview();
         setZoom(1);
       } catch (err) {
-        log("err", "预览初始化失败：" + err.message + "，请刷新页面重试");
+        log("err", "预览初始化失败：" + err.message);
         setFontStatus("预览初始化失败：" + err.message, true);
       }
       // 手机浏览器地址栏收起/页面恢复/旋转后容器尺寸才定型：
@@ -7184,7 +7540,7 @@
       document.querySelectorAll(".side .section").forEach((sec) => {
         const h = sec.querySelector("h2");
         if (!h) return;
-        if (["h-manual", "h-fontsrc", "h-sdfiles"].includes(h.id)) {
+        if (["h-manual", "h-fontsrc", "h-sdfiles", "h-image"].includes(h.id)) {
           sec.classList.add("folded");
         }
         h.title = "点击折叠/展开";
@@ -7199,43 +7555,85 @@
         setTimeout(() => updatePreview(), 250);
       });
       Backend.connectStatus();
-      log("info", "写字机排版已加载：汉字为标准楷体笔画，英文/数字/ASCII 标点为 Hershey Simplex 单线字体（公开领域，比例宽），中文标点/数学符号为内置单线字形");
-      log("info", "点击中间纸面即可直接打字，拖拽框选文字可只改选中部分的字号/字间距/行距");
-      log("info", "文字写满一页自动分页：预览一次只显示一页，Ctrl+Enter 可手动分页；上传 .doc/.docx 按文档每字字号、加粗、下划线与每段对齐/段距/行距/缩进排版，滑杆为正文值、调整时整体等比缩放；带分页符的文档导入时自动开启整页适配（等比缩放装进原页数不溢出），无分页符可用「适配到一页」");
-      log("info", "字体来源：主要=" + (fontPrimary === "flash" ? "Flash 内置" : "SD 卡") + "，次要=" + fontSecondary + "；预览轨迹即实际书写轨迹");
-      // 字体来源选择：回填、持久化、SD 不可用时置灰提示
+      log("info", "就绪：主要字体 " + fontLibName(fontPrimary)
+        + "，次要 " + fontLibName(fontSecondary));
+      // 字体选择：选项随 SD 检测结果刷新（Flash + 各 SD 库）
+      function refreshFontOptions() {
+        const pri = $("fontPrimary"), sec = $("fontSecondary");
+        if (!pri || !sec) return;
+        const libs = ((fontStatusInfo && fontStatusInfo.libraries) || [])
+          .slice().sort((a, b) => a.path.localeCompare(b.path));
+        const build = (sel, allowNone) => {
+          sel.innerHTML = "";
+          const add = (value, label) => {
+            const o = document.createElement("option");
+            o.value = value; o.textContent = label;
+            sel.appendChild(o);
+          };
+          if (allowNone) add("none", "无");
+          add("flash", "Flash 内置（9574 字）");
+          for (const lib of libs) {
+            add(lib.id, lib.name + (lib.complete ? "" : "（不全）"));
+          }
+          // 已选库这次没检测到：保留选项标注，避免选择被悄悄改掉
+          const cur = allowNone ? fontSecondary : fontPrimary;
+          if (cur !== "flash" && cur !== "none"
+              && !libs.some((l) => l.id === cur)) {
+            add(cur, fontLibName(cur) + "（未检测到）");
+          }
+          sel.value = cur;
+        };
+        build(pri, false);
+        build(sec, true);
+        const hint = $("fontSrcHint");
+        if (hint) {
+          hint.textContent = !fontStatusInfo ? "正在检测 SD 字体库…"
+            : !fontStatusInfo.mounted ? "SD 未挂载，只用 Flash 字体。插卡后点重新检测。"
+            : fontStatusInfo.busy ? "SD 忙，稍后重新检测。"
+            : libs.length ? "SD 字体库 " + libs.length
+                + " 个。更多库放 fonts/字体名/ 后重新检测。"
+              : "SD 上没字体库：把 fontdata/ 拷到根目录，或 fonts/字体名/。";
+        }
+        const sf = $("statFont");
+        if (sf) sf.textContent = fontLibName(fontPrimary)
+          + (fontSecondary !== "none" ? " + " + fontLibName(fontSecondary) : "");
+      }
       (function initFontSourceUI() {
         const pri = $("fontPrimary"), sec = $("fontSecondary");
         if (!pri || !sec) return;
-        pri.value = fontPrimary; sec.value = fontSecondary;
-        const apply = () => {
+        refreshFontOptions();
+        const apply = async () => {
           fontPrimary = pri.value; fontSecondary = sec.value;
           try {
             localStorage.setItem("wm-font-src",
               JSON.stringify({ primary: fontPrimary, secondary: fontSecondary }));
           } catch (e) { /* 忽略 */ }
           strokeCache.clear();
-          log("info", "字体来源：主要=" + (fontPrimary === "flash" ? "Flash 内置" : "SD 卡")
-            + "，次要=" + (fontSecondary === "none" ? "无"
-              : fontSecondary === "flash" ? "Flash 内置" : "SD 卡"));
+          // 主要库是 SD 时先加载其 latin（字宽以它为准）再重排
+          const libPath = fontLibPath(fontPrimary);
+          if (libPath) await loadLatin(libPath);
+          else if (flashFontMap) { /* Flash latin 已在 LATIN_GLYPHS */ }
+          builtinCache.clear();
+          log("info", "字体：主要 " + fontLibName(fontPrimary)
+            + "，次要 " + fontLibName(fontSecondary));
+          refreshFontOptions();
+          updatePreview();
           refreshStrokes().catch(() => {});
         };
         pri.addEventListener("change", apply);
         sec.addEventListener("change", apply);
-        checkFontLibrary().then((info) => {
-          const sdOk = info && info.mounted && !(info.missing && info.missing.length);
-          for (const sel of [pri, sec]) {
-            for (const opt of sel.options) {
-              if (opt.value === "sd" && !sdOk) {
-                opt.textContent = "SD 卡字体库（未检测到）";
-              }
-            }
-          }
-          if (!sdOk) $("fontSrcHint").textContent =
-            "未检测到 SD 卡字体库：当前靠 Flash 内置字体书写；插卡并拷入 fontdata 后刷新页面可选 SD 为主要库。选择保存在浏览器本地。";
+        $("btnFontRefresh").addEventListener("click", async () => {
+          fontStatusInfo = null;
+          await checkFontLibrary(true);
+          refreshFontOptions();
+          refreshStrokes().catch(() => {});
         });
+        checkFontLibrary().then(() => refreshFontOptions());
       })();
-      loadFlashFont();
+      loadFlashFont().then(() => {
+        const libPath = fontLibPath(fontPrimary);
+        if (libPath) return loadLatin(libPath).then(() => updatePreview());
+      });
       refreshStrokes().catch((err) => {
         log("err", "笔画数据加载失败：" + (err && err.message ? err.message : err));
         setFontStatus("笔画数据加载失败，请检查 SD 卡 fontdata 后重试", true, true);
@@ -7243,12 +7641,12 @@
         const chars = uniqueTextChars($("writeText").value);
         const loaded = chars.filter((c) => strokeCache.get(c)).length;
         if (!loaded) {
-          log("err", "笔画数据未能就绪，暂不可生成 G-code（见上方字体库检测/加载日志）");
+          log("err", "笔画未就绪，暂不能生成");
         } else if (loaded < chars.length) {
           log("warn", "笔画数据部分就绪：示例文字 " + loaded + "/" + chars.length
             + " 个字已加载，其余将跳过占位");
         } else {
-          log("ok", "笔画数据就绪：示例文字 " + loaded + " 个字已加载，可生成 G-code");
+          log("ok", "笔画就绪（" + loaded + " 字）");
         }
       });
     </script>

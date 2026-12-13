@@ -354,10 +354,20 @@ namespace WebUI {
         String pathWithGz     = path + ".gz";
 
 #    ifdef ENABLE_SD_CARD
-        // 写字机：/fontdata/*（字体分片）和 /webui/* 直接映射 SD 卡同名路径；
-        // 旧 ESP3D 的 /SD/* 前缀保留兼容（去掉 /SD 后即 SD 卡路径）。
-        if (path.startsWith("/fontdata/") || path.startsWith("/webui/") || path.startsWith("/SD/")) {
+        // 写字机：/fontdata/*、/fonts/<字体名>/*（字体分片）和 /webui/*
+        // 直接映射 SD 卡同名路径；旧 ESP3D 的 /SD/* 前缀保留兼容
+        // （去掉 /SD 后即 SD 卡路径）。path 已 urlDecode，中文/空格
+        // 字体名的 %-编码到这里已还原。
+        if (path.startsWith("/fontdata/") || path.startsWith("/fonts/") || path.startsWith("/webui/") ||
+            path.startsWith("/SD/")) {
             String sdPath = path.startsWith("/SD/") ? path.substring(3) : path;
+            // 防路径穿越：含 ".." 段（如 /fonts/../webui/x）直接 404，
+            // 不碰 SD。只拦独立的 ".." 段，名字里带 .. 的文件不受影响。
+            if (sdPath.indexOf("/../") >= 0 || sdPath.endsWith("/..") || sdPath.indexOf("\\..\\") >= 0 ||
+                sdPath.endsWith("\\..")) {
+                _webserver->send(404, "text/plain", "cannot find " + sdPath + " on SD card (or SD busy)");
+                return;
+            }
             if (send_sd_file(sdPath)) {
                 return;
             }
@@ -1267,12 +1277,64 @@ namespace WebUI {
     }
 
 
+    // 写字机：JSON 字符串转义。字体名可能含中文/空格/引号，
+    // 只转义引号、反斜杠和控制字符，UTF-8 字节原样输出。
+    static String json_escape(const String& s) {
+        String out;
+        out.reserve(s.length() + 8);
+        for (size_t i = 0; i < s.length(); i++) {
+            uint8_t c = (uint8_t)s[i];
+            switch (c) {
+                case '"':
+                    out += "\\\"";
+                    break;
+                case '\\':
+                    out += "\\\\";
+                    break;
+                case '\b':
+                    out += "\\b";
+                    break;
+                case '\f':
+                    out += "\\f";
+                    break;
+                case '\n':
+                    out += "\\n";
+                    break;
+                case '\r':
+                    out += "\\r";
+                    break;
+                case '\t':
+                    out += "\\t";
+                    break;
+                default:
+                    if (c < 0x20) {
+                        char buf[7];
+                        snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out += (char)c;
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
+
     // 写字机：SD 卡字体库状态。网页启动时先查这个接口，缺哪个
     // 分片就明确报缺哪个。返回 JSON：
     // {"mounted":true,"busy":false,
     //  "latin":{"exists":true,"size":123},
-    //  "medians":{"2":{"exists":true,"size":123},...,"9":{...}}}
-    // SD 忙（书写中）时 busy=true 且不逐个查文件，免得抢 SD。
+    //  "medians":{"2":{"exists":true,"size":123},...,"9":{...}},
+    //  "libraries":[{"id":"sd:/fontdata","name":"SD·fontdata",
+    //    "path":"/fontdata","complete":true,"missing":[]},
+    //   {"id":"sd:/fonts/楷体","name":"SD·楷体","path":"/fonts/楷体",
+    //    "complete":false,"missing":["medians/3.json"]}]}
+    // libraries：/fontdata 本身是一个库（不存在就不列，latin/medians
+    // 照常返回）；/fonts/<字体名>/ 每个子目录是一个库（上限 16 个，
+    // 跳过隐藏目录和非目录项）。每库应含 latin.json + medians/2~9.json，
+    // complete=9 个文件都存在且非空，missing 列缺失的相对路径。
+    // SD 忙（书写中）/未挂载时 busy 或 error 照旧，libraries 为空数组，
+    // 且不逐个查文件，免得抢 SD。
 
     void Web_Server::handle_fontdata_status() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
@@ -1309,6 +1371,46 @@ namespace WebUI {
             out += "}";
             return out;
         };
+        // 单个分片是否可用：存在、是文件且非空（空文件按缺失算）。
+        auto fileOk = [](const String& path) {
+            File f  = SD.open(path, FILE_READ);
+            bool ok = f && !f.isDirectory() && f.size() > 0;
+            if (f) {
+                f.close();
+            }
+            return ok;
+        };
+        auto isDir = [](const String& path) {
+            File d  = SD.open(path);
+            bool ok = d && d.isDirectory();
+            if (d) {
+                d.close();
+            }
+            return ok;
+        };
+        // 一个字体库的 JSON：path 下应有 latin.json + medians/2~9.json。
+        auto libraryJson = [&fileOk](const String& id, const String& name, const String& path) {
+            String missing;
+            bool   firstMissing = true;
+            auto   check        = [&](const String& rel) {
+                if (!fileOk(path + "/" + rel)) {
+                    if (!firstMissing) {
+                        missing += ",";
+                    }
+                    firstMissing = false;
+                    missing += "\"" + rel + "\"";  // rel 是固定名，无需转义
+                }
+            };
+            check("latin.json");
+            for (char n = '2'; n <= '9'; n++) {
+                check(String("medians/") + n + ".json");
+            }
+            String out = "{\"id\":\"" + json_escape(id) + "\",\"name\":\"" + json_escape(name) + "\",\"path\":\"" +
+                         json_escape(path) + "\",\"complete\":";
+            out += firstMissing ? "true" : "false";
+            out += ",\"missing\":[" + missing + "]}";
+            return out;
+        };
         if (claimed) {
             json += ",\"latin\":";
             json += fileJson("/fontdata/latin.json");
@@ -1322,8 +1424,61 @@ namespace WebUI {
                 json += "\":";
                 json += fileJson(String("/fontdata/medians/") + n + ".json");
             }
-            json += "}";
+            json += "},\"libraries\":[";
+            bool firstLib   = true;
+            auto addLibrary = [&](const String& id, const String& name, const String& path) {
+                if (!firstLib) {
+                    json += ",";
+                }
+                firstLib = false;
+                json += libraryJson(id, name, path);
+            };
+            // /fontdata 本身是一个库，不存在（或不是目录）就不列。
+            if (isDir("/fontdata")) {
+                addLibrary("sd:/fontdata", "SD·fontdata", "/fontdata");
+            }
+            // /fonts/<字体名>/ 每个子目录是一个库，上限 16 个。
+            // 先收集名字、关掉目录迭代再逐个查分片，免得迭代中
+            // 打开子目录里的文件干扰 openNextFile。
+            String fontNames[16];
+            int    fontCount = 0;
+            File   fontsDir  = SD.open("/fonts");
+            if (fontsDir && fontsDir.isDirectory()) {
+                File entry = fontsDir.openNextFile();
+                while (entry && fontCount < 16) {
+                    if (entry.isDirectory()) {
+                        String name = entry.name();
+                        while (name.length() > 1 && name.endsWith("/")) {
+                            name = name.substring(0, name.length() - 1);
+                        }
+                        int pos = name.lastIndexOf('/');
+                        if (pos >= 0) {
+                            name = name.substring(pos + 1);
+                        }
+                        // 跳过隐藏目录（. 开头，含 . 和 ..）。
+                        if (name.length() > 0 && name[0] != '.') {
+                            fontNames[fontCount++] = name;
+                        }
+                    }
+                    entry.close();
+                    entry = fontsDir.openNextFile();
+                    COMMANDS::wait(1);
+                }
+                if (entry) {
+                    entry.close();  // 满 16 个时多打开的那个
+                }
+            }
+            if (fontsDir) {
+                fontsDir.close();
+            }
+            for (int i = 0; i < fontCount; i++) {
+                addLibrary("sd:/fonts/" + fontNames[i], "SD·" + fontNames[i], "/fonts/" + fontNames[i]);
+                COMMANDS::wait(1);  // 每库查 9 个文件，让出 CPU 喂狗
+            }
+            json += "]";
             set_sd_state(SDState::Idle);
+        } else {
+            json += ",\"libraries\":[]";
         }
         json += "}";
         _webserver->sendHeader("Cache-Control", "no-cache");
