@@ -19,12 +19,14 @@ Part of Grbl_ESP32
 - SD 卡 SPI：SCK16 MISO15 MOSI21 CS22，1MHz
 - 无限位开关：回零/硬限位/软限位全关，手动定位后写。
 - FluidNC 的 user_outputs digital0..5（GPIO14/13/4/19/18/5
-  启动全置高）用途不明，本固件未实现，未动这些引脚。
+  启动全置高）用途不明，本固件已照做（见下方 USER_DIGITAL/
+  USER_EXTRA_OUTPUT 定义，System 初始化时全置高，reset 后
+  恢复全高）。
 
 WiFi：AP 或 STA 二选一（Radio/Mode 设置），首次上电默认
 AP 热点 GRBL_ESP，密码 12345678，IP 192.168.0.1。
-网页在 Flash SPIFFS，字体分片在 SD 卡，详见
-webui/INTEGRATION.md。
+网页和内置字体（font.bin.gz）在 Flash SPIFFS，SD 卡作
+次要字体/G-code 存储，详见 webui/INTEGRATION.md。
 
 Grbl_ESP32 is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by

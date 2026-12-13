@@ -294,9 +294,26 @@ void system_exec_control_pin(ControlPins pins) {
 }
 
 void sys_digital_all_off() {
+    // mc_reset() 调用本函数。定义了 USER_OUTPUTS_START_HIGH 的机器
+    // （写字机：6 个 user_outputs 可能给驱动/外设供电或使能，启动
+    // 全置高），reset 时不能把前 4 个拉低又不恢复，否则软复位/
+    // 报警后驱动可能断电、且与后 2 个 extra 引脚行为不一致。
+    // 这类机器 reset 后恢复启动电平（全高）；其他机器保持全低。
+#ifdef USER_OUTPUTS_START_HIGH
+    for (uint8_t io_num = 0; io_num < MaxUserDigitalPin; io_num++) {
+        myDigitalOutputs[io_num]->set_level(HIGH);
+    }
+#    ifdef USER_EXTRA_OUTPUT_PIN_0
+    digitalWrite(USER_EXTRA_OUTPUT_PIN_0, HIGH);
+#    endif
+#    ifdef USER_EXTRA_OUTPUT_PIN_1
+    digitalWrite(USER_EXTRA_OUTPUT_PIN_1, HIGH);
+#    endif
+#else
     for (uint8_t io_num = 0; io_num < MaxUserDigitalPin; io_num++) {
         myDigitalOutputs[io_num]->set_level(LOW);
     }
+#endif
 }
 
 // io_num is the virtual digital pin#

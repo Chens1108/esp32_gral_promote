@@ -56,6 +56,11 @@ extern WebUI::AuthenticationLevel SD_auth_level;
 
 //bool sd_mount();
 SDState  get_sd_state(bool refresh);
+// 原子地把 SD 从 Idle 占用为 busy 状态（已挂载且无挂载/卸载进行中
+// 才成功）。网页任务和主任务会并发碰 SD，先 get_sd_state 查 Idle
+// 再 set_sd_state 占用的两步写法中间会被另一任务插队，必须用这个。
+// 成功后由占用方负责 set_sd_state(SDState::Idle) 释放。
+bool     sd_try_claim(SDState busy);
 const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
 SDState  set_sd_state(SDState state);
 void     listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client);

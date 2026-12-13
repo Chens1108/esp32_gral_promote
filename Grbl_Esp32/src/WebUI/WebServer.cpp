@@ -258,12 +258,19 @@ namespace WebUI {
         if (get_sd_state(true) != SDState::Idle) {
             return false;  // SD 忙或没卡：不抢，免得打断书写任务
         }
+        // 原子占用后再碰文件：查 Idle 与占用之间主任务可能刚开始
+        // 书写（$SD/Run），旧写法会把 BusyPrinting 踩成 BusyUploading
+        // 并与书写并发读卡。
+        if (!sd_try_claim(SDState::BusyUploading)) {
+            return false;
+        }
         String realPath    = path;
         bool   gzipped     = false;
         if (SD.exists(path + ".gz")) {
             realPath = path + ".gz";
             gzipped  = true;
         } else if (!SD.exists(path)) {
+            set_sd_state(SDState::Idle);
             return false;
         }
         File file = SD.open(realPath, FILE_READ);
@@ -271,9 +278,9 @@ namespace WebUI {
             if (file) {
                 file.close();
             }
+            set_sd_state(SDState::Idle);
             return false;
         }
-        set_sd_state(SDState::BusyUploading);
         _webserver->setContentLength(file.size());
         if (gzipped) {
             _webserver->sendHeader("Content-Encoding", "gzip");
@@ -1274,7 +1281,10 @@ namespace WebUI {
         }
         SDState state   = get_sd_state(true);
         bool    mounted = state != SDState::NotPresent;
-        bool    busy    = mounted && state != SDState::Idle;
+        // 先原子占用再组 JSON，占用失败（刚被书写/上传抢走）按忙报，
+        // 不能查完 Idle 就直接读文件。
+        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
+        bool    busy    = mounted && !claimed;
         String  json    = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
@@ -1299,8 +1309,7 @@ namespace WebUI {
             out += "}";
             return out;
         };
-        if (mounted && !busy) {
-            set_sd_state(SDState::BusyParsing);
+        if (claimed) {
             json += ",\"latin\":";
             json += fileJson("/fontdata/latin.json");
             json += ",\"medians\":{";
@@ -1328,8 +1337,13 @@ namespace WebUI {
             return false;
         }
         if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 ||
-            name.indexOf("..") >= 0) {
-            return false;
+            name.indexOf("..") >= 0 || name.indexOf('"') >= 0) {
+            return false;  // 引号会破坏 list 接口拼的 JSON
+        }
+        for (size_t i = 0; i < name.length(); i++) {
+            if ((uint8_t)name[i] < 0x20) {
+                return false;
+            }
         }
         String lower = name;
         lower.toLowerCase();
@@ -1345,14 +1359,14 @@ namespace WebUI {
         }
         SDState state   = get_sd_state(true);
         bool    mounted = state != SDState::NotPresent;
-        bool    busy    = mounted && state != SDState::Idle;
+        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
+        bool    busy    = mounted && !claimed;
         String  json    = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
         json += ",\"files\":[";
-        if (mounted && !busy) {
-            set_sd_state(SDState::BusyParsing);
+        if (claimed) {
             File dir = SD.open("/");
             if (dir && dir.isDirectory()) {
                 bool first = true;
@@ -1404,12 +1418,13 @@ namespace WebUI {
             _webserver->send(400, "text/plain", "bad file name");
             return;
         }
-        if (get_sd_state(true) != SDState::Idle) {
+        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             _webserver->send(503, "text/plain", "SD busy or not present");
             return;
         }
         String path = "/" + name;
         if (!SD.exists(path)) {
+            set_sd_state(SDState::Idle);
             _webserver->send(404, "text/plain", "cannot find " + path + " on SD card");
             return;
         }
@@ -1425,10 +1440,10 @@ namespace WebUI {
             if (file) {
                 file.close();
             }
+            set_sd_state(SDState::Idle);
             _webserver->send(404, "text/plain", "cannot open " + path);
             return;
         }
-        set_sd_state(SDState::BusyParsing);
         size_t total    = file.size();
         size_t toSend   = total > (size_t)maxBytes ? (size_t)maxBytes : total;
         _webserver->setContentLength(toSend);
@@ -1467,12 +1482,11 @@ namespace WebUI {
             _webserver->send(400, "application/json", "{\"status\":\"bad file name\"}");
             return;
         }
-        if (get_sd_state(true) != SDState::Idle) {
+        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
         String path = "/" + name;
-        set_sd_state(SDState::BusyParsing);
         bool ok = SD.exists(path) && SD.remove(path);
         set_sd_state(SDState::Idle);
         _webserver->sendHeader("Cache-Control", "no-cache");
@@ -1499,14 +1513,13 @@ namespace WebUI {
         uint64_t totalspace = 0;
         uint64_t usedspace  = 0;
         SDState  state      = get_sd_state(true);
-        if (state != SDState::Idle) {
+        if (state != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             String status = "{\"status\":\"";
             status += state == SDState::NotPresent ? "No SD Card\"}" : "Busy\"}";
             _webserver->sendHeader("Cache-Control", "no-cache");
             _webserver->send(200, "application/json", status);
             return;
         }
-        set_sd_state(SDState::BusyParsing);
 
         //get current path
         if (_webserver->hasArg("path")) {
@@ -1598,8 +1611,8 @@ namespace WebUI {
             s += path;
             s += " does not exist on SD Card\"}";
             _webserver->send(200, "application/json", s);
+            set_sd_state(SDState::Idle);  // 先释放占用再卸载，顺序反了 end() 会拒绝
             SD.end();
-            set_sd_state(SDState::Idle);
             return;
         }
         if (list_files) {
@@ -1651,7 +1664,9 @@ namespace WebUI {
         uint32_t occupedspace = 1;
         uint32_t usedspace2   = usedspace / (1024 * 1024);
         uint32_t totalspace2  = totalspace / (1024 * 1024);
-        occupedspace          = (usedspace2 * 100) / totalspace2;
+        // totalBytes() 失败回 0（或卡小于 1MB）时这里会整数除零崩机，
+        // 必须先判，后面的 if (totalspace) 救不了已经除完的。
+        occupedspace          = totalspace2 ? (usedspace2 * 100) / totalspace2 : 1;
         //minimum if even one byte is used is 1%
         if (occupedspace <= 1) {
             occupedspace = 1;
@@ -1733,14 +1748,13 @@ namespace WebUI {
                             }
                         }
                     }
-                    //check if SD Card is available
-                    if (get_sd_state(true) != SDState::Idle) {
+                    //check if SD Card is available（原子占用，防与书写并发）
+                    if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
                         _upload_status = UploadStatusType::FAILED;
                         grbl_send(CLIENT_ALL, "[MSG:Upload cancelled]\r\n");
                         pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled");
 
                     } else {
-                        set_sd_state(SDState::BusyUploading);
                         uploadOwned = true;
                         //delete file on SD Card if already present
                         if (SD.exists(filename)) {
@@ -1814,7 +1828,10 @@ namespace WebUI {
                     }
                     if (_upload_status == UploadStatusType::ONGOING) {
                         _upload_status = UploadStatusType::SUCCESSFUL;
-                        set_sd_state(SDState::Idle);
+                        if (uploadOwned) {
+                            set_sd_state(SDState::Idle);
+                            uploadOwned = false;
+                        }
                     } else {
                         _upload_status = UploadStatusType::FAILED;
                         pushError(ESP_ERROR_UPLOAD, "Upload error");
@@ -1822,12 +1839,18 @@ namespace WebUI {
 
                 } else {  //Upload cancelled
                     _upload_status = UploadStatusType::FAILED;
-                    set_sd_state(SDState::Idle);
                     grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                    if (sdUploadFile) {
-                        sdUploadFile.close();
+                    // 只有本次上传真占用了 SD 才动状态/卸载：书写中被
+                    // 拒绝的上传走到这里，旧代码会把 BusyPrinting 踩成
+                    // Idle 并 SD.end() 卸掉正在写的卡。
+                    if (uploadOwned) {
+                        if (sdUploadFile) {
+                            sdUploadFile.close();
+                        }
+                        set_sd_state(SDState::Idle);
+                        SD.end();
+                        uploadOwned = false;
                     }
-                    SD.end();
                     return;
                 }
             }

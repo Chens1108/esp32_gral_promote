@@ -821,7 +821,7 @@
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
             </div>
-            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机 Edge/Chrome 等浏览器点下载会直接下载 .gcode（看浏览器下载提示）；在微信等 App 内打开时则弹出系统分享，请选「保存到文件」等位置保存；「开始书写」始终按整个文档上传到写字机 SD 卡并启动，未连接固件时自动改为本地下载兜底。</div>
+            <div class="hint">「下载当前页」只生成预览正在看的这一页，下载为 writing-page页码.gcode（如第 2 页为 writing-page2.gcode），无页间暂停；「下载整个文档」生成全部页，下载为 writing.gcode，多页时页与页之间插入 M0 暂停并回原点，换纸后继续即可写下一页。两种下载都会在下方展开查看区，可查看、复制；手机 Edge/Chrome 等浏览器点下载会直接下载 .gcode（看浏览器下载提示）；在微信等 App 内打开时则弹出系统分享，请选「保存到文件」等位置保存；「开始书写」按整个文档：有 SD 卡时上传到卡上脱机启动；未检测到 SD 卡时弹窗询问是否直连逐行发送（不可脱机，不能关网页/断 WiFi）；未连接固件或失败时自动本地下载兜底。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -1088,7 +1088,9 @@
             }
             const text = await res.text().catch(() => "");
             if (!res.ok) throw new Error("HTTP " + res.status);
-            if (/^error[:\s]/im.test(text)) {
+            // 固件推送失败只回裸 "Error"（无冒号），实时指令与
+            // $SD/Run 都靠它判失败，不能只认 "error:" 形式
+            if (/^error\b/im.test(text) || /^invalid command/im.test(text)) {
               throw new Error(text.trim().split("\n")[0]);
             }
             if (!opts.quiet) log("ok", "指令已发送到固件：" + label);
@@ -1105,11 +1107,19 @@
         /* ---- 手动控制（真指令） ---- */
         // 回零：Grbl $H（需固件开启归位并接限位开关）
         home() {
+          if (this._streamActive) {
+            log("warn", "直连书写中，不能回零（暂停/继续/急停可用）");
+            return Promise.resolve({ ok: false, reason: "streaming" });
+          }
           return this.sendCommand("$H", { label: "回零 $H" });
         },
         // 点动：Grbl $J= 增量点动，G91 相对坐标，F1000 mm/min；
         // distanceMm 带符号表示方向，步长由界面步长选择决定
         jog(axis, distanceMm) {
+          if (this._streamActive) {
+            log("warn", "直连书写中，不能点动（暂停/继续/急停可用）");
+            return Promise.resolve({ ok: false, reason: "streaming" });
+          }
           const cmd = "$J=G91 " + axis
             + (distanceMm > 0 ? "+" : "") + distanceMm + " F1000";
           return this.sendCommand(cmd, { label: "点动 " + cmd });
@@ -1120,9 +1130,17 @@
         // 生成处的 Z 指令一并换成舵机指令（如 M3 S<角度> / M5），
         // 具体角度待硬件定版。
         penUp() {
+          if (this._streamActive) {
+            log("warn", "直连书写中，不能手动抬笔（暂停/继续/急停可用）");
+            return Promise.resolve({ ok: false, reason: "streaming" });
+          }
           return this.sendCommand("G0 Z8", { label: "抬笔 G0 Z8" });
         },
         penDown() {
+          if (this._streamActive) {
+            log("warn", "直连书写中，不能手动落笔（暂停/继续/急停可用）");
+            return Promise.resolve({ ok: false, reason: "streaming" });
+          }
           return this.sendCommand("G1 Z0 F600", { label: "落笔 G1 Z0 F600" });
         },
         // 急停：Grbl 软复位实时字符 0x18（表单编码后即 %18）；
@@ -1170,6 +1188,15 @@
             });
             const text = await res.text().catch(() => "");
             if (!res.ok) throw new Error("HTTP " + res.status);
+            // 固件上传结果在 JSON 的 status 字段：成功 "Ok"，
+            // 失败是 "Busy" / "No SD Card" / "Upload failed" 且
+            // HTTP 仍 200，只查 error 字样会误报成功（随后靠
+            // 大小校验兜底，但卡上有同大小旧文件时会误启动）
+            let status = null;
+            try { status = JSON.parse(text).status; } catch (e) { /* 非 JSON 走下方兜底 */ }
+            if (status !== null && status !== undefined && status !== "Ok") {
+              throw new Error("固件拒绝上传：" + status);
+            }
             if (/error/i.test(text) && !/no error/i.test(text)) {
               throw new Error(text.trim().split("\n")[0]);
             }
@@ -1211,12 +1238,23 @@
           }
           log("ok", "校验通过：writing.gcode 已完整写入 SD 卡（" + bytes + " 字节）");
           log("info", "第 3/3 步：启动脱机书写 $SD/Run=/writing.gcode …");
+          // $SD/Run 的语义失败（报警/忙/文件打不开）只经 WS
+          // 回 error，HTTP 响应看不到：先挂 ack 等待再下发，
+          // 收到 error 才算启动失败，不误报「已启动」
+          const ack = this._beginAck();
           const run = await this.sendCommand("$SD/Run=/writing.gcode",
             { label: "启动书写 $SD/Run=/writing.gcode", quiet: true });
           if (!run.ok) {
+            this._cancelAck(ack);
             log("err", "文件已上传到 SD 卡，但启动书写失败（" + run.reason
               + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
             return { ok: false, stage: "run", reason: run.reason };
+          }
+          const ackErr = await this._finishAck(ack);
+          if (ackErr) {
+            log("err", "文件已上传到 SD 卡，但启动书写失败（固件回 "
+              + ackErr + "）：请检查 SD 卡与机器状态后重试，或在固件界面手动运行 /writing.gcode");
+            return { ok: false, stage: "run", reason: ackErr };
           }
           log("ok", "已启动脱机书写：机器从 SD 卡读 /writing.gcode 执行，关网页/断 WiFi 不影响");
           return { ok: true };
@@ -1237,25 +1275,105 @@
         },
         _waitOk(timeoutMs) {
           return new Promise((resolve) => {
-            const timer = setTimeout(() => {
-              if (this._streamWaiter === done) this._streamWaiter = null;
-              resolve("timeout");
-            }, timeoutMs);
+            let timer = null;
+            let wasHeld = false;
+            const arm = (ms) => {
+              timer = setTimeout(() => {
+                // 暂停（Hold/Door）期间规划缓冲不排空，ok 本来
+                // 就不会来：暂停多久都不算超时，继续后重新计时
+                if (this._lastState === "Hold" || this._lastState === "Door") {
+                  wasHeld = true;
+                  arm(5000);
+                  return;
+                }
+                if (wasHeld) { wasHeld = false; arm(timeoutMs); return; }
+                if (this._streamWaiter === done) this._streamWaiter = null;
+                resolve("timeout");
+              }, ms);
+            };
             const done = (err) => {
               clearTimeout(timer);
               if (this._streamWaiter === done) this._streamWaiter = null;
               resolve(err);
             };
             this._streamWaiter = done;
+            arm(timeoutMs);
           });
+        },
+        // 指令 ack 等待（$SD/Run 用）：下发前挂 waiter 等 WS
+        // 回 ok/error；WS 未连时返回 null 不等待。超时只表示
+        // 没收到确认（不判失败），并取消 waiter 免得偷走
+        // 后续直连书写的 ok
+        _beginAck() {
+          if (!this._ws || this._ws.readyState !== WebSocket.OPEN
+              || this._streamWaiter) return null;
+          return { promise: this._waitOk(5000) };
+        },
+        _cancelAck(ack) {
+          if (ack && this._streamWaiter) this._streamWaiter("cancelled");
+        },
+        async _finishAck(ack) {
+          if (!ack) return null;
+          const err = await Promise.race([
+            ack.promise,
+            new Promise((r) => setTimeout(() => r("timeout"), 6000)),
+          ]);
+          if (err === "timeout") {
+            this._cancelAck(ack);
+            log("warn", "启动指令已下发，但 5 秒内未收到固件确认，请看机器状态确认是否已开始");
+            return null;
+          }
+          return err === "cancelled" ? null : err;
+        },
+        // M0 换纸前等机器真正写完：ok 只表示行已进规划缓冲，
+        // 发送端跑在执行前面（缓冲里还排着上一页的笔画），
+        // 必须等状态报告变 Idle 再弹窗，否则用户换纸时笔
+        // 还在上一张纸上写。返回 null=可弹窗，字符串=中断原因
+        async _waitIdleForPaperChange() {
+          log("info", "本页已发送完，等待机器写完并回原点后提示换纸…");
+          let holdWarned = false;
+          const startedAt = Date.now();
+          const deadline = startedAt + 180000;
+          while (Date.now() < deadline) {
+            if (this._streamAborted) return "aborted";
+            if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+              return "ws-closed";
+            }
+            if (this._lastState === "Idle") return null;
+            if ((this._lastState === "Hold" || this._lastState === "Door")
+                && !holdWarned) {
+              holdWarned = true;
+              log("warn", "机器处于暂停状态，点「继续」写完本页后才会提示换纸");
+            }
+            // 状态报告长时间不来（通道异常）就不再死等，
+            // 退回旧行为直接弹窗，避免卡死 3 分钟
+            if (Date.now() - Math.max(this._lastStateAt, startedAt) > 10000) {
+              log("warn", "状态报告已 10 秒未更新，无法确认本页是否写完，请看机器停稳后再换纸");
+              return null;
+            }
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          return "timeout";
         },
         async streamJob(gcode, onProgress) {
           const lines = gcode.split(/\r?\n/)
             .map((l) => l.trim())
             .filter((l) => l && !l.startsWith(";") && !l.startsWith("("));
+          if (this._streamActive) {
+            log("warn", "直连书写已在进行中，未重复开始");
+            return { ok: false, stage: "stream", reason: "already streaming" };
+          }
           if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
             log("err", "直连书写需要固件状态通道（WebSocket）已连接，当前未连接，未开始");
             return { ok: false, stage: "stream", reason: "ws not connected" };
+          }
+          // 机器忙/报警/暂停中不能再塞直连行：会与正在执行的
+          // SD 任务交错，或整批排进暂停的规划缓冲。状态未知
+          // （刚连上还没收到报告）时放行，首行 error 会中断
+          if (this._lastState && this._lastState !== "Idle") {
+            log("err", "机器当前状态为 " + this._lastState
+              + "，未开始直连书写；请等空闲（或先继续/急停处理当前任务）后重试");
+            return { ok: false, stage: "stream", reason: "machine not idle: " + this._lastState };
           }
           this._streamAborted = false;
           this._streamActive = true;
@@ -1269,7 +1387,21 @@
               }
               const line = lines[i];
               if (/^M0\b/i.test(line)) {
-                // 页间暂停：不发给固件，网页弹窗等换纸确认
+                // 页间暂停：不发给固件；先等规划缓冲排空
+                // （状态 Idle，本页真正写完）再弹窗换纸
+                const waitErr = await this._waitIdleForPaperChange();
+                if (waitErr === "aborted") {
+                  log("err", "直连书写已急停中断（换纸等待处）");
+                  return { ok: false, stage: "stream", reason: "aborted" };
+                }
+                if (waitErr === "ws-closed") {
+                  log("err", "直连书写中断：固件状态通道已断开（换纸等待处），已停止发送");
+                  return { ok: false, stage: "stream", reason: "ws-closed" };
+                }
+                if (waitErr) {
+                  log("err", "直连书写中断：等待本页写完超时（180 秒），已停止发送");
+                  return { ok: false, stage: "stream", reason: "timeout" };
+                }
                 const go = window.confirm("一页写完了。请换纸，换好后点「确定」继续写下一页；点「取消」停止书写。");
                 if (!go) {
                   log("warn", "直连书写已在换纸处停止");
@@ -1277,12 +1409,26 @@
                 }
                 continue;
               }
+              if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+                log("err", "直连书写中断：固件状态通道已断开（第 " + (i + 1)
+                  + " 行），已停止发送");
+                return { ok: false, stage: "stream", reason: "ws-closed" };
+              }
               const wait = this._waitOk(120000);
-              this._ws.send(line + "\n");
+              try {
+                this._ws.send(line + "\n");
+              } catch (sendErr) {
+                if (this._streamWaiter) this._streamWaiter("ws-closed");
+              }
               const err = await wait;
               if (err === "aborted") {
                 log("err", "直连书写已急停中断（第 " + i + "/" + lines.length + " 行）");
                 return { ok: false, stage: "stream", reason: "aborted" };
+              }
+              if (err === "ws-closed") {
+                log("err", "直连书写中断：固件状态通道已断开（第 " + (i + 1)
+                  + " 行），已停止发送；机器可能还在写已排队的笔画");
+                return { ok: false, stage: "stream", reason: "ws-closed" };
               }
               if (err === "timeout") {
                 log("err", "直连书写超时：固件 120 秒未应答（第 " + (i + 1)
@@ -1314,7 +1460,7 @@
         // 运行走指令通道 $SD/Run=/名。文件名只允许根目录基名。
         async listSdGcode() {
           try {
-            const res = await fetch("/sd/gcode/list");
+            const res = await fetchWithTimeout("/sd/gcode/list", 15000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
             return { ok: true, data };
@@ -1324,8 +1470,8 @@
         },
         async viewSdGcode(name) {
           try {
-            const res = await fetch("/sd/gcode/view?file="
-              + encodeURIComponent(name) + "&max=65536");
+            const res = await fetchWithTimeout("/sd/gcode/view?file="
+              + encodeURIComponent(name) + "&max=65536", 30000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             return {
               ok: true,
@@ -1339,8 +1485,8 @@
         },
         async deleteSdGcode(name) {
           try {
-            const res = await fetch("/sd/gcode/delete?file="
-              + encodeURIComponent(name), { method: "POST" });
+            const res = await fetchWithTimeout("/sd/gcode/delete?file="
+              + encodeURIComponent(name), 15000, { method: "POST" });
             const data = await res.json().catch(() => ({}));
             if (!res.ok || data.status !== "Ok") {
               throw new Error(data.status || ("HTTP " + res.status));
@@ -1350,9 +1496,22 @@
             return { ok: false, reason: err.message };
           }
         },
-        runSdGcode(name) {
-          return this.sendCommand("$SD/Run=/" + name,
+        async runSdGcode(name) {
+          if (this._streamActive) {
+            log("warn", "直连书写中，不能再运行 SD 文件");
+            return { ok: false, reason: "streaming" };
+          }
+          const ack = this._beginAck();
+          const run = await this.sendCommand("$SD/Run=/" + name,
             { label: "运行 SD 文件 /" + name });
+          if (!run.ok) { this._cancelAck(ack); return run; }
+          const ackErr = await this._finishAck(ack);
+          if (ackErr) {
+            log("err", "运行 /" + name + " 失败（固件回 " + ackErr
+              + "）：请检查 SD 卡与机器状态");
+            return { ok: false, reason: ackErr };
+          }
+          return run;
         },
 
         /* ---- 机器状态通道 ---- */
@@ -1365,6 +1524,9 @@
         _wsConnectedOnce: false,
         _statusTimer: null,
         _statusWarned: false,
+        _lastState: null,     // 最近状态报告的状态词（Idle/Run/Hold…）
+        _lastStateAt: 0,      // 最近状态报告时刻（判报告是否停更）
+        _wsLineBuf: "",       // WS 分片缓冲：ok/error 可能被拆到两条消息
 
         connectStatus() {
           // ESP3D 状态通道是明文 ws://，浏览器禁止从 https 页面连接
@@ -1411,6 +1573,13 @@
             clearInterval(this._statusTimer);
             this._statusTimer = null;
             if (this._ws === ws) this._ws = null;
+            this._lastState = null;
+            this._wsLineBuf = "";
+            // 直连书写中通道断开：立刻中断等待，不要等满
+            // 120 秒超时才发现（重连后 ok 也对不上原行了）
+            if (this._streamActive && this._streamWaiter) {
+              this._streamWaiter("ws-closed");
+            }
             if (this._wsConnectedOnce) {
               // 曾经连上又断开（固件重启/掉线）：提示一次并自动重连；
               // 从未连上（演示环境）不重试、不刷屏
@@ -1431,24 +1600,48 @@
           }
         },
         _handleStatusData(text) {
-          // 一条消息可能含多条状态报告，逐条解析；
-          // ALARM / error 行单独报到日志，ok 等常规回显忽略
-          const reports = text.match(/<[^>]+>/g) || [];
-          for (const report of reports) this._applyStatusReport(report);
-          for (const line of text.split(/\r?\n/)) {
-            const t = line.trim();
-            if (/^ALARM/i.test(t)) log("err", "固件报警：" + t);
-            else if (/^error[:\s]/i.test(t)) {
+          // 一条消息可能含多条状态报告，也可能把一行拆到两条
+          // 消息（ok 被拆开会让直连等满超时）：先拼缓冲按行切，
+          // 未成行的尾巴留到下一条。ESP3D 的 CURRENT_ID /
+          // ACTIVE_ID / PING 通知无换行，先剔除免得粘到 ok 上
+          const buf = (this._wsLineBuf + text)
+            .replace(/(?:CURRENT_ID|ACTIVE_ID|PING):\d+/g, "");
+          const parts = buf.split(/\r?\n/);
+          this._wsLineBuf = parts.pop();
+          const handleLine = (line) => {
+            const reports = line.match(/<[^>]+>/g) || [];
+            for (const report of reports) this._applyStatusReport(report);
+            const t = line.replace(/<[^>]+>/g, "").trim();
+            if (/^ALARM/i.test(t)) {
+              log("err", "固件报警：" + t);
+              // 报警后不会再有 ok，立刻中断直连等待
+              if (this._streamWaiter) this._streamWaiter(t);
+            } else if (/^error[:\s]/i.test(t)) {
               log("err", "固件报错：" + t);
               if (this._streamWaiter) this._streamWaiter(t);
             } else if (t === "ok" && this._streamWaiter) {
               this._streamWaiter(null);
             }
+          };
+          for (const line of parts) handleLine(line);
+          // 尾巴若已是完整报告/ok/error（固件可能不带换行就
+          // 发出），立即处理，别等下一条消息粘连错位
+          const tail = this._wsLineBuf;
+          if (/<[^>]+>/.test(tail) || tail.trim() === "ok"
+              || /^\s*(?:error[:\s]|ALARM)/i.test(tail)) {
+            this._wsLineBuf = "";
+            handleLine(tail);
+          } else if (this._wsLineBuf.length > 4096) {
+            this._wsLineBuf = "";  // 异常长无换行数据，丢弃防膨胀
           }
         },
         _applyStatusReport(report) {
           const fields = report.slice(1, -1).split("|");
           const rawState = (fields[0] || "").split(":")[0];
+          if (rawState) {
+            this._lastState = rawState;
+            this._lastStateAt = Date.now();
+          }
           const stateMap = {
             Idle: "空闲", Run: "书写中", Hold: "暂停", Home: "回零中",
             Jog: "点动中", Alarm: "报警", Door: "门开暂停",
@@ -4348,10 +4541,10 @@
       // 启动先 GET /fontdata/status 看 latin.json 与 medians 8 个
       // 分片齐不齐；缺失明确报缺哪个、提示拷 fontdata 到 SD 卡。
       // 演示环境/旧固件无此接口时只警告，仍尝试直接加载分片。
-      function fetchWithTimeout(url, ms) {
+      function fetchWithTimeout(url, ms, opts) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), ms || 30000);
-        return fetch(url, { signal: ctrl.signal })
+        return fetch(url, Object.assign({}, opts, { signal: ctrl.signal }))
           .finally(() => clearTimeout(timer));
       }
       function checkFontLibrary(force) {
@@ -4526,7 +4719,10 @@
               && fontStatusInfo.missing.includes("medians/" + name + ".json")) {
             throw new Error("SD 卡缺字体分片 medians/" + name + ".json");
           }
-          setFontStatus("正在从 SD 卡加载笔画分片 medians/" + name + ".json…");
+          // SD 只是次要库时静默加载，不弹横幅（也没卡/忙时不报错）
+          if (fontPrimary === "sd") {
+            setFontStatus("正在从 SD 卡加载笔画分片 medians/" + name + ".json…");
+          }
           const t0 = Date.now();
           const res = await fetchWithTimeout(
             "/fontdata/medians/" + name + ".json", 60000);
@@ -4542,9 +4738,16 @@
           log("ok", "笔画分片 medians/" + name + ".json 加载完成（"
             + Object.keys(data).length + " 字，耗时 "
             + ((Date.now() - t0) / 1000).toFixed(1) + " 秒）");
-          setFontStatus(null);
+          if (fontPrimary === "sd") setFontStatus(null);
           return data;
         }).catch((err) => {
+          // SD 为次要库时失败只记日志：主字体照常书写，
+          // 没卡/卡忙/缺分片都不该弹「笔画加载失败」横幅；
+          // 返回 null 使该字记为可重试（false），插卡后能恢复
+          if (fontPrimary !== "sd") {
+            log("warn", "SD 次要字体分片加载失败（不影响主字体）：" + err.message);
+            return null;
+          }
           log("err", "笔画分片加载失败：" + err.message
             + "，请把仓库 fontdata 文件夹整体拷到 SD 卡根目录后点「重试」");
           setFontStatus("笔画数据加载失败：" + err.message, true, true);
@@ -6739,6 +6942,12 @@
       $("btnStart").addEventListener("click", async () => {
         const btn = $("btnStart");
         if (btn.disabled) return;
+        // 生成/下载按钮的 finally 会把 btnStart 重新启用，
+        // 直连书写途中点过下载就可能绕过 disabled 重入
+        if (Backend._streamActive) {
+          log("warn", "直连书写已在进行中，未重复开始");
+          return;
+        }
         // 开始书写始终按整个文档：先按当前纸面文字与排版重新生成
         // （不自动下载），再上传 SD 卡并启动书写；失败时本地下载兜底
         const gcode = await generateGcode({
@@ -6755,8 +6964,18 @@
           // （不流式、不可脱机）；固件不可达则维持原兜底。
           let sdMounted = null;
           try {
-            const res = await fetch("/fontdata/status");
-            if (res.ok) sdMounted = !!(await res.json()).mounted;
+            const res = await fetchWithTimeout("/fontdata/status", 10000);
+            if (res.ok) {
+              const info = await res.json();
+              sdMounted = !!info.mounted;
+              // 同步字体库缓存：卡是刚插/刚拔的，后续查字
+              // 按最新挂载状态走（保留已算好的 missing 列表）
+              if (fontStatusInfo && fontStatusInfo.missing
+                  && !!fontStatusInfo.mounted === sdMounted) {
+                info.missing = fontStatusInfo.missing;
+              }
+              fontStatusInfo = info;
+            }
           } catch (e) { /* 固件不可达，sdMounted 保持 null */ }
           let result;
           if (sdMounted === false) {
@@ -6777,7 +6996,11 @@
               setProgress(100, "直连书写发送完成");
             } else if (result.reason !== "aborted"
                 && result.reason !== "cancelled at M0") {
+              // 与脱机失败一致：展开查看区并本地下载兜底
+              // （含 WS 未连接这类根本没开始写的情况）
               showGcodeViewer(gcode, "直连书写中断，本地保存兜底", "writing.gcode");
+              await downloadGcode(gcode, "writing.gcode");
+              log("warn", "writing.gcode 已生成：保存后可手动拷入 SD 卡运行，查看区也可复制全文");
             }
             return;
           }
@@ -6845,10 +7068,13 @@
         if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
         return (n / 1048576).toFixed(2) + " MB";
       }
+      let sdListToken = 0;
       async function refreshSdFileList() {
+        const token = ++sdListToken;
         const listEl = $("sdFileList");
         listEl.innerHTML = '<div class="sd-empty">正在读取 SD 卡文件列表…</div>';
         const r = await Backend.listSdGcode();
+        if (token !== sdListToken) return;  // 已有更新的一次刷新
         if (!r.ok) {
           listEl.innerHTML = '<div class="sd-empty">读取失败（' + r.reason
             + '）：未连接到固件（演示环境无此接口）或 SD 卡异常</div>';
@@ -6910,9 +7136,10 @@
           });
           mkBtn("下载", async () => {
             try {
-              const res = await fetch("/SD/" + encodeURIComponent(f.name));
+              const res = await fetchWithTimeout(
+                "/SD/" + encodeURIComponent(f.name), 60000);
               if (!res.ok) throw new Error("HTTP " + res.status);
-              downloadGcode(await res.text(), f.name);
+              await downloadGcode(await res.text(), f.name);
             } catch (err) {
               log("err", "下载 /" + f.name + " 失败：" + err.message);
             }
