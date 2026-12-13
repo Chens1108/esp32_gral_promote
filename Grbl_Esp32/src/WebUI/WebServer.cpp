@@ -36,6 +36,7 @@
 #    endif
 #    include <WebServer.h>
 #    include <StreamString.h>
+#    include <nvs.h>  // 写字机：抬/落笔高度存 NVS（/config/apply）
 #    ifdef ENABLE_OTA
 #        include <Update.h>
 #    endif
@@ -165,6 +166,12 @@ namespace WebUI {
         _webserver->on("/sd/gcode/list", HTTP_GET, handle_sd_gcode_list);
         _webserver->on("/sd/gcode/view", HTTP_GET, handle_sd_gcode_view);
         _webserver->on("/sd/gcode/delete", HTTP_POST, handle_sd_gcode_delete);
+        // 写字机：文件管理（Flash/SD 全量列表）+ 配置文件 /config.yaml
+        _webserver->on("/flash/list", HTTP_GET, handle_flash_list);
+        _webserver->on("/sd/list", HTTP_GET, handle_sd_list);
+        _webserver->on("/config", HTTP_GET, handle_config_get);
+        _webserver->on("/config", HTTP_POST, handle_config_post);
+        _webserver->on("/config/apply", HTTP_POST, handle_config_apply);
         //_webserver->on("/SD", HTTP_ANY, handle_SDCARD);
 #    endif
 
@@ -1647,6 +1654,426 @@ namespace WebUI {
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
                          ok ? "{\"status\":\"Ok\"}" : "{\"status\":\"delete failed\"}");
+    }
+
+    // 写字机：Flash(SPIFFS) 文件列表。GET /flash/list
+    // {"files":[{"name":"index.html","size":123}],"total":2097152,"used":12345}
+    // total/used 是原始字节数。SPIFFS 是扁平文件系统（没有真目录，
+    // 名字里的 / 只是名字的一部分），这里列全部条目，name 去掉开头 /。
+    void Web_Server::handle_flash_list() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String json  = "{\"files\":[";
+        bool   first = true;
+        File   dir   = SPIFFS.open("/");
+        if (dir) {
+            File entry = dir.openNextFile();
+            while (entry) {
+                if (!entry.isDirectory()) {
+                    String name = entry.name();
+                    if (name.startsWith("/")) {
+                        name = name.substring(1);
+                    }
+                    if (name.length() > 0) {
+                        if (!first) {
+                            json += ",";
+                        }
+                        first = false;
+                        json += "{\"name\":\"" + json_escape(name) + "\",\"size\":" + String(entry.size()) + "}";
+                    }
+                }
+                entry.close();
+                entry = dir.openNextFile();
+                COMMANDS::wait(1);
+            }
+            dir.close();
+        }
+        json += "],\"total\":" + String(SPIFFS.totalBytes()) + ",\"used\":" + String(SPIFFS.usedBytes()) + "}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    // 写字机：SD 卡目录全量列表（文件+文件夹）。GET /sd/list?path=/
+    // path 可选，默认根目录，只允许绝对路径且不含 ..（防穿越）。
+    // {"mounted":true,"busy":false,"path":"/","truncated":false,
+    //  "files":[{"name":"a.gcode","size":123,"dir":false},
+    //           {"name":"fonts","size":0,"dir":true}]}
+    // 未挂载/忙时与 /sd/gcode/list 一致：200 + mounted/busy 标记 + 空列表。
+    void Web_Server::handle_sd_list() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String path = _webserver->hasArg("path") ? _webserver->arg("path") : String("/");
+        path.trim();
+        if (path.length() == 0) {
+            path = "/";
+        }
+        bool badPath = path[0] != '/' || path.length() > 128 || path.indexOf("..") >= 0 || path.indexOf('\\') >= 0;
+        for (size_t i = 0; !badPath && i < path.length(); i++) {
+            if ((uint8_t)path[i] < 0x20) {
+                badPath = true;
+            }
+        }
+        if (badPath) {
+            _webserver->send(400, "application/json", "{\"status\":\"bad path\"}");
+            return;
+        }
+        while (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        SDState state   = get_sd_state(true);
+        bool    mounted = state != SDState::NotPresent;
+        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
+        bool    busy    = mounted && !claimed;
+        String  json    = "{\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        json += ",\"path\":\"" + json_escape(path) + "\",\"files\":[";
+        bool truncated = false;
+        if (claimed) {
+            File dir = SD.open(path);
+            if (!dir || !dir.isDirectory()) {
+                if (dir) {
+                    dir.close();
+                }
+                set_sd_state(SDState::Idle);
+                _webserver->sendHeader("Cache-Control", "no-cache");
+                _webserver->send(404, "application/json", "{\"status\":\"not a directory\"}");
+                return;
+            }
+            bool first = true;
+            int  count = 0;
+            File entry = dir.openNextFile();
+            while (entry) {
+                String name = entry.name();
+                while (name.length() > 1 && name.endsWith("/")) {
+                    name = name.substring(0, name.length() - 1);
+                }
+                int pos = name.lastIndexOf('/');
+                if (pos >= 0) {
+                    name = name.substring(pos + 1);
+                }
+                if (name.length() > 0 && name != "." && name != "..") {
+                    if (count >= 512) {
+                        truncated = true;
+                        entry.close();
+                        break;
+                    }
+                    if (!first) {
+                        json += ",";
+                    }
+                    first = false;
+                    count++;
+                    json += "{\"name\":\"" + json_escape(name) + "\",\"size\":" + String(entry.size()) + ",\"dir\":";
+                    json += entry.isDirectory() ? "true" : "false";
+                    json += "}";
+                }
+                entry.close();
+                entry = dir.openNextFile();
+                COMMANDS::wait(1);
+            }
+            dir.close();
+            set_sd_state(SDState::Idle);
+        }
+        json += "],\"truncated\":";
+        json += truncated ? "true" : "false";
+        json += "}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
+    }
+
+    // 写字机：配置文件 /config.yaml（存 SPIFFS，FluidNC 风格键值）。
+    // GET /config        读取；不存在返回默认模板（数值填当前 $$ 设置）
+    // POST /config       保存原始文本（前端须 text/plain 发送，限 8KB）
+    // POST /config/apply 解析 key: value 并应用为 Grbl 设置（见下）
+    // 路径写死 /config.yaml，不接受文件名参数，天然防路径穿越。
+    static const char*  CONFIG_PATH     = "/config.yaml";
+    static const size_t CONFIG_MAX_SIZE = 8192;
+
+    // 抬/落笔高度没有对应 $$ 设置（舵机 Z 行程内的两个位置，网页
+    // 生成 G-code 时用），单独存 NVS：与 Grbl 设置同一 namespace
+    // "Grbl_ESP32"（Setting::_handle），键 pen_up_z/pen_down_z，
+    // float 按 i32 位模式存，与 FloatSetting 同法。
+    static bool pen_z_set(const char* key, float value) {
+        union {
+            int32_t i;
+            float   f;
+        } u;
+        u.f = value;
+        return nvs_set_i32(Setting::_handle, key, u.i) == ESP_OK;
+    }
+    static float pen_z_get(const char* key, float def) {
+        union {
+            int32_t i;
+            float   f;
+        } u;
+        if (nvs_get_i32(Setting::_handle, key, &u.i) != ESP_OK) {
+            return def;
+        }
+        return u.f;
+    }
+
+    static String config_default_template() {
+        auto v = [](FloatSetting* s) { return String(s->getStringValue()); };
+        char penUp[16], penDown[16];
+        snprintf(penUp, sizeof(penUp), "%.3f", pen_z_get("pen_up_z", 8.0f));
+        snprintf(penDown, sizeof(penDown), "%.3f", pen_z_get("pen_down_z", 0.0f));
+        String t;
+        t += "# 写字机配置文件 config.yaml（存 Flash SPIFFS）\n";
+        t += "# 改完先保存，再点应用生效；应用写入 Grbl 设置(NVS)，重启不丢。\n";
+        t += "# 格式：key: value，一行一个扁平键，# 开头是注释。\n";
+        t += "# 未知键会被忽略并在应用结果里列出；也可用 $110: 8000 这种写法。\n\n";
+        t += "# X/Y 最大速度 mm/min（$110/$111）\n";
+        t += "x_max_rate: " + v(axis_settings[X_AXIS]->max_rate) + "\n";
+        t += "y_max_rate: " + v(axis_settings[Y_AXIS]->max_rate) + "\n";
+        t += "# Z（舵机抬笔）最大速度 mm/min（$112）\n";
+        t += "z_max_rate: " + v(axis_settings[Z_AXIS]->max_rate) + "\n\n";
+        t += "# X/Y 加速度 mm/s^2（$120/$121）\n";
+        t += "x_acceleration: " + v(axis_settings[X_AXIS]->acceleration) + "\n";
+        t += "y_acceleration: " + v(axis_settings[Y_AXIS]->acceleration) + "\n";
+        t += "# Z 加速度 mm/s^2（$122）\n";
+        t += "z_acceleration: " + v(axis_settings[Z_AXIS]->acceleration) + "\n\n";
+        t += "# 步数/mm（$100/$101/$102）\n";
+        t += "x_steps_per_mm: " + v(axis_settings[X_AXIS]->steps_per_mm) + "\n";
+        t += "y_steps_per_mm: " + v(axis_settings[Y_AXIS]->steps_per_mm) + "\n";
+        t += "z_steps_per_mm: " + v(axis_settings[Z_AXIS]->steps_per_mm) + "\n\n";
+        t += "# 行程 mm（$130/$131/$132）\n";
+        t += "x_max_travel: " + v(axis_settings[X_AXIS]->max_travel) + "\n";
+        t += "y_max_travel: " + v(axis_settings[Y_AXIS]->max_travel) + "\n";
+        t += "z_max_travel: " + v(axis_settings[Z_AXIS]->max_travel) + "\n\n";
+        t += "# 拐角偏差 mm（$11，越小拐角越慢越准）\n";
+        t += "junction_deviation: " + v(junction_deviation) + "\n";
+        t += "# 圆弧容差 mm（$12）\n";
+        t += "arc_tolerance: " + v(arc_tolerance) + "\n\n";
+        t += "# 抬笔高度 Z（舵机行程内，默认 8；存 NVS，网页生成 G-code 用）\n";
+        t += "pen_up_z: ";
+        t += penUp;
+        t += "\n";
+        t += "# 落笔高度 Z（默认 0）\n";
+        t += "pen_down_z: ";
+        t += penDown;
+        t += "\n";
+        return t;
+    }
+
+    void Web_Server::handle_config_get() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "text/plain", "Authentication failed!");
+            return;
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        if (SPIFFS.exists(CONFIG_PATH)) {
+            File f = SPIFFS.open(CONFIG_PATH, FILE_READ);
+            if (f && !f.isDirectory()) {
+                _webserver->streamFile(f, "text/plain; charset=utf-8");
+                f.close();
+                return;
+            }
+            if (f) {
+                f.close();
+            }
+        }
+        _webserver->send(200, "text/plain; charset=utf-8", config_default_template());
+    }
+
+    void Web_Server::handle_config_post() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        // 原始文本走 arg("plain")（非 form 的 POST body，框架自动放这）；
+        // 前端若用 form-urlencoded 发送会被框架拆成参数，兜底收 config 字段。
+        String body;
+        if (_webserver->hasArg("plain")) {
+            body = _webserver->arg("plain");
+        } else if (_webserver->hasArg("config")) {
+            body = _webserver->arg("config");
+        } else {
+            _webserver->send(400, "application/json", "{\"status\":\"no body, send raw text/plain\"}");
+            return;
+        }
+        if (body.length() > CONFIG_MAX_SIZE) {
+            _webserver->send(413, "application/json", "{\"status\":\"config too large, max 8192 bytes\"}");
+            return;
+        }
+        if (SPIFFS.totalBytes() - SPIFFS.usedBytes() < body.length() + 1024) {
+            _webserver->send(507, "application/json", "{\"status\":\"not enough SPIFFS space\"}");
+            return;
+        }
+        // 先写临时文件再改名，写失败不毁旧配置。
+        const char* tmpPath = "/config.yaml.tmp";
+        File        f       = SPIFFS.open(tmpPath, FILE_WRITE);
+        if (!f) {
+            _webserver->send(500, "application/json", "{\"status\":\"cannot open config for write\"}");
+            return;
+        }
+        size_t written = f.print(body);
+        f.close();
+        if (written != body.length()) {
+            SPIFFS.remove(tmpPath);
+            _webserver->send(500, "application/json", "{\"status\":\"config write failed\"}");
+            return;
+        }
+        if (SPIFFS.exists(CONFIG_PATH)) {
+            SPIFFS.remove(CONFIG_PATH);
+        }
+        if (!SPIFFS.rename(tmpPath, CONFIG_PATH)) {
+            SPIFFS.remove(tmpPath);
+            _webserver->send(500, "application/json", "{\"status\":\"config rename failed\"}");
+            return;
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", "{\"status\":\"Ok\",\"size\":" + String(body.length()) + "}");
+    }
+
+    // 应用配置：逐行解析 key: value，映射到现有 FloatSetting 并调
+    // setStringValue——它自带数值格式/范围校验且直接写 NVS 持久化，
+    // 等价于发 $110=值，不用自己拼 $$ 命令。抬/落笔高度无 $$ 对应，
+    // 存 NVS（pen_z_set）。返回 JSON：
+    // {"status":"Ok"|"partial","applied":[{"key":"x_max_rate",
+    //   "grbl":"$110","value":10000.000}],"unknown":["foo"],
+    //  "errors":["x_max_rate: rejected"]}
+    // 有 errors 时 status=partial（其余键已应用），HTTP 仍 200；
+    // 配置文件不存在 404。
+    void Web_Server::handle_config_apply() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        if (!SPIFFS.exists(CONFIG_PATH)) {
+            _webserver->send(404, "application/json", "{\"status\":\"no config file, save first\"}");
+            return;
+        }
+        File f = SPIFFS.open(CONFIG_PATH, FILE_READ);
+        if (!f || f.isDirectory()) {
+            if (f) {
+                f.close();
+            }
+            _webserver->send(500, "application/json", "{\"status\":\"cannot open config\"}");
+            return;
+        }
+        if (f.size() > CONFIG_MAX_SIZE) {
+            f.close();
+            _webserver->send(413, "application/json", "{\"status\":\"config too large, max 8192 bytes\"}");
+            return;
+        }
+        String text = f.readString();
+        f.close();
+
+        struct ConfigKey {
+            const char*   key;
+            const char*   grbl;  // 如 "110"，pen_* 为 NULL
+            FloatSetting* setting;
+        };
+        const ConfigKey keys[] = {
+            { "x_steps_per_mm", "100", axis_settings[X_AXIS]->steps_per_mm },
+            { "y_steps_per_mm", "101", axis_settings[Y_AXIS]->steps_per_mm },
+            { "z_steps_per_mm", "102", axis_settings[Z_AXIS]->steps_per_mm },
+            { "x_max_rate", "110", axis_settings[X_AXIS]->max_rate },
+            { "y_max_rate", "111", axis_settings[Y_AXIS]->max_rate },
+            { "z_max_rate", "112", axis_settings[Z_AXIS]->max_rate },
+            { "x_acceleration", "120", axis_settings[X_AXIS]->acceleration },
+            { "y_acceleration", "121", axis_settings[Y_AXIS]->acceleration },
+            { "z_acceleration", "122", axis_settings[Z_AXIS]->acceleration },
+            { "x_max_travel", "130", axis_settings[X_AXIS]->max_travel },
+            { "y_max_travel", "131", axis_settings[Y_AXIS]->max_travel },
+            { "z_max_travel", "132", axis_settings[Z_AXIS]->max_travel },
+            { "junction_deviation", "11", junction_deviation },
+            { "arc_tolerance", "12", arc_tolerance },
+            { "pen_up_z", NULL, NULL },
+            { "pen_down_z", NULL, NULL },
+        };
+
+        String applied, unknown, errors;
+        auto   addItem = [](String& list, const String& item) {
+            if (list.length() > 0) {
+                list += ",";
+            }
+            list += item;
+        };
+
+        int start = 0;
+        while (start <= (int)text.length()) {
+            int    nl   = text.indexOf('\n', start);
+            String line = nl < 0 ? text.substring(start) : text.substring(start, nl);
+            start       = nl < 0 ? (int)text.length() + 1 : nl + 1;
+            line.trim();
+            if (line.length() == 0 || line[0] == '#') {
+                continue;
+            }
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
+                addItem(errors, "\"" + json_escape(line) + ": no colon\"");
+                continue;
+            }
+            String key   = line.substring(0, colon);
+            String value = line.substring(colon + 1);
+            key.trim();
+            key.toLowerCase();
+            if (key.startsWith("$")) {
+                key = key.substring(1);
+            }
+            value.trim();
+            int hash = value.indexOf('#');  // 行内注释
+            if (hash >= 0) {
+                value = value.substring(0, hash);
+                value.trim();
+            }
+            if (value.length() >= 2 &&
+                ((value[0] == '"' && value[value.length() - 1] == '"') ||
+                 (value[0] == '\'' && value[value.length() - 1] == '\''))) {
+                value = value.substring(1, value.length() - 1);
+                value.trim();
+            }
+            const ConfigKey* match = NULL;
+            for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+                if (key == keys[i].key || (keys[i].grbl && key == keys[i].grbl)) {
+                    match = &keys[i];
+                    break;
+                }
+            }
+            if (!match) {
+                addItem(unknown, "\"" + json_escape(key) + "\"");
+                continue;
+            }
+            if (match->setting) {
+                // setStringValue 自带格式/范围校验（超范围返回错误不写入）；
+                // 基类 String 重载被派生类同名函数隐藏，只能传 char*。
+                char vbuf[64];
+                value.toCharArray(vbuf, sizeof(vbuf));
+                if (value.length() >= sizeof(vbuf) || match->setting->setStringValue(vbuf) != Error::Ok) {
+                    addItem(errors, "\"" + String(match->key) + ": rejected value " + json_escape(value) + "\"");
+                    continue;
+                }
+                addItem(applied, "{\"key\":\"" + String(match->key) + "\",\"grbl\":\"$" + match->grbl +
+                                     "\",\"value\":" + String(match->setting->getStringValue()) + "}");
+            } else {
+                // pen_up_z / pen_down_z：无 $$ 对应，校验后存 NVS
+                char* endp = NULL;
+                float v    = strtof(value.c_str(), &endp);
+                if (!endp || *endp != '\0' || v < -50.0f || v > 50.0f) {
+                    addItem(errors, "\"" + String(match->key) + ": rejected value " + json_escape(value) + "\"");
+                    continue;
+                }
+                if (!pen_z_set(match->key, v)) {
+                    addItem(errors, "\"" + String(match->key) + ": NVS write failed\"");
+                    continue;
+                }
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%.3f", v);
+                addItem(applied, "{\"key\":\"" + String(match->key) + "\",\"grbl\":null,\"value\":" + buf + "}");
+            }
+        }
+
+        String json = "{\"status\":\"";
+        json += errors.length() > 0 ? "partial" : "Ok";
+        json += "\",\"applied\":[" + applied + "],\"unknown\":[" + unknown + "],\"errors\":[" + errors + "]}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->send(200, "application/json", json);
     }
 
     //direct SD files list//////////////////////////////////////////////////

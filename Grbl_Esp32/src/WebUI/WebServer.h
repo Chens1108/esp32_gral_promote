@@ -97,6 +97,12 @@ namespace WebUI {
         static void handle_sd_gcode_list();
         static void handle_sd_gcode_view();
         static void handle_sd_gcode_delete();
+        // 写字机：文件管理（Flash/SD 全量列表）+ 配置文件 /config.yaml
+        static void handle_flash_list();
+        static void handle_sd_list();
+        static void handle_config_get();
+        static void handle_config_post();
+        static void handle_config_apply();
         static void handle_direct_SDFileList();
         static void SDFile_direct_upload();
         static bool deleteRecursive(String path);

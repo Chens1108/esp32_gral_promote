@@ -83,22 +83,29 @@
       button:disabled { cursor: not-allowed; opacity: 0.45; }
       :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-      /* ---------- overall layout ---------- */
-      .app {
-        flex: 1;
-        min-height: 0;
-        display: grid;
-        /* 左控制面板 / 中纸面预览 / 右竖向日志控制台；状态栏在底部，
-           日志栏纵贯两行、占满可用高度，像控制台一样竖着排 */
-        grid-template-columns: 352px minmax(0, 1fr) 300px;
-        grid-template-rows: minmax(0, 1fr) auto;
-        grid-template-areas: "side preview log" "status status log";
+      /* ---------- overall layout: 顶部页签 + 两页 + 底部状态栏 ----------
+         第一页「排版书写」左控制 / 右纸面预览；第二页「机器管理」
+         左手动+文件+配置 / 右日志。状态栏（机器状态+进度+暂停/
+         继续/停止）两页共用、常驻底部。 */
+      .tabbar {
+        flex: none; z-index: 7;
+        display: grid; grid-template-columns: 1fr auto 1fr;
+        align-items: center; gap: 12px;
+        padding: 9px 16px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
       }
+      .tabbar .app-title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+      .tabbar .tab-seg { min-width: min(340px, 62vw); }
+      .tabbar .tab-seg button { min-height: 36px; padding: 5px 18px; font-size: 14px; }
+      .page { flex: 1; min-height: 0; display: grid; }
+      #pageWrite { grid-template-columns: 352px minmax(0, 1fr); }
+      #pageMachine { grid-template-columns: minmax(400px, 600px) minmax(0, 1fr); }
 
       /* ---------- sidebar ---------- */
       .side {
-        grid-area: side;
         overflow-y: auto;
+        min-height: 0;
         background: var(--panel);
         border-right: 1px solid var(--line);
         padding: 14px 16px 20px;
@@ -117,10 +124,6 @@
       }
       .section > h2 svg { width: 15px; height: 15px; color: var(--accent); flex: none; }
       .section + .section { border-top: 1px solid var(--line); padding-top: 16px; }
-      .quickbar { display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 8px;
-        position: sticky; top: -14px; z-index: 5; background: var(--panel);
-        padding: 14px 0 10px; margin: -14px 0 -6px; }
-      .quickbar .btn { min-height: 42px; padding: 6px 4px; }
       .section > h2 { cursor: pointer; user-select: none; }
       .section > h2::after { content: "▾"; margin-left: auto; color: var(--ink-2);
         font-size: 12px; transition: transform .15s; }
@@ -389,7 +392,6 @@
 
       /* ---------- preview ---------- */
       .preview {
-        grid-area: preview;
         display: flex;
         flex-direction: column;
         min-width: 0;
@@ -532,7 +534,7 @@
 
       /* ---------- bottom status bar ---------- */
       .bottom {
-        grid-area: status;
+        flex: none;
         border-top: 1px solid var(--line);
         background: var(--panel);
         min-width: 0;
@@ -559,7 +561,6 @@
       .progress-meta .pct { font-family: var(--mono); }
       /* ---------- right vertical log console ---------- */
       .log-panel {
-        grid-area: log;
         display: flex; flex-direction: column;
         min-width: 0; min-height: 0;
         background: var(--log-bg);
@@ -611,28 +612,33 @@
       .log-body .lv-err { color: #f06a6a; }
       .log-body .lv-ok { color: #3ecf7d; }
 
-      /* 中等宽度：两侧栏略收窄，保住中间纸面预览的可用宽 */
+      /* 中等宽度：左栏略收窄，保住右侧预览/日志的可用宽 */
       @media (max-width: 1240px) and (min-width: 881px) {
-        .app { grid-template-columns: 320px minmax(0, 1fr) 272px; }
+        #pageWrite { grid-template-columns: 320px minmax(0, 1fr); }
+        #pageMachine { grid-template-columns: minmax(360px, 500px) minmax(0, 1fr); }
       }
 
       /* ---------- mobile ---------- */
       @media (max-width: 880px) {
         body { height: auto; min-height: 100dvh; }
-        .app {
-          display: flex;
-          flex-direction: column;
-        }
-        .preview { order: 1; }
-        /* 窄屏日志栏改为预览下方固定高度区块，内部照常纵向滚动 */
-        .log-panel {
-          order: 2; flex: none; height: 220px;
+        /* 页签吸顶、状态栏吸底，中间整页纵向滚动 */
+        .tabbar { position: sticky; top: 0; padding: 8px 12px;
+          grid-template-columns: auto 1fr; }
+        .tabbar > span:last-child { display: none; }
+        .tabbar .tab-seg { min-width: 0; }
+        .page { display: flex; flex-direction: column; }
+        /* 第一页：预览在前，控制区在后 */
+        #pageWrite .preview { order: 1; }
+        #pageWrite .side { order: 2; }
+        /* 第二页：控制区在前，日志固定高度收尾 */
+        #pageMachine .side { order: 1; }
+        #pageMachine .log-panel {
+          order: 2; flex: none; height: 260px;
           border-left: 0; border-top: 1px solid var(--line);
         }
-        .side { order: 3; overflow: visible; border-right: 0; border-top: 1px solid var(--line); }
-        .bottom { order: 4; }
+        .side { overflow: visible; border-right: 0; border-top: 1px solid var(--line); }
         /* 纵向堆叠的每一块都不超视口宽 */
-        .app > * { min-width: 0; max-width: 100%; }
+        .page > * { min-width: 0; max-width: 100%; }
         /* 预览容器高度固定：100% 时纸面适配宽度，放大后在容器内
            触摸拖动/滚动平移，控制区与整页布局纹丝不动 */
         .preview-scroll {
@@ -668,8 +674,8 @@
       body { letter-spacing:-.01em; }
       .side { gap:10px; padding:16px 14px 24px; backdrop-filter:blur(20px) saturate(1.6);
         -webkit-backdrop-filter:blur(20px) saturate(1.6); }
-      .quickbar { backdrop-filter:blur(20px) saturate(1.6);
-        -webkit-backdrop-filter:blur(20px) saturate(1.6); border-bottom:1px solid var(--line); }
+      .tabbar { backdrop-filter:blur(20px) saturate(1.6);
+        -webkit-backdrop-filter:blur(20px) saturate(1.6); }
       .section { background:var(--panel-2); border-radius:var(--radius);
         padding:14px 14px 16px; }
       .section + .section { border-top:0; padding-top:14px; }
@@ -702,6 +708,31 @@
       .img-row .btn { padding:4px 10px; min-height:32px; font-size:12.5px; }
       .preset-row { display:flex; gap:6px; flex-wrap:wrap; }
       .preset-row .btn { flex:1; padding:4px 6px; min-height:34px; font-size:12.5px; }
+      /* 字体样式预览：纸面底色 canvas，主要/次要各一行示例字 */
+      .font-preview { width:100%; height:auto; display:block;
+        background:var(--paper); border:1px solid var(--line);
+        border-radius:10px; }
+      /* 文件管理（参考 FluidNC：容量条 + 列表 + 行内操作） */
+      .cap-wrap { display:flex; flex-direction:column; gap:4px; }
+      .cap-track { height:8px; border-radius:99px; overflow:hidden;
+        background:rgba(120,120,128,.18); }
+      .cap-fill { height:100%; width:0%; background:var(--accent);
+        border-radius:99px; transition:width .3s; }
+      .cap-fill.full { background:#ff3b30; }
+      .cap-text { font-size:12px; color:var(--ink-2);
+        font-variant-numeric:tabular-nums; }
+      .sd-file-row { background:var(--panel); border-color:transparent;
+        border-radius:10px; padding:8px 10px; }
+      .sd-file-row .file-ops { display:flex; gap:4px; margin-left:auto; }
+      .sd-file-row .btn { min-height:32px; padding:3px 10px; }
+      .sd-file-meta { flex:1 1 140px; min-width:0; }
+      .sd-file-meta .sd-file-name { display:block; }
+      .sd-file-meta .sd-file-size { display:block; }
+      /* 配置文件文本区 */
+      .config-text { width:100%; height:210px; min-height:120px;
+        font-family:var(--mono); font-size:12px; line-height:1.55;
+        white-space:pre; overflow:auto; resize:vertical;
+        border-radius:10px; padding:9px 11px; }
       @media (max-width: 880px) {
         .bottom { position:sticky; bottom:0; z-index:6;
           backdrop-filter:blur(20px) saturate(1.6);
@@ -712,14 +743,21 @@
     </style>
   </head>
   <body>
-    <div class="app">
-      <!-- ================= 左侧控制面板 ================= -->
+    <!-- ================= 顶部页签 ================= -->
+    <nav class="tabbar" aria-label="页面切换">
+      <span class="app-title">写字机</span>
+      <div class="seg tab-seg" role="tablist" aria-label="页面">
+        <button type="button" role="tab" id="tabWrite" data-page="write"
+          aria-selected="true" aria-pressed="true">排版书写</button>
+        <button type="button" role="tab" id="tabMachine" data-page="machine"
+          aria-selected="false" aria-pressed="false">机器管理</button>
+      </div>
+      <span></span>
+    </nav>
+
+    <!-- ================= 第一页：排版书写 ================= -->
+    <div class="page" id="pageWrite">
       <aside class="side">
-        <div class="quickbar">
-          <button type="button" class="btn" id="quickUpload">上传文档</button>
-          <button type="button" class="btn primary" id="quickStart">开始书写</button>
-          <button type="button" class="btn" id="quickDownload">下载 G-code</button>
-        </div>
         <!-- 文件上传 -->
         <section class="section" aria-labelledby="h-upload">
           <h2 id="h-upload">
@@ -851,7 +889,7 @@
               <button type="button" class="btn" id="btnGeneratePage">下载当前页</button>
               <button type="button" class="btn primary" id="btnGenerateAll">下载整个文档</button>
             </div>
-            <button type="button" class="btn block" id="btnStart">开始书写</button>
+            <button type="button" class="btn primary block" id="btnStart">开始书写</button>
             <div class="pen-row">
               <button type="button" class="btn" id="btnPause">暂停</button>
               <button type="button" class="btn" id="btnResume">继续</button>
@@ -873,6 +911,113 @@
           </div>
         </section>
 
+        <!-- 字体：主要/次要字体库统一选择（Flash 内置 + SD 各库） -->
+        <section class="section" aria-labelledby="h-fontsrc">
+          <h2 id="h-fontsrc">字体</h2>
+          <div class="stack">
+            <div>
+              <label class="field-label" for="fontPrimary">主要字体</label>
+              <select id="fontPrimary">
+                <option value="flash">Flash 内置（9574 字）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="fontSecondary">次要字体（主要缺字时查）</label>
+              <select id="fontSecondary">
+                <option value="none">无</option>
+                <option value="flash">Flash 内置（9574 字）</option>
+              </select>
+            </div>
+            <div>
+              <span class="field-label">样式预览</span>
+              <canvas class="font-preview" id="fontPreview" width="640" height="112"
+                aria-label="字体样式预览：主要与次要字体示例字"></canvas>
+              <div class="hint" id="fontPreviewHint">示例「田英章行书永」，上行主要、下行次要；缺字留空标注。</div>
+            </div>
+            <div class="hint" id="fontSrcHint">SD 字体库放根目录 fontdata/，或 fonts/字体名/（各含 latin.json + medians/）。</div>
+            <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
+          </div>
+        </section>
+
+        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
+        <section class="section" aria-labelledby="h-image">
+          <h2 id="h-image">图片解析</h2>
+          <div class="stack">
+            <div class="dropzone" id="imgDropzone">
+              <div class="dz-main">上传图片</div>
+              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
+              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
+            </div>
+            <div class="img-list" id="imgList"></div>
+            <div>
+              <label class="field-label" for="imgMode">描绘方式</label>
+              <select id="imgMode">
+                <option value="outline">轮廓描边（推荐）</option>
+                <option value="scan">扫描线填充</option>
+              </select>
+            </div>
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
+                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
+              </div>
+              <div>
+                <label class="field-label" for="imgLineSpacing">线距 mm</label>
+                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
+              </div>
+            </div>
+            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
+          </div>
+        </section>
+
+      </aside>
+
+      <!-- 纸面预览 -->
+      <main class="preview" aria-label="排版预览">
+        <div class="preview-bar">
+          <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
+          <span class="paper-hint">点纸面打字，Ctrl+Enter 分页，框选调局部样式</span>
+          <span class="spacer"></span>
+          <div class="page-ctl" role="group" aria-label="分页">
+            <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
+            <span class="page-val" id="pageIndicator">第 1 / 共 1 页</span>
+            <button type="button" id="btnNextPage" aria-label="下一页">下一页</button>
+          </div>
+          <div class="zoom-ctl" role="group" aria-label="预览缩放">
+            <button type="button" id="zoomOut" aria-label="缩小预览">−</button>
+            <span class="zoom-val" id="zoomVal">100%</span>
+            <button type="button" id="zoomIn" aria-label="放大预览">+</button>
+          </div>
+        </div>
+        <div class="preview-scroll" id="previewScroll">
+          <div class="paper" id="paper">
+            <canvas class="stroke-canvas" id="strokeCanvas" aria-label="笔画轨迹预览"></canvas>
+            <div class="margin-box" id="marginBox"></div>
+            <textarea class="paper-editor" id="writeText" spellcheck="false"
+              aria-label="书写文字：点击纸面直接打字"
+              placeholder="">老老鼠大将军
+春眠不觉晓
+处处闻啼鸟</textarea>
+            <div class="font-status" id="fontStatus" role="status">正在加载笔画数据…</div>
+            <span class="paper-corner" id="paperCorner" style="right: 8px; bottom: 6px">210 × 297 mm</span>
+          </div>
+        </div>
+        <div class="stats-bar" id="statsBar">
+          <span>字体 <b id="statFont">Flash 内置</b></span>
+          <span>书写 <b id="statWrite">—</b></span>
+          <span>版心 <b id="statArea">—</b></span>
+          <span>每行约 <b id="statChars">—</b> 字</span>
+          <span>每页约 <b id="statLines">—</b> 行</span>
+          <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
+          <span>共 <b id="statPages">1</b> 页</span>
+          <span>预计 <b id="statEst">—</b></span>
+        </div>
+      </main>
+    </div>
+
+    <!-- ================= 第二页：机器管理 ================= -->
+    <div class="page" id="pageMachine" hidden>
+      <aside class="side">
         <!-- 手动控制 -->
         <section class="section" aria-labelledby="h-manual">
           <h2 id="h-manual">
@@ -919,127 +1064,83 @@
           </div>
         </section>
 
-        <!-- 字体：主要/次要字体库统一选择（Flash 内置 + SD 各库） -->
-        <section class="section" aria-labelledby="h-fontsrc">
-          <h2 id="h-fontsrc">字体</h2>
-          <div class="stack">
-            <div>
-              <label class="field-label" for="fontPrimary">主要字体</label>
-              <select id="fontPrimary">
-                <option value="flash">Flash 内置（9574 字）</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label" for="fontSecondary">次要字体（主要缺字时查）</label>
-              <select id="fontSecondary">
-                <option value="none">无</option>
-                <option value="flash">Flash 内置（9574 字）</option>
-              </select>
-            </div>
-            <div class="hint" id="fontSrcHint">SD 字体库放根目录 fontdata/，或 fonts/字体名/（各含 latin.json + medians/）。</div>
-            <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
-          </div>
-        </section>
-
-        <!-- 上传图片解析：独立入口，描绘设置与文档图片共用管线 -->
-        <section class="section" aria-labelledby="h-image">
-          <h2 id="h-image">图片解析</h2>
-          <div class="stack">
-            <div class="dropzone" id="imgDropzone">
-              <div class="dz-main">上传图片</div>
-              <div class="dz-sub">png / jpg 等，插入纸面描绘</div>
-              <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
-            </div>
-            <div class="img-list" id="imgList"></div>
-            <div>
-              <label class="field-label" for="imgMode">描绘方式</label>
-              <select id="imgMode">
-                <option value="outline">轮廓描边（推荐）</option>
-                <option value="scan">扫描线填充</option>
-              </select>
-            </div>
-            <div class="grid-2">
-              <div>
-                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
-                <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
-              </div>
-              <div>
-                <label class="field-label" for="imgLineSpacing">线距 mm</label>
-                <input type="number" id="imgLineSpacing" min="0.2" max="2" step="0.1" value="0.5" />
-              </div>
-            </div>
-            <div class="hint">图片按占位排进纸面，可改宽高、上下移、删除；改设置后预览与 G-code 同步。</div>
-          </div>
-        </section>
-
-        <!-- SD 卡 G-code 文件 -->
-        <section class="section" aria-labelledby="h-sdfiles">
-          <h2 id="h-sdfiles">
+        <!-- 文件管理：SD / Flash 合并，列表+容量条+查看/下载/运行/删除 -->
+        <section class="section" aria-labelledby="h-files">
+          <h2 id="h-files">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-            SD 卡文件
+            文件管理
           </h2>
           <div class="stack">
-            <button type="button" class="btn block" id="btnSdRefresh">刷新 SD 卡文件列表</button>
-            <div class="hint">根目录 .gcode / .nc，可查看、下载、运行、删除。</div>
-            <div class="sd-file-list" id="sdFileList">
-              <div class="sd-empty">未刷新。</div>
+            <div class="seg" role="group" aria-label="文件来源" id="fileSrcSeg">
+              <button type="button" data-src="sd" aria-pressed="true">SD 卡</button>
+              <button type="button" data-src="flash" aria-pressed="false">Flash</button>
             </div>
-            <div class="gcode-viewer" id="sdViewer" hidden>
+            <div class="cap-wrap" id="capWrap" hidden>
+              <div class="cap-track"><div class="cap-fill" id="capFill"></div></div>
+              <div class="cap-text" id="capText"></div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn grow" id="btnFileRefresh">刷新列表</button>
+            </div>
+            <div class="hint" id="fileHint">未刷新。</div>
+            <div class="sd-file-list" id="fileList"></div>
+            <div class="gcode-viewer" id="fileViewer" hidden>
               <div class="gcode-head">
-                <span class="gcode-title" id="sdViewerTitle">文件内容</span>
-                <span class="gcode-meta" id="sdViewerMeta"></span>
+                <span class="gcode-title" id="fileViewerTitle">文件内容</span>
+                <span class="gcode-meta" id="fileViewerMeta"></span>
               </div>
-              <textarea class="gcode-text" id="sdViewerText" readonly spellcheck="false"
-                aria-label="SD 卡文件内容预览"></textarea>
+              <textarea class="gcode-text" id="fileViewerText" readonly spellcheck="false"
+                aria-label="文件内容预览"></textarea>
               <div class="gcode-actions">
-                <button type="button" class="btn" id="btnSdViewerClose">收起</button>
+                <button type="button" class="btn" id="btnFileViewerClose">收起</button>
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- 配置：友好表单与 /config 文本双向同步 -->
+        <section class="section" aria-labelledby="h-config">
+          <h2 id="h-config">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            配置
+          </h2>
+          <div class="stack">
+            <div class="grid-2">
+              <div>
+                <label class="field-label" for="cfgXSpeed">X 速度</label>
+                <div class="unit-input"><input type="number" id="cfgXSpeed" min="1" step="10" placeholder="—" /><span class="unit">mm/min</span></div>
+              </div>
+              <div>
+                <label class="field-label" for="cfgYSpeed">Y 速度</label>
+                <div class="unit-input"><input type="number" id="cfgYSpeed" min="1" step="10" placeholder="—" /><span class="unit">mm/min</span></div>
+              </div>
+              <div>
+                <label class="field-label" for="cfgAccel">加速度</label>
+                <div class="unit-input"><input type="number" id="cfgAccel" min="1" step="10" placeholder="—" /><span class="unit">mm/s²</span></div>
+              </div>
+              <div>
+                <label class="field-label" for="cfgPenUp">抬笔高度 Z</label>
+                <div class="unit-input"><input type="number" id="cfgPenUp" step="0.5" placeholder="—" /><span class="unit">mm</span></div>
+              </div>
+              <div>
+                <label class="field-label" for="cfgPenDown">落笔高度 Z</label>
+                <div class="unit-input"><input type="number" id="cfgPenDown" step="0.5" placeholder="—" /><span class="unit">mm</span></div>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="configText">配置文件（/config）</label>
+              <textarea class="config-text" id="configText" spellcheck="false"
+                placeholder="未加载。切到本页自动读取，或点「重新读取」。"></textarea>
+            </div>
+            <div class="pen-row">
+              <button type="button" class="btn" id="btnConfigLoad">重新读取</button>
+              <button type="button" class="btn" id="btnConfigSave">保存</button>
+              <button type="button" class="btn primary" id="btnConfigApply">应用</button>
+            </div>
+            <div class="hint" id="configHint">表单改动同步到文本对应键；保存写入固件，应用使配置生效。</div>
           </div>
         </section>
       </aside>
-
-      <!-- ================= 中间纸面预览 ================= -->
-      <main class="preview" aria-label="排版预览">
-        <div class="preview-bar">
-          <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点纸面打字，Ctrl+Enter 分页，框选调局部样式</span>
-          <span class="spacer"></span>
-          <div class="page-ctl" role="group" aria-label="分页">
-            <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
-            <span class="page-val" id="pageIndicator">第 1 / 共 1 页</span>
-            <button type="button" id="btnNextPage" aria-label="下一页">下一页</button>
-          </div>
-          <div class="zoom-ctl" role="group" aria-label="预览缩放">
-            <button type="button" id="zoomOut" aria-label="缩小预览">−</button>
-            <span class="zoom-val" id="zoomVal">100%</span>
-            <button type="button" id="zoomIn" aria-label="放大预览">+</button>
-          </div>
-        </div>
-        <div class="preview-scroll" id="previewScroll">
-          <div class="paper" id="paper">
-            <canvas class="stroke-canvas" id="strokeCanvas" aria-label="笔画轨迹预览"></canvas>
-            <div class="margin-box" id="marginBox"></div>
-            <textarea class="paper-editor" id="writeText" spellcheck="false"
-              aria-label="书写文字：点击纸面直接打字"
-              placeholder="">老老鼠大将军
-春眠不觉晓
-处处闻啼鸟</textarea>
-            <div class="font-status" id="fontStatus" role="status">正在加载笔画数据…</div>
-            <span class="paper-corner" id="paperCorner" style="right: 8px; bottom: 6px">210 × 297 mm</span>
-          </div>
-        </div>
-        <div class="stats-bar" id="statsBar">
-          <span>字体 <b id="statFont">Flash 内置</b></span>
-          <span>书写 <b id="statWrite">—</b></span>
-          <span>版心 <b id="statArea">—</b></span>
-          <span>每行约 <b id="statChars">—</b> 字</span>
-          <span>每页约 <b id="statLines">—</b> 行</span>
-          <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
-          <span>共 <b id="statPages">1</b> 页</span>
-          <span>预计 <b id="statEst">—</b></span>
-        </div>
-      </main>
 
       <!-- ================= 右侧竖向日志控制台 ================= -->
       <aside class="log-panel" aria-label="日志">
@@ -1050,6 +1151,8 @@
         </div>
         <div class="log-body" id="logBody" aria-live="polite"></div>
       </aside>
+
+    </div>
 
       <!-- ================= 底部状态栏 ================= -->
       <footer class="bottom">
@@ -1076,8 +1179,6 @@
           </div>
         </div>
       </footer>
-    </div>
-
     <script>
       // 全局错误兜底：任何脚本异常都写进日志区并显示在纸面上，
       // 不让页面静默空白（手机浏览器无控制台时也能看到原因）
@@ -1599,6 +1700,85 @@
             return { ok: true };
           } catch (err) {
             return { ok: false, reason: err.message };
+          }
+        },
+        /* ---- 文件管理（SD/Flash）+ 配置文件 ---- */
+        // 接口约定（新固件）：GET /sd/list、GET /flash/list 返回
+        // {mounted?, busy?, total?, used?, free?,
+        //  files:[{name, path?, size, dir?}]}，容量为字节数，
+        // 有则界面显示容量条。旧固件无 /sd/list 时回退已有的
+        // /sd/gcode/list（仅根目录 G-code）；Flash 删除走 ESP3D
+        // 现有 /files?action=delete&filename=名&path=目录。
+        // 配置：GET /config 回文本，POST /config 存文本，
+        // POST /config/apply 使配置生效。接口不存在（404/网络
+        // 失败）统一回 {ok:false, reason}，界面提示旧固件/未连接，
+        // 不抛错、不中断本地排版功能。
+        async listFiles(src) {
+          const url = src === "sd" ? "/sd/list" : "/flash/list";
+          try {
+            const res = await fetchWithTimeout(url, 15000);
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const data = await res.json();
+            return { ok: true, data };
+          } catch (err) {
+            if (src === "sd") {
+              // 旧固件回退：已有 G-code 列表接口
+              const legacy = await this.listSdGcode();
+              if (legacy.ok) return { ok: true, data: legacy.data, legacy: true };
+            }
+            return { ok: false, reason: url + " " + err.message };
+          }
+        },
+        async deleteFlashFile(path) {
+          const clean = String(path).replace(/^\//, "");
+          const slash = clean.lastIndexOf("/");
+          const dir = slash >= 0 ? "/" + clean.slice(0, slash) : "/";
+          const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+          try {
+            const res = await fetchWithTimeout("/files?action=delete"
+              + "&filename=" + encodeURIComponent(base)
+              + "&path=" + encodeURIComponent(dir), 15000, { method: "POST" });
+            const text = await res.text().catch(() => "");
+            let data = {};
+            try { data = JSON.parse(text); } catch (e) { /* 非 JSON 回复 */ }
+            if (!res.ok || (data.status && data.status !== "Ok")) {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: err.message };
+          }
+        },
+        async getConfig() {
+          try {
+            const res = await fetchWithTimeout("/config", 15000);
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true, text: await res.text() };
+          } catch (err) {
+            return { ok: false, reason: "/config " + err.message };
+          }
+        },
+        async saveConfig(text) {
+          try {
+            const res = await fetchWithTimeout("/config", 30000, {
+              method: "POST",
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+              body: text,
+            });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "/config " + err.message };
+          }
+        },
+        async applyConfig() {
+          try {
+            const res = await fetchWithTimeout("/config/apply", 30000,
+              { method: "POST" });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "/config/apply " + err.message };
           }
         },
         async runSdGcode(name) {
@@ -5806,6 +5986,7 @@
         const canvas = $("strokeCanvas");
         const paper = $("paper");
         if (!canvas || !paper) return;
+        if ($("pageWrite").hidden) return; // 在第二页：切回时再画
         layout = layout || computeLayout();
         lastLayout = layout;
         updatePageControls(layout);
@@ -7180,111 +7361,349 @@
       $("btnStop").addEventListener("click", () => { Backend.abortStream(); Backend.emergencyStop(); });
 
 
-      /* ---------------- SD 卡 G-code 文件管理 ---------------- */
+      /* ---------------- 文件管理（SD / Flash 合并） ---------------- */
+      // 参考 FluidNC 文件管理排版：来源页签 + 容量条 + 列表 +
+      // 行内查看/下载/运行/删除。SD 运行仅 .gcode/.nc；查看只
+      // 支持文本类文件（截断 64 KB），二进制请下载。
       function formatFileSize(n) {
+        n = Number(n) || 0;
         if (n < 1024) return n + " B";
         if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
-        return (n / 1048576).toFixed(2) + " MB";
+        if (n < 1073741824) return (n / 1048576).toFixed(2) + " MB";
+        return (n / 1073741824).toFixed(2) + " GB";
       }
-      let sdListToken = 0;
-      async function refreshSdFileList() {
-        const token = ++sdListToken;
-        const listEl = $("sdFileList");
-        listEl.innerHTML = '<div class="sd-empty">正在读取 SD 卡文件列表…</div>';
-        const r = await Backend.listSdGcode();
-        if (token !== sdListToken) return;  // 已有更新的一次刷新
+      let fileSrc = "sd";
+      let fileListToken = 0;
+      const FILE_TEXT_EXT = /\.(gcode|nc|txt|json|ya?ml|md|log|cfg|ini|html?|css|js)$/i;
+      const encPath = (p) => String(p).replace(/^\//, "")
+        .split("/").map(encodeURIComponent).join("/");
+      const fileUrl = (src, path) =>
+        (src === "sd" ? "/SD/" : "/") + encPath(path);
+      // 删了机器就起不来的 Flash 文件：删除前额外警告
+      const FLASH_CRITICAL = /^(index\.html(\.gz)?|font\.bin(\.gz)?|config(\.ya?ml)?|favicon\.ico)$/i;
+
+      function downloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        log("ok", "已触发下载 " + filename);
+      }
+
+      async function refreshFileList() {
+        const token = ++fileListToken;
+        const src = fileSrc;
+        const listEl = $("fileList");
+        const hint = $("fileHint");
+        listEl.innerHTML = '<div class="sd-empty">正在读取…</div>';
+        const r = await Backend.listFiles(src);
+        if (token !== fileListToken || src !== fileSrc) return;
+        $("capWrap").hidden = true;
         if (!r.ok) {
-          listEl.innerHTML = '<div class="sd-empty">读取失败（' + r.reason
-            + '）：未连接到固件（演示环境无此接口）或 SD 卡异常</div>';
-          log("warn", "SD 列表失败：" + r.reason);
+          listEl.innerHTML = '<div class="sd-empty">读取失败：未连接固件或旧固件无此接口（'
+            + r.reason + '）</div>';
+          hint.textContent = "接口不可用，本地排版不受影响。";
+          log("warn", "文件列表失败：" + r.reason);
           return;
         }
-        const data = r.data;
-        if (!data.mounted) {
-          listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，请插卡后刷新。</div>';
+        const data = r.data || {};
+        if (src === "sd" && data.mounted === false) {
+          listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，插卡后刷新。</div>';
+          hint.textContent = "SD 未挂载。";
           log("warn", "SD 未挂载");
           return;
         }
         if (data.busy) {
-          listEl.innerHTML = '<div class="sd-empty">SD 卡忙（书写进行中），结束后刷新。</div>';
-          log("warn", "SD 忙，稍后刷新");
+          listEl.innerHTML = '<div class="sd-empty">存储忙（书写进行中），结束后刷新。</div>';
+          hint.textContent = "忙，稍后刷新。";
           return;
         }
-        const files = data.files || [];
+        // 容量条：total/used（或 used+free）齐全才显示
+        const used = Number(data.used), free = Number(data.free);
+        let total = Number(data.total);
+        if (!(total > 0) && used >= 0 && free >= 0) total = used + free;
+        if (total > 0 && used >= 0) {
+          const pct = clamp(used / total * 100, 0, 100);
+          $("capWrap").hidden = false;
+          $("capFill").style.width = pct.toFixed(1) + "%";
+          $("capFill").classList.toggle("full", pct > 92);
+          $("capText").textContent = "已用 " + formatFileSize(used)
+            + " / 共 " + formatFileSize(total)
+            + (free >= 0 ? " · 剩余 " + formatFileSize(free) : "")
+            + "（" + pct.toFixed(1) + "%）";
+        }
+        const files = (Array.isArray(data) ? data
+          : data.files || data.data || [])
+          .slice()
+          .sort((a, b) => (!!b.dir - !!a.dir)
+            || String(a.path || a.name).localeCompare(String(b.path || b.name)));
+        hint.textContent = r.legacy
+          ? "旧固件：仅列根目录 G-code（/sd/list 不可用）。"
+          : (src === "sd" ? "SD 卡" : "Flash") + " 共 " + files.length + " 项。";
         if (!files.length) {
-          listEl.innerHTML = '<div class="sd-empty">SD 卡根目录没有 .gcode / .nc 文件。</div>';
-          log("info", "SD 无 G-code 文件");
+          listEl.innerHTML = '<div class="sd-empty">没有文件。</div>';
           return;
         }
         listEl.innerHTML = "";
         for (const f of files) {
+          const path = String(f.path || f.name || "").replace(/^\//, "");
+          const base = path.split("/").pop();
           const row = document.createElement("div");
           row.className = "sd-file-row";
+          const meta = document.createElement("span");
+          meta.className = "sd-file-meta";
           const name = document.createElement("span");
           name.className = "sd-file-name";
-          name.textContent = f.name;
+          name.textContent = path + (f.dir ? "/" : "");
           const size = document.createElement("span");
           size.className = "sd-file-size";
-          size.textContent = formatFileSize(f.size);
-          row.appendChild(name);
-          row.appendChild(size);
-          const mkBtn = (label, fn, danger) => {
-            const b = document.createElement("button");
-            b.type = "button";
-            b.className = "btn" + (danger ? " danger" : "");
-            b.textContent = label;
-            b.addEventListener("click", fn);
-            row.appendChild(b);
-          };
-          mkBtn("查看", async () => {
-            log("info", "读取 /" + f.name + " …");
-            const v = await Backend.viewSdGcode(f.name);
-            if (!v.ok) {
-              log("err", "查看 /" + f.name + " 失败：" + v.reason);
-              return;
+          size.textContent = f.dir ? "文件夹" : formatFileSize(f.size);
+          meta.append(name, size);
+          row.appendChild(meta);
+          if (!f.dir) {
+            const ops = document.createElement("span");
+            ops.className = "file-ops";
+            const mkBtn = (label, fn, danger) => {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.className = "btn" + (danger ? " danger" : "");
+              b.textContent = label;
+              b.addEventListener("click", fn);
+              ops.appendChild(b);
+            };
+            mkBtn("查看", async () => {
+              if (!FILE_TEXT_EXT.test(base)) {
+                log("warn", base + " 非文本文件，不预览，请下载");
+                return;
+              }
+              log("info", "读取 " + path + " …");
+              let text, truncated = false, totalSize = f.size;
+              // SD 根目录 G-code 走已有流式查看接口（带截断标记）
+              if (src === "sd" && !path.includes("/")
+                  && /\.(gcode|nc)$/i.test(base)) {
+                const v = await Backend.viewSdGcode(base);
+                if (!v.ok) { log("err", "查看失败：" + v.reason); return; }
+                text = v.text; truncated = v.truncated;
+                totalSize = v.size || f.size;
+              } else {
+                try {
+                  const res = await fetchWithTimeout(fileUrl(src, path), 60000);
+                  if (!res.ok) throw new Error("HTTP " + res.status);
+                  text = await res.text();
+                  if (text.length > 65536) {
+                    text = text.slice(0, 65536);
+                    truncated = true;
+                  }
+                } catch (err) {
+                  log("err", "查看 " + path + " 失败：" + err.message);
+                  return;
+                }
+              }
+              $("fileViewer").hidden = false;
+              $("fileViewerTitle").textContent = path;
+              $("fileViewerMeta").textContent = formatFileSize(totalSize)
+                + (truncated ? "（仅预览前 64 KB）" : "");
+              $("fileViewerText").value = text
+                + (truncated ? "\n…（已截断，完整内容请下载）" : "");
+              $("fileViewer").scrollIntoView({ behavior: "smooth", block: "nearest" });
+              log("ok", "已加载 " + path + " 预览");
+            });
+            mkBtn("下载", async () => {
+              try {
+                const res = await fetchWithTimeout(fileUrl(src, path), 120000);
+                if (!res.ok) throw new Error("HTTP " + res.status);
+                if (FILE_TEXT_EXT.test(base)) {
+                  await downloadGcode(await res.text(), base);
+                } else {
+                  downloadBlob(await res.blob(), base);
+                }
+              } catch (err) {
+                log("err", "下载 " + path + " 失败：" + err.message);
+              }
+            });
+            if (src === "sd" && /\.(gcode|nc)$/i.test(base)) {
+              mkBtn("运行", async () => {
+                if (!window.confirm("在写字机上运行 /" + path
+                    + "？确认纸张与笔已就位。")) return;
+                await Backend.runSdGcode(path);
+              });
             }
-            $("sdViewer").hidden = false;
-            $("sdViewerTitle").textContent = "/" + f.name;
-            $("sdViewerMeta").textContent = formatFileSize(v.size || f.size)
-              + (v.truncated ? "（内容较大，仅预览前 64 KB）" : "");
-            $("sdViewerText").value = v.text
-              + (v.truncated ? "\n…（已截断，完整内容请下载查看）" : "");
-            log("ok", "已加载 /" + f.name + " 内容预览"
-              + (v.truncated ? "（截断至前 64 KB）" : ""));
-          });
-          mkBtn("下载", async () => {
-            try {
-              const res = await fetchWithTimeout(
-                "/SD/" + encodeURIComponent(f.name), 60000);
-              if (!res.ok) throw new Error("HTTP " + res.status);
-              await downloadGcode(await res.text(), f.name);
-            } catch (err) {
-              log("err", "下载 /" + f.name + " 失败：" + err.message);
-            }
-          });
-          mkBtn("运行", async () => {
-            if (!window.confirm("确定要在写字机上运行 /" + f.name
-                + " 吗？请确认纸张与笔已就位。")) return;
-            await Backend.runSdGcode(f.name);
-          });
-          mkBtn("删除", async () => {
-            if (!window.confirm("确定要删除 SD 卡上的 /" + f.name
-                + " 吗？删除后无法恢复。")) return;
-            const d = await Backend.deleteSdGcode(f.name);
-            if (d.ok) {
-              log("ok", "已删除 /" + f.name);
-              refreshSdFileList();
-            } else {
-              log("err", "删除 /" + f.name + " 失败：" + d.reason);
-            }
-          }, true);
+            mkBtn("删除", async () => {
+              const critical = src === "flash" && FLASH_CRITICAL.test(base);
+              if (!window.confirm((critical
+                    ? "⚠️ " + base + " 是机器必需文件，删了可能开不了机/没字体！\n"
+                    : "")
+                  + "删除 " + (src === "sd" ? "SD 卡" : "Flash")
+                  + " 上的 " + path + "？无法恢复。")) return;
+              const d = src === "sd"
+                ? await Backend.deleteSdGcode(path)
+                : await Backend.deleteFlashFile(path);
+              if (d.ok) {
+                log("ok", "已删除 " + path);
+                refreshFileList();
+              } else {
+                log("err", "删除 " + path + " 失败：" + d.reason);
+              }
+            }, true);
+            row.appendChild(ops);
+          }
           listEl.appendChild(row);
         }
-        log("ok", "SD 文件 " + files.length + " 个");
+        log("ok", (src === "sd" ? "SD" : "Flash") + " 文件 " + files.length + " 项");
       }
-      $("btnSdRefresh").addEventListener("click", refreshSdFileList);
-      $("btnSdViewerClose").addEventListener("click", () => {
-        $("sdViewer").hidden = true;
+      bindSeg("fileSrcSeg", "src", (v) => {
+        fileSrc = v;
+        $("fileViewer").hidden = true;
+        refreshFileList();
+      });
+      $("btnFileRefresh").addEventListener("click", refreshFileList);
+      $("btnFileViewerClose").addEventListener("click", () => {
+        $("fileViewer").hidden = true;
+      });
+
+      /* ---------------- 配置（/config 文本 + 友好表单双向同步） ---------------- */
+      // 文本格式不预设：逐行解析 key: value / key = value，
+      // YAML 缩进拼出路径（如 axes.x.max_rate_mm_per_min）。
+      // 表单字段按候选键名匹配；文本里没有对应键时在末尾追加
+      // 规范键名并提示确认。未成功读取配置前表单不回写文本，
+      // 防止拿半截配置覆盖固件。
+      let configLoaded = false;
+      const CFG_FIELDS = [
+        { id: "cfgXSpeed", label: "X 速度", appendKey: "x_max_rate_mm_per_min",
+          test: (full, key) => /(^|\.)x\.(max_rate|max_rate_mm_per_min|speed)$/.test(full)
+            || ["x_max_rate", "x_max_rate_mm_per_min", "max_rate_x"].includes(key) },
+        { id: "cfgYSpeed", label: "Y 速度", appendKey: "y_max_rate_mm_per_min",
+          test: (full, key) => /(^|\.)y\.(max_rate|max_rate_mm_per_min|speed)$/.test(full)
+            || ["y_max_rate", "y_max_rate_mm_per_min", "max_rate_y"].includes(key) },
+        { id: "cfgAccel", label: "加速度", appendKey: "acceleration_mm_per_sec2",
+          test: (full, key) => ["acceleration", "acceleration_mm_per_sec2",
+            "accel", "x_acceleration", "y_acceleration"].includes(key) },
+        { id: "cfgPenUp", label: "抬笔高度", appendKey: "pen_up_z",
+          test: (full, key) => ["pen_up_z", "pen_up", "z_pen_up"].includes(key) },
+        { id: "cfgPenDown", label: "落笔高度", appendKey: "pen_down_z",
+          test: (full, key) => ["pen_down_z", "pen_down", "z_pen_down"].includes(key) },
+      ];
+      // 逐行解析：返回 [{indent, key, value, full, valueStart, valueEnd}]
+      // （valueStart/End 为该行内值 token 的起止下标，回写时只换值）
+      function parseConfigLines(text) {
+        const out = [];
+        const stack = []; // [{indent, key}]
+        for (const raw of text.split("\n")) {
+          const m = raw.match(/^(\s*)([\w.-]+)\s*[:=]\s*([^\s#]+)?/);
+          if (!m || raw.trimStart().startsWith("#")) { out.push(null); continue; }
+          const indent = m[1].replace(/\t/g, "  ").length;
+          while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+          const key = m[2].toLowerCase();
+          const full = stack.map((s) => s.key).concat(key).join(".");
+          let valueStart = -1, valueEnd = -1;
+          if (m[3] != null) {
+            valueStart = raw.indexOf(m[3], m[1].length + m[2].length);
+            valueEnd = valueStart + m[3].length;
+          }
+          out.push({ indent, key, full, value: m[3],
+            valueStart, valueEnd });
+          if (m[3] == null) stack.push({ indent, key }); // 段标题
+        }
+        return out;
+      }
+      function syncConfigForm() {
+        const lines = parseConfigLines($("configText").value);
+        for (const field of CFG_FIELDS) {
+          const hit = lines.find((l) => l && l.value != null
+            && field.test(l.full, l.key));
+          $(field.id).value = hit ? hit.value : "";
+          $(field.id).placeholder = hit ? "" : "文本无此键";
+        }
+      }
+      function applyConfigField(field, value) {
+        const ta = $("configText");
+        const rawLines = ta.value.split("\n");
+        const parsed = parseConfigLines(ta.value);
+        let hits = 0;
+        parsed.forEach((l, i) => {
+          if (l && l.value != null && field.test(l.full, l.key)) {
+            rawLines[i] = rawLines[i].slice(0, l.valueStart) + value
+              + rawLines[i].slice(l.valueEnd);
+            hits++;
+          }
+        });
+        if (!hits) {
+          if (ta.value && !ta.value.endsWith("\n")) rawLines.push("");
+          rawLines.push(field.appendKey + ": " + value);
+          $("configHint").textContent = "文本无「" + field.label
+            + "」对应键，已在末尾追加 " + field.appendKey
+            + "，请确认固件识别此键再保存。";
+          log("warn", "配置无 " + field.label + " 键，已追加 " + field.appendKey);
+        }
+        ta.value = rawLines.join("\n");
+      }
+      for (const field of CFG_FIELDS) {
+        $(field.id).addEventListener("change", () => {
+          const v = $(field.id).value.trim();
+          if (!v) return;
+          if (!configLoaded) {
+            $("configHint").textContent = "尚未成功读取配置，表单暂不回写（防半截覆盖）。先点「重新读取」。";
+            return;
+          }
+          applyConfigField(field, v);
+          log("info", "配置表单：" + field.label + " = " + v + "（已同步文本，未保存）");
+        });
+      }
+      let configSyncTimer = null;
+      $("configText").addEventListener("input", () => {
+        clearTimeout(configSyncTimer);
+        configSyncTimer = setTimeout(syncConfigForm, 300);
+      });
+      async function loadConfig() {
+        const r = await Backend.getConfig();
+        if (!r.ok) {
+          configLoaded = false;
+          $("configHint").textContent = "读取失败：未连接固件或旧固件无 /config 接口（"
+            + r.reason + "）。";
+          log("warn", "配置读取失败：" + r.reason);
+          return;
+        }
+        configLoaded = true;
+        $("configText").value = r.text;
+        syncConfigForm();
+        $("configHint").textContent = "已读取（" + formatFileSize(r.text.length)
+          + "）。改完点「保存」，再点「应用」生效。";
+        log("ok", "配置已读取");
+      }
+      $("btnConfigLoad").addEventListener("click", loadConfig);
+      $("btnConfigSave").addEventListener("click", async () => {
+        const text = $("configText").value;
+        if (!text.trim()) {
+          log("warn", "配置文本为空，不保存");
+          $("configHint").textContent = "文本为空，已阻止保存。";
+          return;
+        }
+        if (!window.confirm("保存配置到固件？将覆盖现有 /config。")) return;
+        const r = await Backend.saveConfig(text);
+        if (r.ok) {
+          configLoaded = true;
+          $("configHint").textContent = "已保存。点「应用」使配置生效。";
+          log("ok", "配置已保存");
+        } else {
+          $("configHint").textContent = "保存失败（" + r.reason + "）：未连接或旧固件。";
+          log("err", "配置保存失败：" + r.reason);
+        }
+      });
+      $("btnConfigApply").addEventListener("click", async () => {
+        if (!window.confirm("应用配置？确认机器空闲（应用可能重启固件）。")) return;
+        const r = await Backend.applyConfig();
+        if (r.ok) {
+          $("configHint").textContent = "已应用。";
+          log("ok", "配置已应用");
+        } else {
+          $("configHint").textContent = "应用失败（" + r.reason + "）：未连接或旧固件。";
+          log("err", "配置应用失败：" + r.reason);
+        }
       });
 
       /* ---------------- 图片解析区 ---------------- */
@@ -7535,20 +7954,45 @@
       }
       // 手机浏览器地址栏收起/页面恢复/旋转后容器尺寸才定型：
       // 这些时机强制重排重绘，避免预览停在空白或旧尺寸
-      // 左侧分组折叠：标题点击折叠/展开；手动控制/字体/SD 默认
-      // 折叠，文档/排版/生成与书写默认展开，别堆满一屏
+      // 分组折叠：标题点击折叠/展开；仅图片解析默认折叠，
+      // 其余（含字体样式预览、第二页手动/文件/配置）默认展开
       document.querySelectorAll(".side .section").forEach((sec) => {
         const h = sec.querySelector("h2");
         if (!h) return;
-        if (["h-manual", "h-fontsrc", "h-sdfiles", "h-image"].includes(h.id)) {
+        if (["h-image"].includes(h.id)) {
           sec.classList.add("folded");
         }
         h.title = "点击折叠/展开";
         h.addEventListener("click", () => sec.classList.toggle("folded"));
       });
-      $("quickUpload").addEventListener("click", () => $("fileInput").click());
-      $("quickStart").addEventListener("click", () => $("btnStart").click());
-      $("quickDownload").addEventListener("click", () => $("btnGenerateAll").click());
+      /* ---------------- 页签切换（两页） ---------------- */
+      let machinePageLoaded = false;
+      function switchPage(page) {
+        const write = page !== "machine";
+        $("pageWrite").hidden = !write;
+        $("pageMachine").hidden = write;
+        [["tabWrite", write], ["tabMachine", !write]].forEach(([id, on]) => {
+          $(id).setAttribute("aria-selected", String(on));
+          $(id).setAttribute("aria-pressed", String(on));
+        });
+        try {
+          localStorage.setItem("wm-page", write ? "write" : "machine");
+        } catch (e) { /* 忽略 */ }
+        if (write) {
+          updatePreview(); // 隐藏期间没画的预览切回时补画
+        } else if (!machinePageLoaded) {
+          machinePageLoaded = true;
+          refreshFileList();
+          loadConfig();
+        }
+      }
+      $("tabWrite").addEventListener("click", () => switchPage("write"));
+      $("tabMachine").addEventListener("click", () => switchPage("machine"));
+      try {
+        if (localStorage.getItem("wm-page") === "machine") {
+          switchPage("machine");
+        }
+      } catch (e) { /* 忽略 */ }
       window.addEventListener("load", () => updatePreview());
       window.addEventListener("pageshow", () => updatePreview());
       window.addEventListener("orientationchange", () => {
@@ -7558,6 +8002,116 @@
       log("info", "就绪：主要字体 " + fontLibName(fontPrimary)
         + "，次要 " + fontLibName(fontSecondary));
       // 字体选择：选项随 SD 检测结果刷新（Flash + 各 SD 库）
+      // 字体样式预览：示例字主要/次要各一行。按指定库查字
+      // （lookupInSource），不走 loadCharStrokes 的主次合并，
+      // 这样能看清每个库自己的字形与缺字。缺字留空标注「缺」，
+      // 库未加载/SD 未挂载标注「未加载」。
+      let fontPreviewToken = 0;
+      async function refreshFontPreview() {
+        const canvas = $("fontPreview");
+        if (!canvas) return;
+        const token = ++fontPreviewToken;
+        const rows = [{ label: "主要", src: fontPrimary }];
+        if (fontSecondary !== "none") {
+          rows.push({ label: "次要", src: fontSecondary });
+        }
+        const chars = Array.from("田英章行书永");
+        if (rows.some((r) => fontLibPath(r.src))) {
+          await checkFontLibrary().catch(() => null);
+        }
+        const data = await Promise.all(rows.map(async (row) => ({
+          row,
+          glyphs: await Promise.all(chars.map(async (ch) => {
+            if (fontLibPath(row.src) && fontStatusInfo
+                && !fontStatusInfo.mounted) return false;
+            try {
+              return await lookupInSource(row.src, ch, false,
+                ch.codePointAt(0));
+            } catch (e) { return false; }
+          })),
+        })));
+        if (token !== fontPreviewToken) return; // 已有更新的一次刷新
+        const W = 640, rowH = 112, labelW = 108;
+        canvas.width = W;
+        canvas.height = rowH * rows.length;
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, W, canvas.height);
+        const cell = (W - labelW - 12) / chars.length;
+        const missing = [];
+        data.forEach(({ row, glyphs }, ri) => {
+          const y0 = ri * rowH;
+          if (ri > 0) {
+            ctx.strokeStyle = "rgba(0,0,0,0.1)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(12, y0 + 0.5);
+            ctx.lineTo(W - 12, y0 + 0.5);
+            ctx.stroke();
+          }
+          // 行标签：主要/次要 + 库名（过长截断）
+          ctx.fillStyle = "#232a35";
+          ctx.font = "600 25px system-ui, sans-serif";
+          ctx.textBaseline = "middle";
+          ctx.fillText(row.label, 14, y0 + rowH / 2 - 17);
+          ctx.fillStyle = "rgba(35,42,53,0.55)";
+          ctx.font = "19px system-ui, sans-serif";
+          let libName = fontLibName(row.src);
+          while (libName.length > 1
+              && ctx.measureText(libName).width > labelW - 18) {
+            libName = libName.slice(0, -2) + "…";
+          }
+          ctx.fillText(libName, 14, y0 + rowH / 2 + 19);
+          glyphs.forEach((medians, ci) => {
+            const cx = labelW + ci * cell;
+            const pad = 7, box = cell - pad * 2;
+            const gx = cx + pad, gy = y0 + (rowH - box) / 2;
+            if (medians && medians.length) {
+              // medians 为 1024 字格坐标，y 向上（与 strokePointsMm
+              // 同一换算：距格顶比例 = 1 - (y+124)/1024）
+              ctx.strokeStyle = "#232a35";
+              ctx.lineWidth = 3.4;
+              ctx.lineCap = "round";
+              ctx.lineJoin = "round";
+              for (const stroke of medians) {
+                if (!stroke.length) continue;
+                ctx.beginPath();
+                stroke.forEach((pt, i) => {
+                  const x = gx + pt[0] / GLYPH_GRID * box;
+                  const y = gy + (1 - (pt[1] + GLYPH_Y_OFFSET)
+                    / GLYPH_GRID) * box;
+                  if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                });
+                ctx.stroke();
+              }
+            } else {
+              // 缺字/未加载：虚线框留空 + 标注
+              const failed = medians === false;
+              if (!failed) missing.push(row.label + "「" + chars[ci] + "」");
+              ctx.strokeStyle = "rgba(0,0,0,0.28)";
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([6, 5]);
+              ctx.strokeRect(gx, gy, box, box);
+              ctx.setLineDash([]);
+              ctx.fillStyle = "rgba(35,42,53,0.35)";
+              ctx.font = "34px system-ui, sans-serif";
+              ctx.textAlign = "center";
+              ctx.fillText(chars[ci], gx + box / 2, gy + box / 2 - 12);
+              ctx.fillStyle = failed ? "rgba(35,42,53,0.55)" : "#c62f2f";
+              ctx.font = "19px system-ui, sans-serif";
+              ctx.fillText(failed ? "未加载" : "缺",
+                gx + box / 2, gy + box / 2 + 24);
+              ctx.textAlign = "left";
+            }
+          });
+        });
+        const hint = $("fontPreviewHint");
+        if (hint) {
+          hint.textContent = missing.length
+            ? "缺字：" + missing.join("、") + "（书写时查次要库，都缺则留空）。"
+            : "示例「田英章行书永」，上行主要"
+              + (rows.length > 1 ? "、下行次要" : "") + "；缺字留空标注。";
+        }
+      }
       function refreshFontOptions() {
         const pri = $("fontPrimary"), sec = $("fontSecondary");
         if (!pri || !sec) return;
@@ -7597,6 +8151,7 @@
         const sf = $("statFont");
         if (sf) sf.textContent = fontLibName(fontPrimary)
           + (fontSecondary !== "none" ? " + " + fontLibName(fontSecondary) : "");
+        refreshFontPreview().catch(() => {});
       }
       (function initFontSourceUI() {
         const pri = $("fontPrimary"), sec = $("fontSecondary");
