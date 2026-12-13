@@ -99,8 +99,9 @@
       .tabbar .tab-seg { min-width: min(430px, 72vw); }
       .tabbar .tab-seg button { min-height: 36px; padding: 5px 18px; font-size: 14px; }
       .page { flex: 1; min-height: 0; display: grid; }
-      #pageWrite { grid-template-columns: 352px minmax(0, 1fr); }
-      #pageMachine, #pageWifi { grid-template-columns: minmax(400px, 600px) minmax(0, 1fr); }
+      #pageWrite, #pageImage { grid-template-columns: 352px minmax(0, 1fr); }
+      #pageMachine { grid-template-columns: minmax(480px, 980px) minmax(340px, 1fr); }
+      #pageWifi { grid-template-columns: minmax(480px, 880px) minmax(320px, 1fr); }
 
       /* ---------- sidebar ---------- */
       .side {
@@ -281,6 +282,13 @@
       /* settings grids */
       .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
       .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+      .grid-4 input[type="number"] { padding: 6px 4px; text-align: center;
+        -moz-appearance: textfield; appearance: textfield; }
+      .grid-4 input[type="number"]::-webkit-inner-spin-button,
+      .grid-4 input[type="number"]::-webkit-outer-spin-button {
+        -webkit-appearance: none; margin: 0; }
+      .grid-4 .unit-input input { padding-right: 22px; }
+      .grid-4 .unit-input .unit { right: 5px; font-size: 10px; }
       .unit-input { position: relative; }
       .unit-input input { padding-right: 30px; }
       .unit-input .unit {
@@ -614,8 +622,8 @@
 
       /* 中等宽度：左栏略收窄，保住右侧预览/日志的可用宽 */
       @media (max-width: 1240px) and (min-width: 881px) {
-        #pageWrite { grid-template-columns: 320px minmax(0, 1fr); }
-        #pageMachine, #pageWifi { grid-template-columns: minmax(360px, 500px) minmax(0, 1fr); }
+        #pageWrite, #pageImage { grid-template-columns: 320px minmax(0, 1fr); }
+        #pageMachine, #pageWifi { grid-template-columns: minmax(400px, 560px) minmax(300px, 1fr); }
       }
 
       /* ---------- mobile ---------- */
@@ -628,8 +636,8 @@
         .tabbar .tab-seg { min-width: 0; }
         .page { display: flex; flex-direction: column; }
         /* 第一页：预览在前，控制区在后 */
-        #pageWrite .preview { order: 1; }
-        #pageWrite .side { order: 2; }
+        #pageWrite .preview, #pageImage .preview { order: 1; }
+        #pageWrite .side, #pageImage .side { order: 2; }
         /* 第二/三页：控制区在前，日志/说明固定高度收尾 */
         #pageMachine .side, #pageWifi .side { order: 1; }
         #pageMachine .log-panel, #pageWifi .log-panel {
@@ -750,6 +758,16 @@
           -webkit-backdrop-filter:blur(20px) saturate(1.6); }
         .task-ctl { flex:1 1 100%; }
         .task-ctl .btn { flex:1; min-height:44px; }
+      }
+      /* 宽屏桌面：机器/WiFi 左栏卡片双列排布填满宽度 */
+      @media (min-width: 1280px) {
+        #pageMachine .side, #pageWifi .side {
+          display: grid; grid-template-columns: 1fr 1fr;
+          align-content: start; gap: 12px;
+        }
+        #pageMachine .side > .section, #pageWifi .side > .section {
+          min-width: 0;
+        }
       }
     </style>
   </head>
@@ -1057,7 +1075,7 @@
       <main class="preview" aria-label="图片预览">
         <div class="preview-bar"><span class="paper-info" id="soloPaperInfo">—</span>
         <span class="paper-hint">预览为书写轨迹</span></div>
-        <div class="preview-scroll"><div class="paper" id="soloPaperEl">
+        <div class="preview-scroll" id="soloPreviewScroll"><div class="paper" id="soloPaperEl">
           <canvas class="stroke-canvas" id="soloCanvas" aria-label="图片轨迹预览"></canvas>
           <div class="margin-box" id="soloMarginBox"></div>
         </div></div>
@@ -1347,7 +1365,10 @@
           } catch (e) { /* 兜底本身不再抛错 */ }
         }
         window.addEventListener("error", function (e) {
-          showErr(e && e.message ? e.message : "未知错误");
+          var msg = e && e.message ? e.message : "未知错误";
+          // ResizeObserver 循环通知是浏览器良性提示（回调已 rAF 防抖），不弹给用户
+          if (/ResizeObserver loop/.test(msg)) return;
+          showErr(msg);
         });
         window.addEventListener("unhandledrejection", function (e) {
           var r = e && e.reason;
@@ -6103,7 +6124,8 @@
           const availH = Math.max(240, scroll.clientHeight - 48);
           width = Math.min(availW, availH * s.paperWidthMm / s.paperHeightMm);
         }
-        paper.style.width = Math.round(width * state.zoom) + "px";
+        const px = Math.round(width * state.zoom) + "px";
+        if (paper.style.width !== px) paper.style.width = px;
       }
       // 文档图片：正文 \uFFFC 占位按序对应 state.docImages
       function imageForPlacement(p) {
@@ -7280,11 +7302,29 @@
         pendingTap = null;
         applyPaperCursor(tap.best, tap.shiftKey, tap.anchorCp);
       });
-      if ("ResizeObserver" in window) {
-        new ResizeObserver(() => drawPreview()).observe($("previewScroll"));
-      } else {
-        window.addEventListener("resize", () => drawPreview());
+      // 预览容器尺寸变化时重绘：rAF 合并 + 尺寸未变跳过，
+      // 回调里改纸面宽度不再触发 ResizeObserver 循环报错
+      function observePreview(el, draw) {
+        if (!el) return;
+        let lastW = 0, lastH = 0, queued = false;
+        const schedule = () => {
+          if (queued) return;
+          queued = true;
+          requestAnimationFrame(() => {
+            queued = false;
+            const w = el.clientWidth, h = el.clientHeight;
+            if (Math.abs(w - lastW) < 1 && Math.abs(h - lastH) < 1) return;
+            lastW = w; lastH = h;
+            draw();
+          });
+        };
+        if ("ResizeObserver" in window) {
+          new ResizeObserver(schedule).observe(el);
+        } else {
+          window.addEventListener("resize", schedule);
+        }
       }
+      observePreview($("previewScroll"), () => drawPreview());
 
 
       // 上传文档自动匹配排版设置：纸张（匹配 A4/B5/A5 或自定义）、
@@ -8307,6 +8347,20 @@
         box.style.bottom = m.bottom / s.paperHeightMm * 100 + "%";
         $("soloPaperInfo").textContent = s.paper + " · "
           + s.paperWidthMm + " × " + s.paperHeightMm + " mm";
+        const scroll = $("soloPreviewScroll");
+        if (scroll && scroll.clientWidth > 0) {
+          let width;
+          if (window.innerWidth <= 880) {
+            width = Math.min(540, Math.max(240, scroll.clientWidth - 24));
+          } else {
+            const availW = Math.max(240, scroll.clientWidth - 40);
+            const availH = Math.max(240, scroll.clientHeight - 48);
+            width = Math.min(availW,
+              availH * s.paperWidthMm / s.paperHeightMm);
+          }
+          const px = Math.round(width) + "px";
+          if (paper.style.width !== px) paper.style.width = px;
+        }
         const rect = paper.getBoundingClientRect();
         if (rect.width < 10) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -8438,6 +8492,7 @@
         lines.push("G0 X0 Y0 ; return to origin", "M2");
         return lines.join("\n") + "\n";
       }
+      observePreview($("soloPreviewScroll"), () => drawSolo());
       $("btnSoloDownload").addEventListener("click", async () => {
         const g = generateSoloGcode(); if (!g) return;
         showGcodeViewer(g, "图片 · " + soloImg.name, "image.gcode");
