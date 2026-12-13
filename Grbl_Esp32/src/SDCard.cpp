@@ -80,8 +80,17 @@ boolean openFile(fs::FS& fs, const char* path) {
     if (!sd_try_claim(SDState::BusyPrinting)) {
         return false;
     }
+    if (!path || !path[0]) {
+        set_sd_state(SDState::Idle);
+        return false;
+    }
     myFile = fs.open(path);
-    if (!myFile) {
+    if (!myFile || myFile.isDirectory()) {
+        // 目录不是可打印文件：旧代码会把目录当文件打开成功，
+        // 后续 readFileLine 读不到内容却占着 BusyPrinting。
+        if (myFile) {
+            myFile.close();
+        }
         set_sd_state(SDState::Idle);
         //report_status_message(Error::FsFailedRead, CLIENT_SERIAL);
         return false;
@@ -136,8 +145,8 @@ boolean readFileLine(char* line, int maxlen) {
 
 // return a percentage complete 50.5 = 50.5%
 float sd_report_perc_complete() {
-    if (!myFile) {
-        return 0.0;
+    if (!myFile || myFile.size() == 0) {
+        return 0.0;  // 空文件除零保护
     }
     return (float)myFile.position() / (float)myFile.size() * 100.0f;
 }
@@ -168,6 +177,11 @@ static bool          sd_mounted = false;
 // 的卡卸掉，而 sd_mounted 还是 true，从此永远挂不回来。
 // sd_mux 只保护这几个标志的查-改原子性，不在临界区里做挂载。
 static volatile bool sd_mounting = false;
+// 无卡/挂载失败负缓存：失败后 5 秒内 get_sd_state 直接报
+// NotPresent，不再每次状态查询都跑 3 次 sdmmc 挂载尝试
+// （网页 2 秒轮询时无卡会反复卡住几百毫秒）。插卡后最多等 5 秒。
+static uint32_t sd_mount_fail_ms    = 0;
+static bool     sd_mount_fail_valid = false;
 static portMUX_TYPE  sd_mux      = portMUX_INITIALIZER_UNLOCKED;
 
 bool sd_try_claim(SDState busy) {
@@ -237,7 +251,8 @@ bool SdMmcFS::begin() {
         return false;
     }
     _impl->mountpoint("/sd");
-    sd_mounted        = true;
+    sd_mounted          = true;
+    sd_mount_fail_valid = false;
     sd_mount_error[0] = '\0';
     sd_mounting       = false;
     return true;
@@ -331,14 +346,49 @@ SDState get_sd_state(bool refresh) {
     // 进来直接看到 Busy 返回，不会并发 begin()，也不会把挂载方
     // 的结果状态（Idle/NotPresent）踩掉。旧写法只查 sd_mounting
     // 布尔量，查-改之间有窗口，两个核能同时穿过去。
+    // 已挂载：先探活再报 Idle。没有 CD 引脚时拔卡不会有任何
+    // 信号，旧代码 sd_mounted 永远 true、所有操作对着已拔的卡
+    // 失败还报 mounted。探活 = 打开根目录，失败即失效挂载
+    // （SD.end 卸载 VFS），并记负缓存，5 秒后才允许重挂。
+    // 探活期间把状态占为 BusyParsing，防另一任务同时 claim
+    // 后与探活并发碰卡；探活成功恢复 Idle。
     portENTER_CRITICAL(&sd_mux);
-    if (sd_state == SDState::Idle && sd_mounted) {
+    if (sd_state == SDState::Idle && sd_mounted && !sd_mounting) {
+        sd_state = SDState::BusyParsing;
         portEXIT_CRITICAL(&sd_mux);
-        return SDState::Idle;  // 已挂载绝不卸载重挂
+        File root = SD.open("/");
+        bool alive = root && root.isDirectory();
+        if (root) {
+            root.close();
+        }
+        if (alive) {
+            sd_state = SDState::Idle;
+            return SDState::Idle;  // 已挂载且活着，绝不卸载重挂
+        }
+        // 卡已拔/无响应：先置 NotPresent（SD.end 只允许 Idle/
+        // NotPresent 时卸载），再卸载失效挂载。
+        sd_state = SDState::NotPresent;
+        SD.end();
+        snprintf(sd_mount_error, sizeof(sd_mount_error), "SD card not responding (removed?)");
+        sd_mount_fail_ms    = millis();
+        sd_mount_fail_valid = true;
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD card lost: %s", sd_mount_error);
+        return SDState::NotPresent;
     }
     if (sd_mounting) {
         portEXIT_CRITICAL(&sd_mux);
         return SDState::BusyParsing;  // 正在挂载/卸载，按忙处理
+    }
+    if (sd_state == SDState::Idle && sd_mounted) {
+        // 挂载/卸载进行中但状态还是 Idle：按忙处理，不并发碰卡
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::BusyParsing;
+    }
+    // 负缓存：上次挂载失败 5 秒内直接报无卡，不重试挂载
+    if (sd_mount_fail_valid && (uint32_t)(millis() - sd_mount_fail_ms) < 5000) {
+        portEXIT_CRITICAL(&sd_mux);
+        sd_state = SDState::NotPresent;
+        return SDState::NotPresent;
     }
     sd_state = SDState::BusyParsing;
     portEXIT_CRITICAL(&sd_mux);
@@ -356,7 +406,9 @@ SDState get_sd_state(bool refresh) {
             return sd_state;
         }
     }
-    sd_state = SDState::NotPresent;
+    sd_state            = SDState::NotPresent;
+    sd_mount_fail_ms    = millis();  // 负缓存 5 秒，见上
+    sd_mount_fail_valid = true;
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
                    sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
     return sd_state;
@@ -368,8 +420,11 @@ SDState set_sd_state(SDState state) {
 }
 
 void sd_get_current_filename(char* name) {
-    if (myFile) {
-        strcpy(name, myFile.name());
+    // 调用方缓冲均为 char[50]（Protocol.cpp/Report.cpp），签名
+    // 无长度参数，只能按 50 上界截断，防长文件名溢出。
+    if (myFile && myFile.name()) {
+        strncpy(name, myFile.name(), 49);
+        name[49] = 0;
     } else {
         name[0] = 0;
     }

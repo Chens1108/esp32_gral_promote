@@ -265,6 +265,176 @@ namespace WebUI {
 #    endif
     }
 
+
+    // ---- 写字机：公共校验/转义（原 json_escape 只在 ENABLE_SD_CARD
+    // 段内定义，WiFi 接口也用它，无 SD 构建会编不过，移到这里）----
+    // JSON 字符串转义。文件名/字体名可能含中文/空格/引号，
+    // 只转义引号、反斜杠和控制字符，UTF-8 字节原样输出。
+    static String json_escape(const String& s) {
+        String out;
+        out.reserve(s.length() + 8);
+        for (size_t i = 0; i < s.length(); i++) {
+            uint8_t c = (uint8_t)s[i];
+            switch (c) {
+                case '"':
+                    out += "\\\"";
+                    break;
+                case '\\':
+                    out += "\\\\";
+                    break;
+                case '\b':
+                    out += "\\b";
+                    break;
+                case '\f':
+                    out += "\\f";
+                    break;
+                case '\n':
+                    out += "\\n";
+                    break;
+                case '\r':
+                    out += "\\r";
+                    break;
+                case '\t':
+                    out += "\\t";
+                    break;
+                default:
+                    if (c < 0x20) {
+                        char buf[7];
+                        snprintf(buf, sizeof(buf), "\\u%04x", c);
+                        out += buf;
+                    } else {
+                        out += (char)c;
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
+
+    // 路径穿越校验：反斜杠、控制字符一律拒绝（反斜杠在 FAT 上
+    // 不是分隔符，但下游/前端可能当分隔符，统一禁）。
+    static bool has_bad_path_chars(const String& s) {
+        for (size_t i = 0; i < s.length(); i++) {
+            uint8_t c = (uint8_t)s[i];
+            if (c < 0x20 || c == 0x7f || c == '\\') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 逐段检查：任一段是 ".." 或 "." 即穿越/别名，拒绝。
+    // 名字里带 ".." 子串（如 a..b.gcode）不是穿越段，放行。
+    static bool has_dot_segment(const String& path) {
+        int start = 0;
+        while (start <= (int)path.length()) {
+            int    slash = path.indexOf('/', start);
+            String seg   = slash < 0 ? path.substring(start) : path.substring(start, slash);
+            if (seg == ".." || seg == ".") {
+                return true;
+            }
+            if (slash < 0) {
+                break;
+            }
+            start = slash + 1;
+        }
+        return false;
+    }
+
+    // legacy action 的 filename：相对名，可含子目录 /，但不许
+    // 绝对路径、空段、.. 段、反斜杠、控制字符。
+    static bool valid_rel_name(const String& name) {
+        if (name.length() == 0 || name.length() > 160) {
+            return false;
+        }
+        if (name[0] == '/' || name.endsWith("/") || name.indexOf("//") >= 0) {
+            return false;
+        }
+        return !has_bad_path_chars(name) && !has_dot_segment(name);
+    }
+
+    // legacy action 的 path（目录）：接受 ""、"/"、"sub"、"/sub/"，
+    // 规范化为带首尾 / 的形式（根目录 "/"）。非法返回 false。
+    static bool normalize_dir_path(String arg, String& out) {
+        arg.trim();
+        if (arg.length() > 160 || has_bad_path_chars(arg) || has_dot_segment(arg)) {
+            return false;
+        }
+        while (arg.startsWith("/")) {
+            arg = arg.substring(1);
+        }
+        while (arg.length() > 0 && arg.endsWith("/")) {
+            arg = arg.substring(0, arg.length() - 1);
+        }
+        if (arg.length() == 0) {
+            out = "/";
+            return true;
+        }
+        if (arg.indexOf("//") >= 0) {
+            return false;
+        }
+        out = "/" + arg + "/";
+        return true;
+    }
+
+    static String u64_str(uint64_t v) {
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)v);
+        return String(buf);
+    }
+
+    // ---- 上传本次请求标志（L4）----
+    // multipart 无文件字段时上传回调根本不触发，主 handler 若
+    // 直接读静态结果会把上一次上传的成功/失败当成本次结果。
+    // seen 由上传回调 START 置位、主 handler 消费后清零；
+    // rejected 表示本次请求已出现第二个文件字段（多文件拒绝）。
+    static bool spiffs_upload_seen     = false;
+    static bool spiffs_upload_rejected = false;
+#    ifdef ENABLE_SD_CARD
+    static bool     sd_upload_seen     = false;
+    static bool     sd_upload_rejected = false;
+    static uint32_t sd_upload_last_ms  = 0;
+    static String   font_upload_error;
+    static size_t   font_upload_bytes    = 0;
+    static bool     font_upload_seen     = false;
+    static bool     font_upload_rejected = false;
+    static uint32_t font_upload_last_ms  = 0;
+
+    // SD 剩余空间；查不到（total=0）返回 0，调用方按不足拒绝。
+    static uint64_t sd_free_bytes() {
+        uint64_t total = SD.totalBytes();
+        uint64_t used  = SD.usedBytes();
+        return total > used ? total - used : 0;
+    }
+
+    // 临时文件成功替换目标：旧文件先改名 .bak，tmp 改名到位
+    // 后删 .bak；tmp 改名失败把 .bak 改回，旧文件不丢。
+    // 调用方须已 claim SD。失败时 tmp 保留与否由调用方决定。
+    static bool sd_commit_tmp(const String& tmp, const String& target, String& err) {
+        String bak    = target + ".bak";
+        bool   hadOld = SD.exists(target);
+        if (SD.exists(bak)) {
+            SD.remove(bak);
+        }
+        if (hadOld && !SD.rename(target, bak)) {
+            err = "cannot backup old file";
+            return false;
+        }
+        if (!SD.rename(tmp, target)) {
+            if (hadOld) {
+                SD.rename(bak, target);  // 恢复旧文件
+            }
+            err = "cannot move uploaded file into place";
+            return false;
+        }
+        if (hadOld) {
+            SD.remove(bak);
+        }
+        return true;
+    }
+#    endif
+
+
     //Root of Webserver/////////////////////////////////////////////////////
 
 #    ifdef ENABLE_SD_CARD
@@ -382,8 +552,7 @@ namespace WebUI {
             String sdPath = path.startsWith("/SD/") ? path.substring(3) : path;
             // 防路径穿越：含 ".." 段（如 /fonts/../webui/x）直接 404，
             // 不碰 SD。只拦独立的 ".." 段，名字里带 .. 的文件不受影响。
-            if (sdPath.indexOf("/../") >= 0 || sdPath.endsWith("/..") || sdPath.indexOf("\\..\\") >= 0 ||
-                sdPath.endsWith("\\..")) {
+            if (has_bad_path_chars(sdPath) || has_dot_segment(sdPath)) {
                 _webserver->send(404, "text/plain", "cannot find " + sdPath + " on SD card (or SD busy)");
                 return;
             }
@@ -546,6 +715,7 @@ namespace WebUI {
         if (ESPpos > -1) {
             char line[256];
             strncpy(line, cmd.c_str(), 255);
+            line[255] = '\0';  // strncpy 填满时不补结尾，必须手动封口
             ESPResponseStream* espresponse = silent ? NULL : new ESPResponseStream(_webserver);
             Error              err         = system_execute_line(line, espresponse, auth_level);
             String             answer;
@@ -572,25 +742,40 @@ namespace WebUI {
                 return;
             }
             //Instead of send several commands one by one by web  / send full set and split here
-            String      scmd;
-            bool hasError =false;
-            uint8_t     sindex = 0;
-            // TODO Settings - this is very inefficient.  get_Splited_Value() is O(n^2)
-            // when it could easily be O(n).  Also, it would be just as easy to push
-            // the entire string into Serial2Socket and pull off lines from there.
-            for (uint8_t sindex = 0; (scmd = get_Splited_Value(cmd, '\n', sindex)) != ""; sindex++) {
+            // 限行数与总长（旧代码 sindex 是 uint8_t，超 255 行
+            // 回绕成死循环/重复发送）；空行跳过不终止（旧代码遇
+            // 空行即停，后面的指令全丢）。手动逐行切分 O(n)，
+            // 不再用 get_Splited_Value 的 O(n^2) 重扫。
+            bool hasError = false;
+            if (cmd.length() > 65536) {
+                _webserver->send(413, "text/plain", "Error: command too large");
+                return;
+            }
+            int lineCount = 0;
+            int pos       = 0;
+            while (pos <= (int)cmd.length()) {
+                int    nl   = cmd.indexOf('\n', pos);
+                String scmd = nl < 0 ? cmd.substring(pos) : cmd.substring(pos, nl);
+                pos         = nl < 0 ? (int)cmd.length() + 1 : nl + 1;
+                if (scmd.endsWith("\r")) {
+                    scmd = scmd.substring(0, scmd.length() - 1);
+                }
+                if (scmd.length() == 0) {
+                    continue;  // 空行跳过，后面的指令照常发
+                }
+                if (++lineCount > 512) {
+                    hasError = true;  // 超行数上限：截断并报错，不静默全发
+                    break;
+                }
                 // 0xC2 is an HTML encoding prefix that, in UTF-8 mode,
                 // precede 0x90 and 0xa0-0bf, which are GRBL realtime commands.
-                // There are other encodings for 0x91-0x9f, so I am not sure
-                // how - or whether - those commands work.
-                // Ref: https://www.w3schools.com/tags/ref_urlencode.ASP
-                if (!silent && (scmd.length() == 2) && (scmd[0] == 0xC2)) {
+                if (!silent && (scmd.length() == 2) && (uint8_t)scmd[0] == 0xC2) {
                     scmd[0] = scmd[1];
                     scmd.remove(1, 1);
                 }
                 if (scmd.length() > 1) {
                     scmd += "\n";
-                } else if (!is_realtime_command(scmd[0])) {
+                } else if (!is_realtime_command((uint8_t)scmd[0])) {
                     scmd += "\n";
                 }
                 if (!Serial2Socket.push(scmd.c_str())) {
@@ -771,202 +956,218 @@ namespace WebUI {
         _webserver->send(200, "application/json", "{\"status\":\"Ok\",\"authentication_lvl\":\"admin\"}");
 #    endif
     }
+
     //SPIFFS
     //SPIFFS files list and file commands
+    // 写字机修复：path/filename 路径穿越校验（禁 .. 段/反斜杠/
+    // 控制字符）、删除/建目录成功 status 统一 "Ok"（网页按
+    // status!=="Ok" 判失败，旧代码回 "x deleted" 会误报失败）、
+    // JSON 字段转义、occupation 除零保护、列表上限。
     void Web_Server::handleFileList() {
         AuthenticationLevel auth_level = is_authenticated();
         if (auth_level == AuthenticationLevel::LEVEL_GUEST) {
-            _upload_status = UploadStatusType::NONE;
+            _upload_status        = UploadStatusType::NONE;
+            spiffs_upload_seen     = false;
+            spiffs_upload_rejected = false;
             _webserver->send(401, "text/plain", "Authentication failed!\n");
             return;
         }
 
-        String path;
         String status = "Ok";
-        if (_upload_status == UploadStatusType::FAILED) {
-            status         = "Upload failed";
-            _upload_status = UploadStatusType::NONE;
+        // 只认本次请求的上传结果（seen 由上传回调置位），无文件
+        // 字段的请求不回陈旧的 Upload failed。
+        if (spiffs_upload_seen && _upload_status == UploadStatusType::FAILED) {
+            status = "Upload failed";
         }
-        _upload_status = UploadStatusType::NONE;
+        spiffs_upload_seen     = false;
+        spiffs_upload_rejected = false;
+        _upload_status         = UploadStatusType::NONE;
 
         //be sure root is correct according authentication
-        if (auth_level == AuthenticationLevel::LEVEL_ADMIN) {
-            path = "/";
-        } else {
-            path = "/user";
-        }
-
-        //get current path
+        String base = auth_level == AuthenticationLevel::LEVEL_ADMIN ? "/" : "/user";
+        String path = base;
         if (_webserver->hasArg("path")) {
-            path += _webserver->arg("path");
-        }
-
-        //to have a clean path
-        path.trim();
-        path.replace("//", "/");
-        if (path[path.length() - 1] != '/') {
-            path += "/";
+            String rel;
+            if (!normalize_dir_path(_webserver->arg("path"), rel)) {
+                _webserver->send(400, "application/json", "{\"status\":\"bad path\"}");
+                return;
+            }
+            // rel 带首尾 /；拼到 base 下（admin base="/" 时即 rel）
+            path = base == "/" ? rel : base + rel;
+        } else if (base != "/") {
+            path = base + "/";
         }
 
         //check if query need some action
-        if (_webserver->hasArg("action")) {
-            //delete a file
-            if (_webserver->arg("action") == "delete" && _webserver->hasArg("filename")) {
-                String filename;
-                String shortname = _webserver->arg("filename");
-                shortname.replace("/", "");
-                filename = path + _webserver->arg("filename");
-                filename.replace("//", "/");
-                if (!SPIFFS.exists(filename)) {
-                    status = shortname + " does not exists!";
-                } else {
-                    if (SPIFFS.remove(filename)) {
-                        status = shortname + " deleted";
-                        //what happen if no "/." and no other subfiles ?
-                        String ptmp = path;
-                        if ((path != "/") && (path[path.length() - 1] = '/')) {
-                            ptmp = path.substring(0, path.length() - 1);
+        if (_webserver->hasArg("action") && _webserver->hasArg("filename")) {
+            String action   = _webserver->arg("action");
+            String filename = _webserver->arg("filename");
+            if (action == "delete" || action == "deletedir" || action == "createdir") {
+                if (!valid_rel_name(filename)) {
+                    status = "bad file name";
+                } else if (action == "delete") {
+                    String full = path + filename;
+                    if (!SPIFFS.exists(full)) {
+                        status = filename + " does not exist!";
+                    } else if (SPIFFS.remove(full)) {
+                        status = "Ok";
+                        // 删完目录空了就放一个 /. 占位保持目录存在
+                        String ptmp = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
+                        File   dir  = SPIFFS.open(ptmp);
+                        bool   empty = true;
+                        if (dir) {
+                            File dircontent = dir.openNextFile();
+                            empty           = !dircontent;
+                            if (dircontent) {
+                                dircontent.close();
+                            }
+                            dir.close();
                         }
-
-                        File dir        = SPIFFS.open(ptmp);
-                        File dircontent = dir.openNextFile();
-                        if (!dircontent) {
-                            //keep directory alive even empty
-                            File r = SPIFFS.open(path + "/.", FILE_WRITE);
+                        if (empty && path != "/") {
+                            File r = SPIFFS.open(path + ".", FILE_WRITE);
                             if (r) {
                                 r.close();
                             }
                         }
                     } else {
-                        status = "Cannot deleted ";
-                        status += shortname;
+                        status = "Cannot delete " + filename;
                     }
-                }
-            }
-            //delete a directory
-            if (_webserver->arg("action") == "deletedir" && _webserver->hasArg("filename")) {
-                String filename;
-                String shortname = _webserver->arg("filename");
-                shortname.replace("/", "");
-                filename = path + _webserver->arg("filename");
-                filename += "/";
-                filename.replace("//", "/");
-                if (filename != "/") {
-                    bool delete_error = false;
-                    File dir          = SPIFFS.open(path + shortname);
-                    {
-                        File file2deleted = dir.openNextFile();
-                        while (file2deleted) {
-                            String fullpath = file2deleted.name();
-                            if (!SPIFFS.remove(fullpath)) {
-                                delete_error = true;
-                                status       = "Cannot deleted ";
-                                status += fullpath;
+                } else if (action == "deletedir") {
+                    String full = path + filename;  // 无尾 /
+                    if (full == "/" || full == "/user") {
+                        status = "Cannot delete root";  // 根目录递归删拒绝
+                    } else {
+                        // SPIFFS 扁平：删该前缀下全部条目（含子层）。
+                        // 先收集再删（迭代中删除干扰 openNextFile），
+                        // 每批 64 个循环到删完，防条目多时删一半报错。
+                        String prefix = full + "/";
+                        bool   found  = false;
+                        bool   failed = false;
+                        for (int round = 0; round < 32 && !failed; round++) {
+                            String names[64];
+                            int    nameCount = 0;
+                            File   dir       = SPIFFS.open("/");
+                            if (dir) {
+                                File entry = dir.openNextFile();
+                                while (entry) {
+                                    String name = entry.name();
+                                    if (name == full || name.startsWith(prefix)) {
+                                        found = true;
+                                        if (nameCount < 64) {
+                                            names[nameCount++] = name;
+                                        }
+                                    }
+                                    entry.close();
+                                    entry = dir.openNextFile();
+                                    COMMANDS::wait(1);
+                                }
+                                dir.close();
                             }
-                            file2deleted = dir.openNextFile();
+                            if (nameCount == 0) {
+                                break;
+                            }
+                            for (int i = 0; i < nameCount; i++) {
+                                if (!SPIFFS.remove(names[i])) {
+                                    failed = true;
+                                }
+                            }
+                            if (nameCount < 64) {
+                                break;
+                            }
+                        }
+                        status = !found ? filename + " does not exist!" : failed ? "Cannot delete " + filename : "Ok";
+                    }
+                } else {  // createdir
+                    String full = path + filename + "/.";
+                    if (SPIFFS.exists(full)) {
+                        status = filename + " already exists!";
+                    } else {
+                        File r = SPIFFS.open(full, FILE_WRITE);
+                        if (!r) {
+                            status = "Cannot create " + filename;
+                        } else {
+                            r.close();
+                            status = "Ok";
                         }
                     }
-                    if (!delete_error) {
-                        status = shortname;
-                        status += " deleted";
-                    }
-                }
-            }
-
-            //create a directory
-            if (_webserver->arg("action") == "createdir" && _webserver->hasArg("filename")) {
-                String filename;
-                filename         = path + _webserver->arg("filename") + "/.";
-                String shortname = _webserver->arg("filename");
-                shortname.replace("/", "");
-                filename.replace("//", "/");
-                if (SPIFFS.exists(filename)) {
-                    status = shortname + " already exists!";
-                } else {
-                    File r = SPIFFS.open(filename, FILE_WRITE);
-                    if (!r) {
-                        status = "Cannot create ";
-                        status += shortname;
-                    } else {
-                        r.close();
-                        status = shortname + " created";
-                    }
                 }
             }
         }
 
-        String jsonfile = "{";
-        String ptmp     = path;
-        if ((path != "/") && (path[path.length() - 1] = '/')) {
-            ptmp = path.substring(0, path.length() - 1);
-        }
-
-        File dir = SPIFFS.open(ptmp);
+        String jsonfile;
+        jsonfile.reserve(4096);
+        jsonfile += "{";
+        String ptmp = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
+        File   dir  = SPIFFS.open(ptmp);
         jsonfile += "\"files\":[";
         bool   firstentry = true;
+        bool   truncated  = false;
+        int    entryCount = 0;
         String subdirlist = "";
-        File   fileparsed = dir.openNextFile();
-        while (fileparsed) {
-            String filename  = fileparsed.name();
-            String size      = "";
-            bool   addtolist = true;
-            //remove path from name
-            filename = filename.substring(path.length(), filename.length());
-            //check if file or subfile
-            if (filename.indexOf("/") > -1) {
-                //Do not rely on "/." to define directory as SPIFFS upload won't create it but directly files
-                //and no need to overload SPIFFS if not necessary to create "/." if no need
-                //it will reduce SPIFFS available space so limit it to creation
-                filename   = filename.substring(0, filename.indexOf("/"));
-                String tag = "*";
-                tag += filename + "*";
-                if (subdirlist.indexOf(tag) > -1 || filename.length() == 0) {  //already in list
-                    addtolist = false;                                         //no need to add
-                } else {
-                    size = "-1";  //it is subfile so display only directory, size will be -1 to describe it is directory
-                    if (subdirlist.length() == 0) {
-                        subdirlist += "*";
-                    }
-                    subdirlist += filename + "*";  //add to list
-                }
-            } else {
-                //do not add "." file
-                if (!((filename == ".") || (filename == ""))) {
-                    size = ESPResponseStream::formatBytes(fileparsed.size());
+        if (dir) {
+            File fileparsed = dir.openNextFile();
+            while (fileparsed) {
+                String filename  = fileparsed.name();
+                String size      = "";
+                bool   addtolist = true;
+                //remove path from name；不在当前目录下的条目不列
+                if (filename.startsWith(path)) {
+                    filename = filename.substring(path.length());
                 } else {
                     addtolist = false;
                 }
-            }
-            if (addtolist) {
-                if (!firstentry) {
-                    jsonfile += ",";
+                //check if file or subfile
+                if (filename.indexOf("/") > -1) {
+                    filename   = filename.substring(0, filename.indexOf("/"));
+                    String tag = "*";
+                    tag += filename + "*";
+                    if (subdirlist.indexOf(tag) > -1 || filename.length() == 0) {
+                        addtolist = false;
+                    } else {
+                        size = "-1";  // directory marker
+                        if (subdirlist.length() == 0) {
+                            subdirlist += "*";
+                        }
+                        subdirlist += filename + "*";
+                    }
                 } else {
-                    firstentry = false;
+                    if (!((filename == ".") || (filename == ""))) {
+                        size = ESPResponseStream::formatBytes(fileparsed.size());
+                    } else {
+                        addtolist = false;
+                    }
                 }
-                jsonfile += "{";
-                jsonfile += "\"name\":\"";
-                jsonfile += filename;
-                jsonfile += "\",\"size\":\"";
-                jsonfile += size;
-                jsonfile += "\"";
-                jsonfile += "}";
+                if (addtolist) {
+                    if (entryCount >= 512) {
+                        truncated = true;
+                        fileparsed.close();
+                        break;
+                    }
+                    entryCount++;
+                    if (!firstentry) {
+                        jsonfile += ",";
+                    } else {
+                        firstentry = false;
+                    }
+                    jsonfile += "{\"name\":\"" + json_escape(filename) + "\",\"size\":\"" + size + "\"}";
+                }
+                fileparsed.close();
+                fileparsed = dir.openNextFile();
+                COMMANDS::wait(1);
             }
-            fileparsed = dir.openNextFile();
+            dir.close();
         }
-        jsonfile += "],";
-        jsonfile += "\"path\":\"" + path + "\",";
-        jsonfile += "\"status\":\"" + status + "\",";
-        size_t totalBytes;
-        size_t usedBytes;
-        totalBytes = SPIFFS.totalBytes();
-        usedBytes  = SPIFFS.usedBytes();
+        size_t totalBytes = SPIFFS.totalBytes();
+        size_t usedBytes  = SPIFFS.usedBytes();
+        jsonfile += "],\"path\":\"" + json_escape(path) + "\",";
+        jsonfile += "\"status\":\"" + json_escape(status) + "\",";
+        jsonfile += "\"truncated\":";
+        jsonfile += truncated ? "true," : "false,";
         jsonfile += "\"total\":\"" + ESPResponseStream::formatBytes(totalBytes) + "\",";
         jsonfile += "\"used\":\"" + ESPResponseStream::formatBytes(usedBytes) + "\",";
-        jsonfile.concat(F("\"occupation\":\""));
-        jsonfile += String(100 * usedBytes / totalBytes);
-        jsonfile += "\"";
-        jsonfile += "}";
-        path = "";
+        jsonfile += "\"occupation\":\"";
+        jsonfile += totalBytes ? String(100 * usedBytes / totalBytes) : String(0);  // 除零保护
+        jsonfile += "\"}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", jsonfile);
     }
@@ -1001,130 +1202,125 @@ namespace WebUI {
     }
 
     //SPIFFS files uploader handle
+    // 写字机修复：本次请求标志（seen/rejected，主 handler 消费
+    // 后清零）、多文件字段拒绝且不踩第一个文件的句柄/文件名、
+    // 上传文件名穿越校验。
     void Web_Server::SPIFFSFileupload() {
         static String filename;
         static File   fsUploadFile = (File)0;
+        static bool   upOpen       = false;  // 本次文件句柄开着
 
-        //get authentication status
         AuthenticationLevel auth_level = is_authenticated();
-        //Guest cannot upload - only admin
         if (auth_level == AuthenticationLevel::LEVEL_GUEST) {
-            _upload_status = UploadStatusType::FAILED;
+            spiffs_upload_seen = true;
+            _upload_status     = UploadStatusType::FAILED;
             grbl_send(CLIENT_ALL, "[MSG:Upload rejected]\r\n");
             pushError(ESP_ERROR_AUTHENTICATION, "Upload rejected", 401);
-        } else {
-            HTTPUpload& upload = _webserver->upload();
-            if ((_upload_status != UploadStatusType::FAILED) || (upload.status == UPLOAD_FILE_START)) {
-                //Upload start
-                //**************
-                if (upload.status == UPLOAD_FILE_START) {
-                    _upload_status         = UploadStatusType::ONGOING;
-                    String upload_filename = upload.filename;
-                    if (upload_filename[0] != '/') {
-                        filename = "/" + upload_filename;
-                    } else {
-                        filename = upload.filename;
+            return;
+        }
+        HTTPUpload& upload = _webserver->upload();
+        if (upload.status == UPLOAD_FILE_START) {
+            if (spiffs_upload_seen) {
+                // 第二个文件字段：报错拒绝，不重置 filename/句柄，
+                // 第一个文件在 END/ABORTED 时正常收尾清理。
+                spiffs_upload_rejected = true;
+                _upload_status         = UploadStatusType::FAILED;
+                return;
+            }
+            spiffs_upload_seen = true;
+            String rel         = upload.filename;
+            while (rel.startsWith("/")) {
+                rel = rel.substring(1);
+            }
+            if (!valid_rel_name(rel)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+                pushError(ESP_ERROR_FILE_CREATION, "Bad file name");
+                return;
+            }
+            filename = auth_level != AuthenticationLevel::LEVEL_ADMIN ? "/user/" + rel : "/" + rel;
+            String sizeargname = upload.filename + "S";
+            if (_webserver->hasArg(sizeargname)) {
+                long     filesize  = _webserver->arg(sizeargname).toInt();
+                uint32_t freespace = SPIFFS.totalBytes() > SPIFFS.usedBytes()
+                                         ? SPIFFS.totalBytes() - SPIFFS.usedBytes()
+                                         : 0;
+                // 覆盖同名文件时旧文件空间可回收，预检按净增算
+                if (SPIFFS.exists(filename)) {
+                    File old = SPIFFS.open(filename, FILE_READ);
+                    if (old) {
+                        freespace += old.size();
+                        old.close();
                     }
-
-                    //according User or Admin the root is different as user is isolate to /user when admin has full access
-                    if (auth_level != AuthenticationLevel::LEVEL_ADMIN) {
-                        upload_filename = filename;
-                        filename        = "/user" + upload_filename;
-                    }
-
-                    if (SPIFFS.exists(filename)) {
-                        SPIFFS.remove(filename);
-                    }
-                    if (fsUploadFile) {
-                        fsUploadFile.close();
-                    }
-                    String sizeargname = upload.filename + "S";
-                    if (_webserver->hasArg(sizeargname)) {
-                        uint32_t filesize  = _webserver->arg(sizeargname).toInt();
-                        uint32_t freespace = SPIFFS.totalBytes() - SPIFFS.usedBytes();
-                        if (filesize > freespace) {
-                            _upload_status = UploadStatusType::FAILED;
-                            grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                            pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
-                        }
-                    }
-
-                    if (_upload_status != UploadStatusType::FAILED) {
-                        //create file
-                        fsUploadFile = SPIFFS.open(filename, FILE_WRITE);
-                        //check If creation succeed
-                        if (fsUploadFile) {
-                            //if yes upload is started
-                            _upload_status = UploadStatusType::ONGOING;
-                        } else {
-                            //if no set cancel flag
-                            _upload_status = UploadStatusType::FAILED;
-                            grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                            pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
-                        }
-                    }
-                    //Upload write
-                    //**************
-                } else if (upload.status == UPLOAD_FILE_WRITE) {
-                    vTaskDelay(1 / portTICK_RATE_MS);
-                    //check if file is available and no error
-                    if (fsUploadFile && _upload_status == UploadStatusType::ONGOING) {
-                        //no error so write post date
-                        if (upload.currentSize != fsUploadFile.write(upload.buf, upload.currentSize)) {
-                            _upload_status = UploadStatusType::FAILED;
-                            grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                            pushError(ESP_ERROR_FILE_WRITE, "File write failed");
-                        }
-                    } else {
-                        //we have a problem set flag UploadStatusType::FAILED
-                        _upload_status = UploadStatusType::FAILED;
-                        grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                        pushError(ESP_ERROR_FILE_WRITE, "File write failed");
-                    }
-                    //Upload end
-                    //**************
-                } else if (upload.status == UPLOAD_FILE_END) {
-                    //check if file is still open
-                    if (fsUploadFile) {
-                        //close it
-                        fsUploadFile.close();
-                        //check size
-                        String sizeargname = upload.filename + "S";
-                        fsUploadFile       = SPIFFS.open(filename, FILE_READ);
-                        uint32_t filesize  = fsUploadFile.size();
-                        fsUploadFile.close();
-
-                        if (_webserver->hasArg(sizeargname) && _webserver->arg(sizeargname) != String(filesize)) {
-                            _upload_status = UploadStatusType::FAILED;
-                        }
-
-                        if (_upload_status == UploadStatusType::ONGOING) {
-                            _upload_status = UploadStatusType::SUCCESSFUL;
-                        } else {
-                            grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                            pushError(ESP_ERROR_UPLOAD, "File upload failed");
-                        }
-                    } else {
-                        //we have a problem set flag UploadStatusType::FAILED
-                        _upload_status = UploadStatusType::FAILED;
-                        pushError(ESP_ERROR_FILE_CLOSE, "File close failed");
-                        grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                    }
-                    //Upload cancelled
-                    //**************
-                } else {
+                }
+                if (filesize < 0 || (uint32_t)filesize > freespace) {
                     _upload_status = UploadStatusType::FAILED;
-                    //pushError(ESP_ERROR_UPLOAD, "File upload failed");
+                    grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+                    pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
                     return;
                 }
             }
-        }
-
-        if (_upload_status == UploadStatusType::FAILED) {
-            cancelUpload();
             if (SPIFFS.exists(filename)) {
                 SPIFFS.remove(filename);
             }
+            fsUploadFile = SPIFFS.open(filename, FILE_WRITE);
+            if (!fsUploadFile) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+                pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
+                return;
+            }
+            upOpen         = true;
+            _upload_status = UploadStatusType::ONGOING;
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            vTaskDelay(1 / portTICK_RATE_MS);
+            if (spiffs_upload_rejected || _upload_status != UploadStatusType::ONGOING) {
+                return;  // 已拒绝/已失败：吞掉后续数据，不重复报错
+            }
+            if (!upOpen || !fsUploadFile ||
+                upload.currentSize != fsUploadFile.write(upload.buf, upload.currentSize)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+                pushError(ESP_ERROR_FILE_WRITE, "File write failed");
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (upOpen && fsUploadFile) {
+                fsUploadFile.close();
+                upOpen = false;
+                if (!spiffs_upload_rejected && _upload_status == UploadStatusType::ONGOING) {
+                    String sizeargname = upload.filename + "S";
+                    File   check       = SPIFFS.open(filename, FILE_READ);
+                    uint32_t filesize  = check ? check.size() : 0;
+                    if (check) {
+                        check.close();
+                    }
+                    if (_webserver->hasArg(sizeargname) && _webserver->arg(sizeargname) != String(filesize)) {
+                        _upload_status = UploadStatusType::FAILED;
+                    } else {
+                        _upload_status = UploadStatusType::SUCCESSFUL;
+                    }
+                }
+            } else if (!spiffs_upload_rejected) {
+                _upload_status = UploadStatusType::FAILED;
+            }
+            if (_upload_status == UploadStatusType::FAILED) {
+                // 半成品不留（多文件拒绝时第一个文件也一并删，
+                // 整次上传失败不留半截状态）
+                if (filename.length() && SPIFFS.exists(filename)) {
+                    SPIFFS.remove(filename);
+                }
+                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+            }
+        } else {  // UPLOAD_FILE_ABORTED
+            if (upOpen && fsUploadFile) {
+                fsUploadFile.close();
+            }
+            upOpen         = false;
+            _upload_status = UploadStatusType::FAILED;
+            if (filename.length() && SPIFFS.exists(filename)) {
+                SPIFFS.remove(filename);
+            }
+            return;
         }
         COMMANDS::wait(0);
     }
@@ -1258,16 +1454,20 @@ namespace WebUI {
 #    ifdef ENABLE_SD_CARD
 
     //Function to delete not empty directory on SD card
-    bool Web_Server::deleteRecursive(String path) {
+    // 写字机修复：根目录/空路径/穿越段一律拒绝（防 deletedir
+    // 传 "/" 把整卡递归删掉），递归深度上限防深目录爆栈。
+    static bool deleteRecursiveDepth(String path, int depth) {
+        if (depth > 16 || path.length() == 0 || path == "/" || has_bad_path_chars(path) ||
+            has_dot_segment(path)) {
+            return false;
+        }
         bool result = true;
         File file   = SD.open(path);
-        //failed
         if (!file) {
             return false;
         }
         if (!file.isDirectory()) {
             file.close();
-            //return if success or not
             return SD.remove(path);
         }
         file.rewindDirectory();
@@ -1279,7 +1479,7 @@ namespace WebUI {
             String entryPath = entry.name();
             if (entry.isDirectory()) {
                 entry.close();
-                if (!deleteRecursive(entryPath)) {
+                if (!deleteRecursiveDepth(entryPath, depth + 1)) {
                     result = false;
                 }
             } else {
@@ -1295,49 +1495,13 @@ namespace WebUI {
         return result ? SD.rmdir(path) : false;
     }
 
-
-    // 写字机：JSON 字符串转义。字体名可能含中文/空格/引号，
-    // 只转义引号、反斜杠和控制字符，UTF-8 字节原样输出。
-    static String json_escape(const String& s) {
-        String out;
-        out.reserve(s.length() + 8);
-        for (size_t i = 0; i < s.length(); i++) {
-            uint8_t c = (uint8_t)s[i];
-            switch (c) {
-                case '"':
-                    out += "\\\"";
-                    break;
-                case '\\':
-                    out += "\\\\";
-                    break;
-                case '\b':
-                    out += "\\b";
-                    break;
-                case '\f':
-                    out += "\\f";
-                    break;
-                case '\n':
-                    out += "\\n";
-                    break;
-                case '\r':
-                    out += "\\r";
-                    break;
-                case '\t':
-                    out += "\\t";
-                    break;
-                default:
-                    if (c < 0x20) {
-                        char buf[7];
-                        snprintf(buf, sizeof(buf), "\\u%04x", c);
-                        out += buf;
-                    } else {
-                        out += (char)c;
-                    }
-                    break;
-            }
+    bool Web_Server::deleteRecursive(String path) {
+        while (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
         }
-        return out;
+        return deleteRecursiveDepth(path, 0);
     }
+
 
     // 写字机：SD 卡字体库状态。网页启动时先查这个接口，缺哪个
     // 分片就明确报缺哪个。返回 JSON：
@@ -1366,14 +1530,14 @@ namespace WebUI {
         // 不能查完 Idle 就直接读文件。
         bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
-        String  json    = "{\"mounted\":";
+        String  json;
+        json.reserve(1024);
+        json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
         if (!mounted) {
-            json += ",\"error\":\"";
-            json += sd_last_mount_error();
-            json += "\"";
+            json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
         }
         auto fileJson = [](const String& path) {
             String out = "{\"exists\":";
@@ -1535,15 +1699,19 @@ namespace WebUI {
         bool    mounted = state != SDState::NotPresent;
         bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
-        String  json    = "{\"mounted\":";
+        String  json;
+        json.reserve(2048);
+        json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
         json += ",\"files\":[";
+        bool truncated = false;
         if (claimed) {
             File dir = SD.open("/");
             if (dir && dir.isDirectory()) {
                 bool first = true;
+                int  count = 0;
                 File entry = dir.openNextFile();
                 while (entry) {
                     if (!entry.isDirectory()) {
@@ -1553,15 +1721,18 @@ namespace WebUI {
                             name = name.substring(pos + 1);
                         }
                         if (valid_gcode_name(name)) {
+                            if (count >= 512) {
+                                truncated = true;
+                                entry.close();
+                                break;
+                            }
+                            count++;
                             if (!first) {
                                 json += ",";
                             }
                             first = false;
-                            json += "{\"name\":\"";
-                            json += name;
-                            json += "\",\"size\":";
-                            json += String(entry.size());
-                            json += "}";
+                            json += "{\"name\":\"" + json_escape(name) + "\",\"size\":" +
+                                    String(entry.size()) + "}";
                         }
                     }
                     entry.close();
@@ -1574,7 +1745,8 @@ namespace WebUI {
             }
             set_sd_state(SDState::Idle);
         }
-        json += "]}";
+        json += "],\"truncated\":";
+        json += truncated ? "true}" : "false}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", json);
     }
@@ -1644,7 +1816,11 @@ namespace WebUI {
         set_sd_state(SDState::Idle);
     }
 
-    // 写字机：删除 SD 卡 G-code。POST /sd/gcode/delete?file=名
+    // 写字机：删除 SD 卡文件。POST /sd/gcode/delete?file=路径
+    // 原只许根目录 .gcode/.nc，网页文件管理删子目录/其他类型
+    // 全被拒。放宽为通用普通文件：相对或绝对路径均可，仍禁
+    // 穿越段/反斜杠/控制字符、禁删目录、禁删字体系统目录
+    // （/fonts、/fontdata 内文件走 /fonts/delete 整库删）。
     // 返回 {"status":"Ok"} 或错误说明。书写中 SD 忙直接拒绝。
     void Web_Server::handle_sd_gcode_delete() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
@@ -1652,16 +1828,35 @@ namespace WebUI {
             return;
         }
         String name = _webserver->arg("file");
-        if (!valid_gcode_name(name)) {
+        name.trim();
+        while (name.startsWith("/")) {
+            name = name.substring(1);
+        }
+        if (!valid_rel_name(name)) {
             _webserver->send(400, "application/json", "{\"status\":\"bad file name\"}");
+            return;
+        }
+        String path  = "/" + name;
+        String lower = path;
+        lower.toLowerCase();
+        if (lower == "/fonts" || lower.startsWith("/fonts/") || lower == "/fontdata" ||
+            lower.startsWith("/fontdata/")) {
+            _webserver->send(403, "application/json",
+                             "{\"status\":\"font library files: use /fonts/delete\"}");
             return;
         }
         if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
-        String path = "/" + name;
-        bool ok = SD.exists(path) && SD.remove(path);
+        bool ok = false;
+        File f  = SD.open(path, FILE_READ);
+        if (f && !f.isDirectory()) {
+            f.close();
+            ok = SD.remove(path);
+        } else if (f) {
+            f.close();  // 目录不删（递归删走 legacy deletedir 且禁根）
+        }
         set_sd_state(SDState::Idle);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
@@ -1677,8 +1872,12 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        String json  = "{\"files\":[";
+        String json;
+        json.reserve(4096);
+        json         = "{\"files\":[";
         bool   first = true;
+        bool   truncated = false;
+        int    count = 0;
         File   dir   = SPIFFS.open("/");
         if (dir) {
             File entry = dir.openNextFile();
@@ -1689,6 +1888,12 @@ namespace WebUI {
                         name = name.substring(1);
                     }
                     if (name.length() > 0) {
+                        if (count >= 512) {
+                            truncated = true;
+                            entry.close();
+                            break;
+                        }
+                        count++;
                         if (!first) {
                             json += ",";
                         }
@@ -1702,7 +1907,12 @@ namespace WebUI {
             }
             dir.close();
         }
-        json += "],\"total\":" + String(SPIFFS.totalBytes()) + ",\"used\":" + String(SPIFFS.usedBytes()) + "}";
+        size_t flashTotal = SPIFFS.totalBytes();
+        size_t flashUsed  = SPIFFS.usedBytes();
+        json += "],\"truncated\":";
+        json += truncated ? "true" : "false";
+        json += ",\"total\":" + String(flashTotal) + ",\"used\":" + String(flashUsed) +
+                ",\"free\":" + String(flashTotal > flashUsed ? flashTotal - flashUsed : 0) + "}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", json);
     }
@@ -1718,32 +1928,34 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        String path = _webserver->hasArg("path") ? _webserver->arg("path") : String("/");
-        path.trim();
-        if (path.length() == 0) {
-            path = "/";
-        }
-        bool badPath = path[0] != '/' || path.length() > 128 || path.indexOf("..") >= 0 || path.indexOf('\\') >= 0;
-        for (size_t i = 0; !badPath && i < path.length(); i++) {
-            if ((uint8_t)path[i] < 0x20) {
-                badPath = true;
-            }
-        }
-        if (badPath) {
+        // path 接受绝对或相对（网页文件管理传相对子目录），
+        // 规范化后仍禁穿越段/反斜杠/控制字符。
+        String dirPath;
+        if (!normalize_dir_path(_webserver->hasArg("path") ? _webserver->arg("path") : String("/"), dirPath)) {
             _webserver->send(400, "application/json", "{\"status\":\"bad path\"}");
             return;
         }
-        while (path.length() > 1 && path.endsWith("/")) {
-            path = path.substring(0, path.length() - 1);
-        }
+        String path = dirPath.length() > 1 ? dirPath.substring(0, dirPath.length() - 1) : dirPath;
         SDState state   = get_sd_state(true);
         bool    mounted = state != SDState::NotPresent;
         bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
-        String  json    = "{\"mounted\":";
+        // 容量数值字段（字节）：claimed 时实测并缓存，忙/未挂载
+        // 回上次缓存（无缓存为 0），网页容量条靠这三个字段。
+        static uint64_t cachedTotal = 0;
+        static uint64_t cachedUsed  = 0;
+        if (claimed) {
+            cachedTotal = SD.totalBytes();
+            cachedUsed  = SD.usedBytes();
+        }
+        String json;
+        json.reserve(4096);
+        json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
+        json += ",\"total\":" + u64_str(cachedTotal) + ",\"used\":" + u64_str(cachedUsed) +
+                ",\"free\":" + u64_str(cachedTotal > cachedUsed ? cachedTotal - cachedUsed : 0);
         json += ",\"path\":\"" + json_escape(path) + "\",\"files\":[";
         bool truncated = false;
         if (claimed) {
@@ -1816,7 +2028,10 @@ namespace WebUI {
             float   f;
         } u;
         u.f = value;
-        return nvs_set_i32(Setting::_handle, key, u.i) == ESP_OK;
+        // 必须 commit：只 set 不 commit 掉电/重启可能丢（其他
+        // Setting 写入路径都靠后续统一 commit，这里单独补）。
+        return nvs_set_i32(Setting::_handle, key, u.i) == ESP_OK &&
+               nvs_commit(Setting::_handle) == ESP_OK;
     }
     static float pen_z_get(const char* key, float def) {
         union {
@@ -1930,6 +2145,12 @@ namespace WebUI {
             _webserver->send(400, "application/json", "{\"status\":\"no body, send raw text/plain\"}");
             return;
         }
+        String trimmedBody = body;
+        trimmedBody.trim();
+        if (trimmedBody.length() == 0) {
+            _webserver->send(400, "application/json", "{\"status\":\"empty config rejected\"}");
+            return;
+        }
         if (body.length() > CONFIG_MAX_SIZE) {
             _webserver->send(413, "application/json", "{\"status\":\"config too large, max 8192 bytes\"}");
             return;
@@ -1952,13 +2173,29 @@ namespace WebUI {
             _webserver->send(500, "application/json", "{\"status\":\"config write failed\"}");
             return;
         }
-        if (SPIFFS.exists(CONFIG_PATH)) {
-            SPIFFS.remove(CONFIG_PATH);
+        // 备份改名策略：旧配置先改名 .bak，tmp 到位后删 .bak；
+        // tmp 改名失败把 .bak 改回。旧写法先删旧再改名，改名
+        // 失败就把配置丢了（开机只能生成默认模板）。
+        const char* bakPath = "/config.yaml.bak";
+        bool        hadOld  = SPIFFS.exists(CONFIG_PATH);
+        if (SPIFFS.exists(bakPath)) {
+            SPIFFS.remove(bakPath);
+        }
+        if (hadOld && !SPIFFS.rename(CONFIG_PATH, bakPath)) {
+            SPIFFS.remove(tmpPath);
+            _webserver->send(500, "application/json", "{\"status\":\"config backup failed\"}");
+            return;
         }
         if (!SPIFFS.rename(tmpPath, CONFIG_PATH)) {
+            if (hadOld) {
+                SPIFFS.rename(bakPath, CONFIG_PATH);  // 恢复旧配置
+            }
             SPIFFS.remove(tmpPath);
             _webserver->send(500, "application/json", "{\"status\":\"config rename failed\"}");
             return;
+        }
+        if (hadOld) {
+            SPIFFS.remove(bakPath);
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", "{\"status\":\"Ok\",\"size\":" + String(body.length()) + "}");
@@ -2142,7 +2379,11 @@ namespace WebUI {
 
     // 写字机：字体库管理（第二页）。库 = /fontdata 或 /fonts/<库名>/，
     // 内含 latin.json + medians/2~9.json。
-    // GET  /fonts/list                 库列表：完整性/缺片/总字节/字数
+    // GET  /fonts/list                 库列表：完整性/缺片/总字节/字数，
+    //      每库 files:[{rel,size,exists}] 逐片明细（exists=文件
+    //      存在且非空，与 missing 口径一致），顶层
+    //      flash:{exists,size,name} 为 Flash 内置 font.bin.gz
+    //      （无则 font.bin），供网页字体文件框全量列出。
     // POST /fonts/upload?lib=名&rel=latin.json|medians/N.json
     //      multipart 单文件流式写 SD（逐文件传，RAM 只占上传缓冲）
     // POST /fonts/delete?lib=名        删除整库（fontdata 或 fonts/<名>）
@@ -2174,20 +2415,16 @@ namespace WebUI {
     }
     // 流式数字数：medians 分片里每个字形是 "字":[[[..]]]，数 ":[[ 出现
     // 次数（值里只有数字/逗号/括号，不会误报）；latin 是 "字":{"o":..}，
-    // 数 ":{"o" 。分块读、跨块边界靠保留尾部 4 字节拼接匹配。
-    static uint32_t count_glyphs_in_file(const String& path, bool latin) {
-        File f = SD.open(path, FILE_READ);
-        if (!f || f.isDirectory()) {
-            if (f) {
-                f.close();
-            }
-            return 0;
-        }
+    // 数 ":{"o" 。分块读、跨块边界靠保留尾部字节拼接匹配。
+    // 直接在已打开的 File 上数（调用方 check 时已 open 查大小，
+    // 合并一次 open，不再关掉重开整文件扫一遍）。
+    static uint32_t count_glyphs_in_open_file(File& f, bool latin) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
         uint32_t    count  = 0;
         char        buf[1024 + 8];
         size_t      carry = 0;
+        f.seek(0);
         while (f.available()) {
             int v = f.read((uint8_t*)buf + carry, 1024);
             if (v <= 0) {
@@ -2204,14 +2441,72 @@ namespace WebUI {
             memmove(buf, buf + total - carry, carry);
             COMMANDS::wait(0);  // 大分片让出 CPU 喂狗
         }
-        f.close();
         return count;
+    }
+
+    // 字数缓存：按路径+大小缓存，大小没变不重扫整片（9 片最大
+    // 约几 MB，旧代码每次 /fonts/list 全量重读，网页要等很久）。
+    // 上传提交/删库时按路径失效（同大小换内容也不吃旧数）。
+    struct GlyphCacheEntry {
+        String   path;
+        uint32_t size   = 0;
+        uint32_t glyphs = 0;
+        bool     valid  = false;
+    };
+    static GlyphCacheEntry glyph_cache[160];
+    static int             glyph_cache_next = 0;
+
+    static bool glyph_cache_get(const String& path, uint32_t size, uint32_t& glyphs) {
+        for (auto& e : glyph_cache) {
+            if (e.valid && e.size == size && e.path == path) {
+                glyphs = e.glyphs;
+                return true;
+            }
+        }
+        return false;
+    }
+    static void glyph_cache_put(const String& path, uint32_t size, uint32_t glyphs) {
+        for (auto& e : glyph_cache) {
+            if (e.valid && e.path == path) {
+                e.size   = size;
+                e.glyphs = glyphs;
+                return;
+            }
+        }
+        GlyphCacheEntry& e = glyph_cache[glyph_cache_next];
+        glyph_cache_next   = (glyph_cache_next + 1) % 160;
+        e.path             = path;
+        e.size             = size;
+        e.glyphs           = glyphs;
+        e.valid            = true;
+    }
+    static void glyph_cache_invalidate(const String& pathPrefix) {
+        for (auto& e : glyph_cache) {
+            if (e.valid && e.path.startsWith(pathPrefix)) {
+                e.valid = false;
+            }
+        }
     }
 
     void Web_Server::handle_fonts_list() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
+        }
+        // Flash 内置字体与 SD 无关，忙/未挂载也照常返回
+        String   flashName;
+        uint32_t flashSize = 0;
+        for (const char* cand : { "/font.bin.gz", "/font.bin" }) {
+            File f = SPIFFS.open(cand, FILE_READ);
+            if (f && !f.isDirectory() && f.size() > 0) {
+                flashName = cand + 1;  // 去掉开头 /
+                flashSize = f.size();
+                f.close();
+                break;
+            }
+            if (f) {
+                f.close();
+            }
         }
         SDState state   = get_sd_state(true);
         bool    mounted = state != SDState::NotPresent;
@@ -2224,6 +2519,7 @@ namespace WebUI {
         if (!mounted) {
             json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
         }
+        json.reserve(4096);
         json += ",\"libraries\":[";
         if (claimed) {
             // 先收集库名再逐库统计，免得目录迭代中开子文件干扰
@@ -2271,22 +2567,38 @@ namespace WebUI {
             for (int i = 0; i < libCount; i++) {
                 String   path  = font_lib_path(libs[i]);
                 String   missing;
+                String   filesJson;
                 uint64_t bytes = 0;
                 uint32_t glyphs = 0;
                 auto     check  = [&](const String& rel, bool latin) {
-                    File f = SD.open(path + "/" + rel, FILE_READ);
-                    if (!f || f.isDirectory() || f.size() == 0) {
+                    String   full   = path + "/" + rel;
+                    File     f      = SD.open(full, FILE_READ);
+                    bool     exists = f && !f.isDirectory() && f.size() > 0;
+                    uint32_t fsize  = (f && !f.isDirectory()) ? f.size() : 0;
+                    if (filesJson.length()) {
+                        filesJson += ",";
+                    }
+                    filesJson += "{\"rel\":\"" + rel + "\",\"size\":" + String(fsize) +
+                                 ",\"exists\":" + (exists ? "true" : "false") + "}";
+                    if (!exists) {
                         if (missing.length()) {
                             missing += ",";
                         }
                         missing += "\"" + rel + "\"";
                     } else {
                         bytes += f.size();
+                        uint32_t cached = 0;
+                        if (glyph_cache_get(full, f.size(), cached)) {
+                            glyphs += cached;
+                        } else {
+                            uint32_t n = count_glyphs_in_open_file(f, latin);
+                            glyph_cache_put(full, f.size(), n);
+                            glyphs += n;
+                        }
                     }
                     if (f) {
                         f.close();
                     }
-                    glyphs += count_glyphs_in_file(path + "/" + rel, latin);
                 };
                 check("latin.json", true);
                 for (char n = '2'; n <= '9'; n++) {
@@ -2300,51 +2612,84 @@ namespace WebUI {
                         "\",\"complete\":";
                 json += missing.length() ? "false" : "true";
                 json += ",\"missing\":[" + missing + "],\"bytes\":" + String((uint32_t)bytes) +
-                        ",\"glyphs\":" + String(glyphs) + "}";
+                        ",\"glyphs\":" + String(glyphs) + ",\"files\":[" + filesJson + "]}";
                 COMMANDS::wait(1);
             }
             set_sd_state(SDState::Idle);
         }
-        json += "]}";
+        json += "],\"flash\":{\"exists\":";
+        json += flashSize > 0 ? "true" : "false";
+        json += ",\"size\":" + String(flashSize) + ",\"name\":\"" + json_escape(flashName) + "\"}}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", json);
     }
 
     // 上传结果由 handle_fonts_upload 在 multipart 解析完后回 JSON；
     // 文件内容在 handle_fonts_upload_file 里随到随写，不整文件进 RAM。
-    static String font_upload_error;
-    static size_t font_upload_bytes = 0;
-
+    // 写字机修复（H4/M11/L4）：
+    // - 第二个文件字段 START 时若已 owned，不重置 owned/句柄/
+    //   target，只记 rejected+报错，END/ABORTED 时关句柄、删
+    //   半成品、释放 claim（旧代码重置 owned 后 claim 泄漏，
+    //   SD 永久 BusyUploading）。
+    // - 先写 target+".tmp"，END 成功才备份改名替换旧分片，
+    //   失败/空文件删 tmp、旧分片原样保留。
+    // - 空间预检：START 查剩余空间，WRITE 中累计超剩余即报错。
+    // - seen 本次标志：无文件字段不回陈旧结果。
     void Web_Server::handle_fonts_upload() {
-        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
-            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
-            return;
-        }
+        bool guest = is_authenticated() == AuthenticationLevel::LEVEL_GUEST;
         _webserver->sendHeader("Cache-Control", "no-cache");
-        if (font_upload_error.length()) {
+        if (guest) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+        } else if (!font_upload_seen) {
+            _webserver->send(400, "application/json", "{\"status\":\"no file uploaded\"}");
+        } else if (font_upload_error.length()) {
             _webserver->send(400, "application/json",
                              "{\"status\":\"" + json_escape(font_upload_error) + "\"}");
         } else {
             _webserver->send(200, "application/json",
                              "{\"status\":\"Ok\",\"size\":" + String(font_upload_bytes) + "}");
         }
+        // 消费本次结果，清零防下一次无文件请求回陈旧结果
+        font_upload_seen     = false;
+        font_upload_rejected = false;
+        font_upload_error    = "";
+        font_upload_bytes    = 0;
     }
 
     void Web_Server::handle_fonts_upload_file() {
-        static File   upFile;
-        static bool   owned = false;
-        static String target;
-        HTTPUpload&   upload = _webserver->upload();
-        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
-            font_upload_error = "Authentication failed!";
-            return;
-        }
+        static File     upFile;
+        static bool     owned = false;  // 本次已 claim SD 且句柄开着
+        static String   target;
+        static String   tmpPath;
+        static uint64_t freeAtStart = 0;
+        HTTPUpload&     upload      = _webserver->upload();
+        uint32_t        prevMs      = font_upload_last_ms;
+        font_upload_last_ms         = millis();
         if (upload.status == UPLOAD_FILE_START) {
+            // 上次请求中断、主 handler 没机会消费 seen 时自愈：
+            // 距上次上传活动超 2 秒且没占着 SD，按新请求处理。
+            if (font_upload_seen && !owned && (uint32_t)(millis() - prevMs) > 2000) {
+                font_upload_seen     = false;
+                font_upload_rejected = false;
+                font_upload_error    = "";
+                font_upload_bytes    = 0;
+            }
+            if (owned || font_upload_seen) {
+                // 第二个文件字段：不碰 owned/句柄/target，整次报错，
+                // 收尾在 END/ABORTED 统一释放（见下）。
+                font_upload_rejected = true;
+                font_upload_error    = "multiple files not allowed";
+                return;
+            }
+            font_upload_seen  = true;
             font_upload_error = "";
             font_upload_bytes = 0;
-            owned             = false;
-            String lib        = _webserver->arg("lib");
-            String rel        = _webserver->arg("rel");
+            if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+                font_upload_error = "Authentication failed!";
+                return;
+            }
+            String lib = _webserver->arg("lib");
+            String rel = _webserver->arg("rel");
             rel.replace("\\", "/");
             if (!valid_font_lib_name(lib)) {
                 font_upload_error = "bad library name";
@@ -2358,9 +2703,10 @@ namespace WebUI {
                 font_upload_error = "SD busy or not present";
                 return;
             }
-            owned  = true;
-            target = font_lib_path(lib) + "/" + rel;
-            // 逐级建目录（/fonts、/fonts/<名>、.../medians）
+            owned   = true;
+            target  = font_lib_path(lib) + "/" + rel;
+            tmpPath = target + ".tmp";
+            // 逐级建目录（claim 之后才碰 SD）
             String partial;
             for (int i = 1; i < (int)target.length(); i++) {
                 if (target[i] == '/') {
@@ -2373,21 +2719,32 @@ namespace WebUI {
                     }
                 }
             }
-            if (SD.exists(target)) {
-                SD.remove(target);
+            freeAtStart = sd_free_bytes();
+            if (freeAtStart < 4096) {
+                font_upload_error = "not enough SD space";
+                set_sd_state(SDState::Idle);
+                owned = false;
+                return;
             }
-            upFile = SD.open(target, FILE_WRITE);
+            if (SD.exists(tmpPath)) {
+                SD.remove(tmpPath);  // 上次中断留下的半成品
+            }
+            upFile = SD.open(tmpPath, FILE_WRITE);
             if (!upFile) {
-                font_upload_error = "cannot create " + target;
+                font_upload_error = "cannot create " + tmpPath;
                 set_sd_state(SDState::Idle);
                 owned = false;
             }
         } else if (upload.status == UPLOAD_FILE_WRITE) {
-            if (!owned || !upFile || font_upload_error.length()) {
+            if (!owned || !upFile || font_upload_rejected || font_upload_error.length()) {
                 return;
             }
             if (font_upload_bytes + upload.currentSize > FONT_FILE_MAX) {
                 font_upload_error = "file too large, max 8MB";
+                return;
+            }
+            if (font_upload_bytes + upload.currentSize > freeAtStart) {
+                font_upload_error = "not enough SD space";
                 return;
             }
             if (upload.currentSize != upFile.write(upload.buf, upload.currentSize)) {
@@ -2396,29 +2753,37 @@ namespace WebUI {
             }
             font_upload_bytes += upload.currentSize;
             COMMANDS::wait(0);
-        } else if (upload.status == UPLOAD_FILE_END) {
+        } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
+            bool aborted = upload.status == UPLOAD_FILE_ABORTED;
             if (upFile) {
                 upFile.close();
             }
             if (owned) {
-                if (font_upload_error.length() && SD.exists(target)) {
-                    SD.remove(target);  // 半成品不留
+                if (!aborted && !font_upload_rejected && !font_upload_error.length() &&
+                    font_upload_bytes == 0) {
+                    font_upload_error = "empty file";
+                }
+                if (aborted && !font_upload_error.length()) {
+                    font_upload_error = "upload aborted";
+                }
+                if (font_upload_error.length()) {
+                    if (SD.exists(tmpPath)) {
+                        SD.remove(tmpPath);  // 半成品不留，旧分片保留
+                    }
+                } else {
+                    String err;
+                    if (sd_commit_tmp(tmpPath, target, err)) {
+                        glyph_cache_invalidate(target);
+                    } else {
+                        font_upload_error = err;
+                        if (SD.exists(tmpPath)) {
+                            SD.remove(tmpPath);
+                        }
+                    }
                 }
                 set_sd_state(SDState::Idle);
                 owned = false;
-            }
-        } else {  // UPLOAD_FILE_ABORTED
-            if (upFile) {
-                upFile.close();
-            }
-            if (owned) {
-                if (SD.exists(target)) {
-                    SD.remove(target);
-                }
-                set_sd_state(SDState::Idle);
-                owned = false;
-            }
-            if (!font_upload_error.length()) {
+            } else if (aborted && !font_upload_error.length()) {
                 font_upload_error = "upload aborted";
             }
         }
@@ -2440,6 +2805,9 @@ namespace WebUI {
         }
         String path = font_lib_path(lib);
         bool   ok   = SD.exists(path) && deleteRecursive(path);
+        if (ok) {
+            glyph_cache_invalidate(path + "/");
+        }
         set_sd_state(SDState::Idle);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
@@ -2447,20 +2815,31 @@ namespace WebUI {
     }
 
     //direct SD files list//////////////////////////////////////////////////
+    // 写字机修复（H1/L4）：path/filename 穿越校验（禁 .. 段/
+    // 反斜杠/控制字符），deletedir 根目录拒绝，成功 status
+    // 统一 "Ok"，JSON 转义，列表上限；上传结果只认本次 seen。
     void Web_Server::handle_direct_SDFileList() {
-        //this is only for admin and user
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
-            _upload_status = UploadStatusType::NONE;
+            _upload_status     = UploadStatusType::NONE;
+            sd_upload_seen     = false;
+            sd_upload_rejected = false;
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
 
-        String path    = "/";
         String sstatus = "Ok";
-        if ((_upload_status == UploadStatusType::FAILED) || (_upload_status == UploadStatusType::FAILED)) {
-            sstatus        = "Upload failed";
+        if (sd_upload_seen && _upload_status == UploadStatusType::FAILED) {
+            sstatus = "Upload failed";
         }
-        _upload_status = UploadStatusType::NONE;
+        sd_upload_seen     = false;
+        sd_upload_rejected = false;
+        _upload_status     = UploadStatusType::NONE;
+
+        String path;
+        if (!normalize_dir_path(_webserver->hasArg("path") ? _webserver->arg("path") : String("/"), path)) {
+            _webserver->send(400, "application/json", "{\"status\":\"bad path\"}");
+            return;
+        }
         bool     list_files = true;
         uint64_t totalspace = 0;
         uint64_t usedspace  = 0;
@@ -2473,174 +2852,119 @@ namespace WebUI {
             return;
         }
 
-        //get current path
-        if (_webserver->hasArg("path")) {
-            path += _webserver->arg("path");
-        }
-
-        //to have a clean path
-        path.trim();
-        path.replace("//", "/");
-        if (path[path.length() - 1] != '/') {
-            path += "/";
-        }
-        //check if query need some action
-        if (_webserver->hasArg("action")) {
-            //delete a file
-            if (_webserver->arg("action") == "delete" && _webserver->hasArg("filename")) {
-                String filename;
-                String shortname = _webserver->arg("filename");
-                filename         = path + shortname;
-                shortname.replace("/", "");
-                filename.replace("//", "/");
-                if (!SD.exists(filename)) {
-                    sstatus = shortname + " does not exist!";
-                } else {
-                    if (SD.remove(filename)) {
-                        sstatus = shortname + " deleted";
-                    } else {
-                        sstatus = "Cannot deleted ";
-                        sstatus += shortname;
+        if (_webserver->hasArg("action") && _webserver->hasArg("filename")) {
+            String action   = _webserver->arg("action");
+            String filename = _webserver->arg("filename");
+            if (action == "delete" || action == "deletedir" || action == "createdir") {
+                if (!valid_rel_name(filename)) {
+                    sstatus = "bad file name";
+                } else if (action == "delete") {
+                    String full = path + filename;
+                    File   f    = SD.open(full, FILE_READ);
+                    bool   isDir = f && f.isDirectory();
+                    if (f) {
+                        f.close();
                     }
-                }
-            }
-            //delete a directory
-            if (_webserver->arg("action") == "deletedir" && _webserver->hasArg("filename")) {
-                String filename;
-                String shortname = _webserver->arg("filename");
-                shortname.replace("/", "");
-                filename = path + "/" + shortname;
-                filename.replace("//", "/");
-                if (filename != "/") {
-                    if (!SD.exists(filename)) {
-                        sstatus = shortname + " does not exist!";
+                    if (isDir) {
+                        sstatus = "Cannot delete directory with delete";
+                    } else if (!SD.exists(full)) {
+                        sstatus = filename + " does not exist!";
                     } else {
-                        if (!deleteRecursive(filename)) {
-                            sstatus = "Error deleting: ";
-                            sstatus += shortname;
-                        } else {
-                            sstatus = shortname;
-                            sstatus += " deleted";
-                        }
+                        sstatus = SD.remove(full) ? "Ok" : "Cannot delete " + filename;
                     }
-                } else {
-                    sstatus = "Cannot delete root";
-                }
-            }
-            //create a directory
-            if (_webserver->arg("action") == "createdir" && _webserver->hasArg("filename")) {
-                String filename;
-                String shortname = _webserver->arg("filename");
-                filename         = path + shortname;
-                shortname.replace("/", "");
-                filename.replace("//", "/");
-                if (SD.exists(filename)) {
-                    sstatus = shortname + " already exists!";
-                } else {
-                    if (!SD.mkdir(filename)) {
-                        sstatus = "Cannot create ";
-                        sstatus += shortname;
+                } else if (action == "deletedir") {
+                    String full = path + filename;
+                    if (full == "/") {
+                        sstatus = "Cannot delete root";  // 根目录递归删拒绝
+                    } else if (!SD.exists(full)) {
+                        sstatus = filename + " does not exist!";
                     } else {
-                        sstatus = shortname + " created";
+                        sstatus = deleteRecursive(full) ? "Ok" : "Error deleting: " + filename;
+                    }
+                } else {  // createdir
+                    String full = path + filename;
+                    if (SD.exists(full)) {
+                        sstatus = filename + " already exists!";
+                    } else {
+                        sstatus = SD.mkdir(full) ? "Ok" : "Cannot create " + filename;
                     }
                 }
             }
         }
-        //check if no need build file list
         if (_webserver->hasArg("dontlist") && _webserver->arg("dontlist") == "yes") {
             list_files = false;
         }
 
-        // TODO Settings - consider using the JSONEncoder class
-        String jsonfile = "{";
-        jsonfile += "\"files\":[";
-
-        if (path != "/") {
-            path = path.substring(0, path.length() - 1);
-        }
-        if (path != "/" && !SD.exists(path)) {
-            String s = "{\"status\":\" ";
-            s += path;
-            s += " does not exist on SD Card\"}";
-            _webserver->send(200, "application/json", s);
+        String jsonfile;
+        jsonfile.reserve(4096);
+        jsonfile += "{\"files\":[";
+        String dirPath = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
+        if (dirPath != "/" && !SD.exists(dirPath)) {
+            String resp = "{\"status\":\"" + json_escape(dirPath) + " does not exist on SD Card\"}";
+            _webserver->send(200, "application/json", resp);
             set_sd_state(SDState::Idle);  // 先释放占用再卸载，顺序反了 end() 会拒绝
             SD.end();
             return;
         }
+        bool truncated = false;
         if (list_files) {
-            File dir = SD.open(path);
-            if (!dir.isDirectory()) {
-                dir.close();
+            File dir = SD.open(dirPath);
+            if (!dir || !dir.isDirectory()) {
+                if (dir) {
+                    dir.close();
+                }
+                String resp = "{\"status\":\"" + json_escape(dirPath) + " is not a directory\"}";
+                _webserver->send(200, "application/json", resp);
+                set_sd_state(SDState::Idle);
+                SD.end();
+                return;
             }
             dir.rewindDirectory();
             File entry = dir.openNextFile();
-            int  i     = 0;
+            int  count = 0;
             while (entry) {
                 COMMANDS::wait(1);
-                if (i > 0) {
-                    jsonfile += ",";
+                if (count >= 512) {
+                    truncated = true;
+                    entry.close();
+                    break;
                 }
-                jsonfile += "{\"name\":\"";
                 String tmpname = entry.name();
                 int    pos     = tmpname.lastIndexOf("/");
                 tmpname        = tmpname.substring(pos + 1);
-                jsonfile += tmpname;
-                jsonfile += "\",\"shortname\":\"";  //No need here
-                jsonfile += tmpname;
-                jsonfile += "\",\"size\":\"";
-                if (entry.isDirectory()) {
-                    jsonfile += "-1";
-                } else {
-                    // files have sizes, directories do not
-                    jsonfile += ESPResponseStream::formatBytes(entry.size());
+                if (tmpname.length() > 0 && tmpname != "." && tmpname != "..") {
+                    if (count > 0) {
+                        jsonfile += ",";
+                    }
+                    count++;
+                    jsonfile += "{\"name\":\"" + json_escape(tmpname) + "\",\"shortname\":\"" +
+                                json_escape(tmpname) + "\",\"size\":\"";
+                    jsonfile += entry.isDirectory() ? "-1" : ESPResponseStream::formatBytes(entry.size());
+                    jsonfile += "\",\"datetime\":\"\"}";
                 }
-                jsonfile += "\",\"datetime\":\"";
-                //TODO - can be done later
-                jsonfile += "\"}";
-                i++;
                 entry.close();
                 entry = dir.openNextFile();
             }
             dir.close();
         }
-        jsonfile += "],\"path\":\"";
-        jsonfile += path + "\",";
-        jsonfile += "\"total\":\"";
-        String stotalspace, susedspace;
-        //SDCard are in GB or MB but no less
-        totalspace  = SD.totalBytes();
-        usedspace   = SD.usedBytes();
-        stotalspace = ESPResponseStream::formatBytes(totalspace);
-        susedspace  = ESPResponseStream::formatBytes(usedspace + 1);
-
+        totalspace = SD.totalBytes();
+        usedspace  = SD.usedBytes();
         uint32_t occupedspace = 1;
         uint32_t usedspace2   = usedspace / (1024 * 1024);
         uint32_t totalspace2  = totalspace / (1024 * 1024);
-        // totalBytes() 失败回 0（或卡小于 1MB）时这里会整数除零崩机，
-        // 必须先判，后面的 if (totalspace) 救不了已经除完的。
-        occupedspace          = totalspace2 ? (usedspace2 * 100) / totalspace2 : 1;
-        //minimum if even one byte is used is 1%
+        occupedspace          = totalspace2 ? (usedspace2 * 100) / totalspace2 : 1;  // 除零保护
         if (occupedspace <= 1) {
             occupedspace = 1;
         }
-        if (totalspace) {
-            jsonfile += stotalspace;
-        } else {
-            jsonfile += "-1";
-        }
-        jsonfile += "\",\"used\":\"";
-        jsonfile += susedspace;
-        jsonfile += "\",\"occupation\":\"";
-        if (totalspace) {
-            jsonfile += String(occupedspace);
-        } else {
-            jsonfile += "-1";
-        }
-        jsonfile += "\",";
-        jsonfile += "\"mode\":\"direct\",";
-        jsonfile += "\"status\":\"";
-        jsonfile += sstatus + "\"";
-        jsonfile += "}";
+        jsonfile += "],\"path\":\"" + json_escape(dirPath) + "\",";
+        jsonfile += "\"truncated\":";
+        jsonfile += truncated ? "true," : "false,";
+        jsonfile += "\"total\":\"";
+        jsonfile += totalspace ? ESPResponseStream::formatBytes(totalspace) : "-1";
+        jsonfile += "\",\"used\":\"" + ESPResponseStream::formatBytes(usedspace + 1) + "\",";
+        jsonfile += "\"occupation\":\"";
+        jsonfile += totalspace ? String(occupedspace) : "-1";
+        jsonfile += "\",\"mode\":\"direct\",\"status\":\"" + json_escape(sstatus) + "\"}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", jsonfile);
         set_sd_state(SDState::Idle);
@@ -2648,178 +2972,181 @@ namespace WebUI {
     }
 
     //SD File upload with direct access to SD///////////////////////////////
+    // 写字机修复（H4/M4/M11/L4）：
+    // - 建目录移到 claim 之后（旧代码 claim 前就 mkdir，书写中
+    //   也会并发碰卡）。
+    // - 第二个文件字段不重置 uploadOwned/句柄，报错后在
+    //   END/ABORTED 关句柄、删半成品、释放 claim。
+    // - 先写 .tmp，成功备份改名替换；空间预检、空文件报错。
+    // - path/filename 穿越校验，非法直接失败不落根目录兜底。
     void Web_Server::SDFile_direct_upload() {
-        static String filename;
-        static File   sdUploadFile;
-        static bool   uploadOwned = false;  // 本次上传确实进入 BusyUploading
-        //this is only for admin and user
+        static String   filename;
+        static String   tmpPath;
+        static File     sdUploadFile;
+        static bool     uploadOwned = false;  // 本次已 claim SD 且句柄开着
+        static size_t   uploadBytes = 0;
+        static uint64_t freeAtStart = 0;
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            sd_upload_seen = true;
             _upload_status = UploadStatusType::FAILED;
-            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             pushError(ESP_ERROR_AUTHENTICATION, "Upload rejected", 401);
-        } else {
-            //retrieve current file id
-            HTTPUpload& upload = _webserver->upload();
-            if ((_upload_status != UploadStatusType::FAILED) || (upload.status == UPLOAD_FILE_START)) {
-                //Upload start
-                //**************
-                if (upload.status == UPLOAD_FILE_START) {
-                    uploadOwned = false;
-                    _upload_status = UploadStatusType::ONGOING;
-                    // 写字机：尊重 path 参数（网页用 /upload?path=/ 上传，
-                    // 以后传 /webui/、/fontdata/ 也靠它）。原代码忽略 path，
-                    // 文件一律落 SD 根目录。path 只取目录部分，文件名只取
-                    // 最后一截，防止 ../ 之类路径穿越。
-                    String dir = _webserver->hasArg("path") ? _webserver->arg("path") : String("/");
-                    dir.trim();
-                    dir.replace("\\", "/");
-                    if (dir.indexOf("..") >= 0) {
-                        dir = "/";
-                    }
-                    if (dir.length() == 0 || dir[0] != '/') {
-                        dir = "/" + dir;
-                    }
-                    if (!dir.endsWith("/")) {
-                        dir += "/";
-                    }
-                    String base = upload.filename;
-                    int    slash = base.lastIndexOf('/');
-                    if (slash >= 0) {
-                        base = base.substring(slash + 1);
-                    }
-                    filename = dir + base;
-                    // 目标目录不存在就逐级建（SD.open 不会自动建目录）
-                    if (get_sd_state(true) == SDState::Idle) {
-                        String partial = "";
-                        for (int i = 1; i < (int)dir.length(); i++) {
-                            if (dir[i] == '/') {
-                                partial = dir.substring(0, i);
-                                if (partial.length() > 0 && !SD.exists(partial)) {
-                                    SD.mkdir(partial);
-                                }
-                            }
-                        }
-                    }
-                    //check if SD Card is available（原子占用，防与书写并发）
-                    if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+            return;
+        }
+        HTTPUpload& upload = _webserver->upload();
+        uint32_t    prevMs = sd_upload_last_ms;
+        sd_upload_last_ms  = millis();
+        if (upload.status == UPLOAD_FILE_START) {
+            if (sd_upload_seen && !uploadOwned && (uint32_t)(millis() - prevMs) > 2000) {
+                // 上次中断未消费的 seen 自愈，见字体上传同款逻辑
+                sd_upload_seen     = false;
+                sd_upload_rejected = false;
+            }
+            if (uploadOwned || sd_upload_seen) {
+                sd_upload_rejected = true;
+                _upload_status     = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload cancelled: multiple files]\r\n");
+                return;
+            }
+            sd_upload_seen = true;
+            uploadBytes    = 0;
+            String dir;
+            if (!normalize_dir_path(_webserver->hasArg("path") ? _webserver->arg("path") : String("/"), dir)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload cancelled: bad path]\r\n");
+                pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled: bad path");
+                return;
+            }
+            String base  = upload.filename;
+            int    slash = base.lastIndexOf('/');
+            if (slash >= 0) {
+                base = base.substring(slash + 1);
+            }
+            if (!valid_rel_name(base) || base.indexOf('/') >= 0) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload cancelled: bad file name]\r\n");
+                pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled: bad file name");
+                return;
+            }
+            filename = dir + base;
+            tmpPath  = filename + ".tmp";
+            // 先原子占用，之后才建目录/查空间/开文件
+            if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload cancelled]\r\n");
+                pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled");
+                return;
+            }
+            uploadOwned = true;
+            String partial;
+            for (int i = 1; i < (int)dir.length(); i++) {
+                if (dir[i] == '/') {
+                    partial = dir.substring(0, i);
+                    if (partial.length() > 0 && !SD.exists(partial) && !SD.mkdir(partial)) {
                         _upload_status = UploadStatusType::FAILED;
-                        grbl_send(CLIENT_ALL, "[MSG:Upload cancelled]\r\n");
-                        pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled");
-
-                    } else {
-                        uploadOwned = true;
-                        //delete file on SD Card if already present
-                        if (SD.exists(filename)) {
-                            SD.remove(filename);
-                        }
-                        String sizeargname = upload.filename + "S";
-                        if (_webserver->hasArg(sizeargname)) {
-                            uint32_t filesize  = _webserver->arg(sizeargname).toInt();
-                            uint64_t freespace = SD.totalBytes() - SD.usedBytes();
-                            if (filesize > freespace) {
-                                _upload_status = UploadStatusType::FAILED;
-                                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                                pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
-                            }
-                        }
-                        if (_upload_status != UploadStatusType::FAILED) {
-                            //Create file for writing
-                            sdUploadFile = SD.open(filename, FILE_WRITE);
-                            //check if creation succeed
-                            if (!sdUploadFile) {
-                                //if creation failed
-                                _upload_status = UploadStatusType::FAILED;
-                                grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                                pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
-                            }
-                            //if creation succeed set flag UploadStatusType::ONGOING
-                            else {
-                                _upload_status = UploadStatusType::ONGOING;
-                            }
-                        }
-                    }
-                    //Upload write
-                    //**************
-                } else if (upload.status == UPLOAD_FILE_WRITE) {
-                    vTaskDelay(1 / portTICK_RATE_MS);
-                    if (sdUploadFile && (_upload_status == UploadStatusType::ONGOING) && (get_sd_state(false) == SDState::BusyUploading)) {
-                        //no error write post data
-                        if (upload.currentSize != sdUploadFile.write(upload.buf, upload.currentSize)) {
-                            _upload_status = UploadStatusType::FAILED;
-                            grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                            pushError(ESP_ERROR_FILE_WRITE, "File write failed");
-                        }
-                    } else {  //if error set flag UploadStatusType::FAILED
-                        _upload_status = UploadStatusType::FAILED;
-                        grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                        pushError(ESP_ERROR_FILE_WRITE, "File write failed");
-                    }
-                    //Upload end
-                    //**************
-                } else if (upload.status == UPLOAD_FILE_END) {
-                    //if file is open close it
-                    if (sdUploadFile) {
-                        sdUploadFile.close();
-                        //TODO Check size
-                        String sizeargname = upload.filename + "S";
-                        if (_webserver->hasArg(sizeargname)) {
-                            uint32_t filesize = 0;
-                            sdUploadFile      = SD.open(filename, FILE_READ);
-                            filesize          = sdUploadFile.size();
-                            sdUploadFile.close();
-                            if (_webserver->arg(sizeargname) != String(filesize)) {
-                                _upload_status = UploadStatusType::FAILED;
-                                pushError(ESP_ERROR_UPLOAD, "File upload mismatch");
-                                grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                            }
-                        }
-                    } else {
-                        _upload_status = UploadStatusType::FAILED;
-                        grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                        pushError(ESP_ERROR_FILE_CLOSE, "File close failed");
-                    }
-                    if (_upload_status == UploadStatusType::ONGOING) {
-                        _upload_status = UploadStatusType::SUCCESSFUL;
-                        if (uploadOwned) {
-                            set_sd_state(SDState::Idle);
-                            uploadOwned = false;
-                        }
-                    } else {
-                        _upload_status = UploadStatusType::FAILED;
-                        pushError(ESP_ERROR_UPLOAD, "Upload error");
-                    }
-
-                } else {  //Upload cancelled
-                    _upload_status = UploadStatusType::FAILED;
-                    grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
-                    // 只有本次上传真占用了 SD 才动状态/卸载：书写中被
-                    // 拒绝的上传走到这里，旧代码会把 BusyPrinting 踩成
-                    // Idle 并 SD.end() 卸掉正在写的卡。
-                    if (uploadOwned) {
-                        if (sdUploadFile) {
-                            sdUploadFile.close();
-                        }
+                        grbl_send(CLIENT_ALL, "[MSG:Upload failed: mkdir]\r\n");
                         set_sd_state(SDState::Idle);
-                        SD.end();
                         uploadOwned = false;
+                        return;
                     }
-                    return;
                 }
             }
-        }
-        if (_upload_status == UploadStatusType::FAILED) {
-            cancelUpload();
-            // 只清理本次上传自己占用的文件/状态：书写中(BusyPrinting)
-            // 被拒绝的上传不能删正在写的文件、不能改 SD 状态
-            if (uploadOwned) {
-                if (sdUploadFile) {
-                    sdUploadFile.close();
+            freeAtStart = sd_free_bytes();
+            String sizeargname = upload.filename + "S";
+            if (_webserver->hasArg(sizeargname)) {
+                long filesize = _webserver->arg(sizeargname).toInt();
+                if (filesize <= 0 || (uint64_t)filesize > freeAtStart) {
+                    _upload_status = UploadStatusType::FAILED;
+                    grbl_send(CLIENT_ALL, "[MSG:Upload error: no space or empty]\r\n");
+                    pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
+                    set_sd_state(SDState::Idle);
+                    uploadOwned = false;
+                    return;
                 }
-                if (SD.exists(filename)) {
-                    SD.remove(filename);
-                }
+            } else if (freeAtStart < 4096) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload error: no space]\r\n");
+                pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
                 set_sd_state(SDState::Idle);
                 uploadOwned = false;
+                return;
+            }
+            if (SD.exists(tmpPath)) {
+                SD.remove(tmpPath);
+            }
+            sdUploadFile = SD.open(tmpPath, FILE_WRITE);
+            if (!sdUploadFile) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
+                pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
+                set_sd_state(SDState::Idle);
+                uploadOwned = false;
+                return;
+            }
+            _upload_status = UploadStatusType::ONGOING;
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            vTaskDelay(1 / portTICK_RATE_MS);
+            if (!uploadOwned || sd_upload_rejected || _upload_status != UploadStatusType::ONGOING) {
+                return;
+            }
+            if (uploadBytes + upload.currentSize > freeAtStart) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload failed: no space]\r\n");
+                pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
+                return;
+            }
+            if (!sdUploadFile || upload.currentSize != sdUploadFile.write(upload.buf, upload.currentSize)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
+                pushError(ESP_ERROR_FILE_WRITE, "File write failed");
+                return;
+            }
+            uploadBytes += upload.currentSize;
+        } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
+            bool aborted = upload.status == UPLOAD_FILE_ABORTED;
+            if (sdUploadFile) {
+                sdUploadFile.close();
+            }
+            if (!uploadOwned) {
+                if (_upload_status == UploadStatusType::ONGOING) {
+                    _upload_status = UploadStatusType::FAILED;
+                }
+                return;
+            }
+            if (!aborted && !sd_upload_rejected && _upload_status == UploadStatusType::ONGOING) {
+                if (uploadBytes == 0) {
+                    _upload_status = UploadStatusType::FAILED;
+                    grbl_send(CLIENT_ALL, "[MSG:Upload failed: empty file]\r\n");
+                } else {
+                    String sizeargname = upload.filename + "S";
+                    if (_webserver->hasArg(sizeargname) &&
+                        _webserver->arg(sizeargname) != String(uploadBytes)) {
+                        _upload_status = UploadStatusType::FAILED;
+                        grbl_send(CLIENT_ALL, "[MSG:Upload failed: size mismatch]\r\n");
+                    }
+                }
+            }
+            if (!aborted && !sd_upload_rejected && _upload_status == UploadStatusType::ONGOING) {
+                String err;
+                if (sd_commit_tmp(tmpPath, filename, err)) {
+                    _upload_status = UploadStatusType::SUCCESSFUL;
+                } else {
+                    _upload_status = UploadStatusType::FAILED;
+                    grbl_send(CLIENT_ALL, "[MSG:Upload failed: commit]\r\n");
+                    if (SD.exists(tmpPath)) {
+                        SD.remove(tmpPath);
+                    }
+                }
+            } else {
+                // 失败/中断/多文件拒绝：删半成品 tmp，旧文件保留
+                _upload_status = UploadStatusType::FAILED;
+                if (SD.exists(tmpPath)) {
+                    SD.remove(tmpPath);
+                }
+            }
+            set_sd_state(SDState::Idle);  // 先释放状态，end() 才肯卸载
+            uploadOwned = false;
+            if (aborted) {
+                SD.end();
             }
         }
         COMMANDS::wait(0);
@@ -2863,6 +3190,72 @@ namespace WebUI {
         _webserver->send(200, "application/json", json);
     }
 
+    // WiFi 保存校验（M9）：全部字段校验通过才开始保存，旧代码
+    // 先存 SSID 再验密码，密码非法时 SSID 已落盘、半套配置。
+    // 密码约定：留空=不改，"-"=清空（开放网络），其余 8-63 位。
+    // StringSetting 密码最小长度 8，setStringValue("") 被拒，
+    // 清空只能直写 NVS 空串（键名即 WebSettings 里的
+    // "Sta/Password"/"AP/Password"，均 ≤15 字符不走哈希名）；
+    // RAM 里旧值重启后才刷新，保存响应本来就要求重启应用。
+    static bool wifi_ssid_valid(const String& ssid) {
+        if (ssid.length() == 0 || ssid.length() > 32) {
+            return false;
+        }
+        for (size_t i = 0; i < ssid.length(); i++) {
+            uint8_t c = (uint8_t)ssid[i];
+            if (c < 0x20 || c > 0x7e) {
+                return false;  // 与 isSSIDValid 的 printable 校验一致
+            }
+        }
+        return true;
+    }
+    // 返回 0=不改 1=设置新密码 2=清空 -1=非法
+    static int wifi_password_action(const String& pw) {
+        if (pw.length() == 0) {
+            return 0;
+        }
+        if (pw == "-") {
+            return 2;
+        }
+        if (pw.length() < 8 || pw.length() > 63) {
+            return -1;
+        }
+        for (size_t i = 0; i < pw.length(); i++) {
+            uint8_t c = (uint8_t)pw[i];
+            if (c < 0x20 || c == 0x7f) {
+                return -1;
+            }
+        }
+        return 1;
+    }
+    static bool wifi_password_save(StringSetting* setting, const char* nvsKey, const String& pw, int action) {
+        if (action == 0) {
+            return true;
+        }
+        if (action == 2) {
+            return nvs_set_str(Setting::_handle, nvsKey, "") == ESP_OK &&
+                   nvs_commit(Setting::_handle) == ESP_OK;
+        }
+        char buf[96];
+        pw.toCharArray(buf, sizeof(buf));
+        return setting->setStringValue(buf) == Error::Ok;
+    }
+    static bool wifi_radio_save(const char* mode) {
+#ifdef WIFI_OR_BLUETOOTH
+        char buf[8];
+        String(mode).toCharArray(buf, sizeof(buf));
+        return wifi_radio_mode->setStringValue(buf) == Error::Ok;
+#else
+        (void)mode;
+        return true;
+#endif
+    }
+    // Setting::check 在非 Idle/Alarm 时拒绝一切写入，提前查，
+    // 免得存一半才失败。
+    static bool wifi_settings_writable() {
+        return sys.state == State::Idle || sys.state == State::Alarm;
+    }
+
     void Web_Server::handle_wifi_config() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
@@ -2874,43 +3267,46 @@ namespace WebUI {
             _webserver->send(400, "application/json", "{\"status\":\"mode must be sta or ap\"}");
             return;
         }
+        // ---- 先全部校验，不落盘 ----
+        String ssid = _webserver->arg("ssid");
+        ssid.trim();
+        String pw     = _webserver->hasArg("password") ? _webserver->arg("password") : String("");
+        int    pwAct  = wifi_password_action(pw);
         if (mode == "sta") {
-            String ssid = _webserver->arg("ssid");
-            ssid.trim();
-            if (ssid.length() == 0 || ssid.length() > 32) {
-                _webserver->send(400, "application/json", "{\"status\":\"SSID 1-32 chars\"}");
+            if (!wifi_ssid_valid(ssid)) {
+                _webserver->send(400, "application/json", "{\"status\":\"SSID 1-32 printable chars\"}");
                 return;
             }
+            if (pwAct < 0) {
+                _webserver->send(400, "application/json",
+                                 "{\"status\":\"password 8-63 chars, empty=keep, -=clear\"}");
+                return;
+            }
+        }
+        if (!wifi_settings_writable()) {
+            _webserver->send(409, "application/json", "{\"status\":\"machine busy, settings locked\"}");
+            return;
+        }
+        // ---- 校验全过才保存；中途失败回滚已存项 ----
+        String oldSsid = wifi_sta_ssid->get();
+        if (mode == "sta") {
             char buf[96];
             ssid.toCharArray(buf, sizeof(buf));
             if (wifi_sta_ssid->setStringValue(buf) != Error::Ok) {
                 _webserver->send(400, "application/json", "{\"status\":\"SSID rejected\"}");
                 return;
             }
-            // 密码留空 = 不改已存密码
-            if (_webserver->hasArg("password") && _webserver->arg("password").length() > 0) {
-                String pw = _webserver->arg("password");
-                if (pw.length() < 8 || pw.length() > 63) {
-                    _webserver->send(400, "application/json", "{\"status\":\"password 8-63 chars\"}");
-                    return;
-                }
-                pw.toCharArray(buf, sizeof(buf));
-                if (wifi_sta_password->setStringValue(buf) != Error::Ok) {
-                    _webserver->send(400, "application/json", "{\"status\":\"password rejected\"}");
-                    return;
-                }
-            }
-        }
-#ifdef WIFI_OR_BLUETOOTH
-        {
-            char mbuf[8];
-            String(mode == "sta" ? "STA" : "AP").toCharArray(mbuf, sizeof(mbuf));
-            if (wifi_radio_mode->setStringValue(mbuf) != Error::Ok) {
-                _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
+            if (!wifi_password_save(wifi_sta_password, "Sta/Password", pw, pwAct)) {
+                oldSsid.toCharArray(buf, sizeof(buf));
+                wifi_sta_ssid->setStringValue(buf);  // 回滚 SSID
+                _webserver->send(500, "application/json", "{\"status\":\"password save failed\"}");
                 return;
             }
         }
-#endif
+        if (!wifi_radio_save(mode == "sta" ? "STA" : "AP")) {
+            _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
+            return;
+        }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json",
                          "{\"status\":\"Ok\",\"mode\":\"" + mode + "\",\"restartRequired\":true}");
@@ -2954,33 +3350,47 @@ namespace WebUI {
             _webserver->send(403, "application/json", "{\"status\":\"管理员密码错误\"}");
             return;
         }
+        // ---- 先全部校验，不落盘 ----
         String ssid = _webserver->arg("apSsid");
         ssid.trim();
-        if (ssid.length() == 0 || ssid.length() > 32) {
-            _webserver->send(400, "application/json", "{\"status\":\"热点名称 1-32 位\"}");
+        if (!wifi_ssid_valid(ssid)) {
+            _webserver->send(400, "application/json", "{\"status\":\"热点名称 1-32 位可打印字符\"}");
             return;
         }
-        String pw = _webserver->arg("apPassword");
-        if (pw.length() > 0 && (pw.length() < 8 || pw.length() > 63)) {
-            _webserver->send(400, "application/json", "{\"status\":\"热点密码须 8-63 位（留空不改）\"}");
+        String pw    = _webserver->arg("apPassword");
+        int    pwAct = wifi_password_action(pw);
+        if (pwAct < 0) {
+            _webserver->send(400, "application/json",
+                             "{\"status\":\"热点密码须 8-63 位（留空不改，- 清空）\"}");
             return;
         }
-        char buf[96];
+        if (!wifi_settings_writable()) {
+            _webserver->send(409, "application/json", "{\"status\":\"machine busy, settings locked\"}");
+            return;
+        }
+        // ---- 保存热点名/密码，并同时切 AP 模式（旧代码只存
+        // 名称密码不切模式，重启后仍是 STA，热点不生效）----
+        String oldSsid = wifi_ap_ssid->get();
+        char   buf[96];
         ssid.toCharArray(buf, sizeof(buf));
         if (wifi_ap_ssid->setStringValue(buf) != Error::Ok) {
             _webserver->send(400, "application/json", "{\"status\":\"热点名称被拒绝\"}");
             return;
         }
-        if (pw.length() > 0) {
-            pw.toCharArray(buf, sizeof(buf));
-            if (wifi_ap_password->setStringValue(buf) != Error::Ok) {
-                _webserver->send(400, "application/json", "{\"status\":\"热点密码被拒绝\"}");
-                return;
-            }
+        if (!wifi_password_save(wifi_ap_password, "AP/Password", pw, pwAct)) {
+            oldSsid.toCharArray(buf, sizeof(buf));
+            wifi_ap_ssid->setStringValue(buf);  // 回滚
+            _webserver->send(500, "application/json", "{\"status\":\"热点密码保存失败\"}");
+            return;
+        }
+        if (!wifi_radio_save("AP")) {
+            _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
+            return;
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json",
-                         "{\"status\":\"Ok\",\"apSsid\":\"" + json_escape(ssid) + "\",\"restartRequired\":true}");
+                         "{\"status\":\"Ok\",\"mode\":\"ap\",\"apSsid\":\"" + json_escape(ssid) +
+                             "\",\"restartRequired\":true}");
     }
 
 

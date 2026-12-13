@@ -10,48 +10,48 @@
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #e7eaee;
-        --panel: #fbfcfd;
-        --panel-2: #eef1f5;
-        --ink: #1b2230;
-        --ink-2: #5b6575;
-        --ink-3: #8a93a3;
-        --line: #d4dae2;
-        --line-strong: #b9c2cf;
-        --accent: #1d5fd6;
+        --bg: #f2f2f7;
+        --panel: #ffffff;
+        --panel-2: #f2f2f7;
+        --ink: #1c1c1e;
+        --ink-2: #636366;
+        --ink-3: #aeaeb2;
+        --line: #e3e3e8;
+        --line-strong: #c7c7cc;
+        --accent: #007aff;
         --accent-ink: #ffffff;
-        --accent-soft: #e2ecfd;
-        --ok: #178a4c;
-        --warn: #b26a00;
-        --danger: #c62f2f;
-        --danger-soft: #fbe7e7;
+        --accent-soft: #e5f0ff;
+        --ok: #34c759;
+        --warn: #ff9500;
+        --danger: #ff3b30;
+        --danger-soft: #ffe9e8;
         --paper: #ffffff;
         --paper-ink: #232a35;
         --log-bg: #171c24;
         --log-ink: #c9d4e3;
         --log-dim: #728196;
         --shadow: 0 10px 34px rgba(23, 32, 48, 0.22), 0 2px 6px rgba(23, 32, 48, 0.14);
-        --radius: 10px;
+        --radius: 14px;
         --mono: ui-monospace, "SF Mono", Consolas, "Cascadia Mono", monospace;
         --sans: system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #101318;
-          --panel: #1a1f27;
-          --panel-2: #222933;
-          --ink: #e7ecf3;
-          --ink-2: #a4aebe;
-          --ink-3: #74808f;
-          --line: #2c3441;
-          --line-strong: #3d4757;
-          --accent: #4d8bf5;
-          --accent-ink: #0b1526;
-          --accent-soft: #1d2f4d;
-          --ok: #3ecf7d;
-          --warn: #e8a33d;
-          --danger: #f06a6a;
-          --danger-soft: #3d2226;
+          --bg: #000000;
+          --panel: #1c1c1e;
+          --panel-2: #2c2c2e;
+          --ink: #f2f2f7;
+          --ink-2: #aeaeb2;
+          --ink-3: #636366;
+          --line: #38383a;
+          --line-strong: #48484a;
+          --accent: #0a84ff;
+          --accent-ink: #ffffff;
+          --accent-soft: #0a2a4d;
+          --ok: #30d158;
+          --warn: #ff9f0a;
+          --danger: #ff453a;
+          --danger-soft: #3a1a18;
           --paper: #f4f2ec;
           --paper-ink: #232a35;
           --log-bg: #0b0e13;
@@ -143,7 +143,7 @@
         padding: 6px 9px;
         background: var(--panel);
         border: 1px solid var(--line-strong);
-        border-radius: 7px;
+        border-radius: 10px;
         font-variant-numeric: tabular-nums;
       }
       input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, textarea:focus {
@@ -162,13 +162,15 @@
       .btn {
         min-height: 36px;
         padding: 6px 14px;
-        border-radius: 7px;
+        border-radius: 10px;
         border: 1px solid var(--line-strong);
         background: var(--panel-2);
         font-weight: 550;
+        transition: background .15s, border-color .15s, transform .08s;
         white-space: nowrap;
       }
       .btn:hover:not(:disabled) { border-color: var(--ink-3); }
+      .btn:active:not(:disabled) { transform: scale(.98); }
       .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
       .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
       .btn.danger { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
@@ -179,7 +181,7 @@
         display: flex;
         background: var(--panel-2);
         border: 1px solid var(--line);
-        border-radius: 8px;
+        border-radius: 10px;
         padding: 3px;
         gap: 3px;
       }
@@ -187,8 +189,9 @@
         flex: 1;
         min-height: 32px;
         border: 0;
-        border-radius: 6px;
+        border-radius: 8px;
         background: transparent;
+        transition: background .15s, color .15s;
         color: var(--ink-2);
         font-weight: 550;
         padding: 4px 6px;
@@ -362,6 +365,16 @@
       .sd-file-size { font-size: 12px; color: var(--ink-2); font-family: var(--mono); }
       .sd-file-row .btn { padding: 4px 8px; font-size: 12px; }
       .sd-empty { font-size: 12.5px; color: var(--ink-2); }
+      .font-files-box { border: 1px solid var(--line); border-radius: var(--radius);
+        background: var(--panel-2); padding: 8px 10px; max-height: 260px;
+        overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+        font-family: var(--mono); font-size: 12px; }
+      .font-files-box .ff-head { font-weight: 700; font-family: var(--sans);
+        margin-top: 6px; }
+      .font-files-box .ff-head:first-child { margin-top: 0; }
+      .font-files-box .ff-row { display: flex; justify-content: space-between;
+        gap: 8px; color: var(--ink-2); }
+      .font-files-box .ff-miss { color: var(--danger); }
 
       /* status dot */
       .status-line { display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -802,7 +815,7 @@
             <div class="dz-main">拖拽文件到这里，或点击选择</div>
             <div class="dz-sub">.txt / .doc / .docx / 图片</div>
             <input type="file" id="fileInput" aria-label="选择要导入的文档（.txt / .doc / .docx / .pdf）"
-              accept=".txt,.doc,.docx,.pdf,.png,.jpg,.jpeg,.bmp,.gif,.webp,text/plain,application/pdf,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+              accept=".txt,.doc,.docx,.png,.jpg,.jpeg,.bmp,.gif,.webp,text/plain,image/*,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
           </div>
           <div class="file-chip" id="fileChip">
             <span class="file-ext" id="fileExt">PDF</span>
@@ -1088,7 +1101,7 @@
                 <button type="button" data-jog="Y+" aria-label="Y 轴正向点动">Y+</button>
                 <span class="spacer"></span>
                 <button type="button" data-jog="X-" aria-label="X 轴负向点动">X−</button>
-                <button type="button" class="home-btn" id="btnHome" aria-label="回零" title="回零">
+                <button type="button" class="home-btn" id="btnHome" aria-label="回原点" title="回原点">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
                 </button>
                 <button type="button" data-jog="X+" aria-label="X 轴正向点动">X+</button>
@@ -1222,6 +1235,12 @@
               <div class="cap-text" id="fontUpText"></div>
             </div>
             <div class="hint">选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。</div>
+            <div>
+              <label class="field-label">全部字体文件（Flash 内置 + SD 各库）</label>
+              <div class="font-files-box" id="fontFilesBox">
+                <div class="sd-empty">刷新后显示。</div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1422,21 +1441,24 @@
         },
 
         /* ---- 手动控制（真指令） ---- */
-        // 回零：Grbl $H（需固件开启归位并接限位开关）
-        home() {
-          if (this._streamActive) {
-            log("warn", "直连中不能回零");
-            return Promise.resolve({ ok: false, reason: "streaming" });
+        // 回原点：无限位开关、归位关闭，$H 只会报错，改 G0 X0 Y0
+        _manualGuard(what) {
+          if (this._streamActive) { log("warn", "直连中不能" + what); return "streaming"; }
+          if (this._lastState && this._lastState !== "Idle") {
+            log("warn", "机器" + this._lastState + "中，不能" + what); return "busy";
           }
-          return this.sendCommand("$H", { label: "回零 $H" });
+          return null;
+        },
+        home() {
+          const g = this._manualGuard("回原点");
+          if (g) return Promise.resolve({ ok: false, reason: g });
+          return this.sendCommand("G0 X0 Y0", { label: "回原点" });
         },
         // 点动：Grbl $J= 增量点动，G91 相对坐标，F1000 mm/min；
         // distanceMm 带符号表示方向，步长由界面步长选择决定
         jog(axis, distanceMm) {
-          if (this._streamActive) {
-            log("warn", "直连中不能点动");
-            return Promise.resolve({ ok: false, reason: "streaming" });
-          }
+          const g = this._manualGuard("点动");
+          if (g) return Promise.resolve({ ok: false, reason: g });
           const cmd = "$J=G91 " + axis
             + (distanceMm > 0 ? "+" : "") + distanceMm + " F1000";
           return this.sendCommand(cmd, { label: "点动 " + cmd });
@@ -1447,18 +1469,14 @@
         // 生成处的 Z 指令一并换成舵机指令（如 M3 S<角度> / M5），
         // 具体角度待硬件定版。
         penUp() {
-          if (this._streamActive) {
-            log("warn", "直连中不能手动抬笔");
-            return Promise.resolve({ ok: false, reason: "streaming" });
-          }
-          return this.sendCommand("G0 Z8", { label: "抬笔 G0 Z8" });
+          const g = this._manualGuard("手动抬笔");
+          if (g) return Promise.resolve({ ok: false, reason: g });
+          return this.sendCommand("G0 Z" + PEN_UP_Z, { label: "抬笔" });
         },
         penDown() {
-          if (this._streamActive) {
-            log("warn", "直连中不能手动落笔");
-            return Promise.resolve({ ok: false, reason: "streaming" });
-          }
-          return this.sendCommand("G1 Z0 F600", { label: "落笔 G1 Z0 F600" });
+          const g = this._manualGuard("手动落笔");
+          if (g) return Promise.resolve({ ok: false, reason: g });
+          return this.sendCommand("G1 Z" + PEN_DOWN_Z + " F600", { label: "落笔" });
         },
         // 急停：Grbl 软复位实时字符 0x18（表单编码后即 %18）；
         // 若固件 /command 不接受控制字符，退而发 M112。
@@ -1480,14 +1498,11 @@
         // 抬笔指令排队进缓冲，继续后按序执行。
         _penLiftedForPause: false,
         async pause() {
+          // 只发 !：抬笔行会排在规划缓冲笔画之后，继续后可能
+          // 悬空跳过当前笔画后半段，故不抬笔（笔停在纸上）
           const r = await this.sendCommand("!", { label: "暂停", quiet: true });
-          if (r.ok) {
-            log("info", "已暂停，抬笔防洇纸");
-            const up = await this.sendCommand("G0 Z8",
-              { label: "暂停抬笔", quiet: true });
-            this._penLiftedForPause = up.ok;
-            if (!up.ok) log("warn", "暂停抬笔未送达，笔可能还压在纸上");
-          } else log("warn", "暂停未送达：" + r.reason);
+          if (r.ok) log("info", "已暂停（笔停在纸上，久停请尽快继续或停止）");
+          else log("warn", "暂停未送达：" + r.reason);
           return r;
         },
         async resume() {
@@ -1665,7 +1680,7 @@
         // 后续直连书写的 ok
         _beginAck() {
           if (!this._ws || this._ws.readyState !== WebSocket.OPEN
-              || this._streamWaiter) return null;
+              || this._streamWaiter) return { unconfirmed: true };
           return { promise: this._waitOk(5000) };
         },
         _cancelAck(ack) {
@@ -1673,6 +1688,10 @@
         },
         async _finishAck(ack) {
           if (!ack) return null;
+          if (ack.unconfirmed) {
+            log("warn", "状态通道未连，启动未确认，看机器状态");
+            return null;
+          }
           const err = await Promise.race([
             ack.promise,
             new Promise((r) => setTimeout(() => r("timeout"), 6000)),
@@ -1916,8 +1935,11 @@
               headers: { "Content-Type": "text/plain; charset=utf-8" },
               body: text,
             });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            return { ok: true };
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || (data.status && data.status !== "Ok")) {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            return { ok: true, data };
           } catch (err) {
             return { ok: false, reason: "/config " + err.message };
           }
@@ -1926,8 +1948,9 @@
           try {
             const res = await fetchWithTimeout("/config/apply", 30000,
               { method: "POST" });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            return { ok: true };
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.status || ("HTTP " + res.status));
+            return { ok: true, data };
           } catch (err) {
             return { ok: false, reason: "/config/apply " + err.message };
           }
@@ -2019,11 +2042,18 @@
             if (!res.ok) throw new Error("HTTP " + res.status);
             return { ok: true };
           } catch (err) {
-            // 重启瞬间连接可能先断，断开也算已触发
+            // 只有网络断开（重启瞬间）算已触发；HTTP 错误是真失败
+            if (/^HTTP /.test(err.message)) {
+              return { ok: false, reason: err.message };
+            }
             return { ok: true, note: err.message };
           }
         },
         async runSdGcode(name) {
+          if (this._lastState && this._lastState !== "Idle") {
+            log("warn", "机器" + this._lastState + "中，不能运行 SD 文件");
+            return { ok: false, reason: "busy" };
+          }
           if (this._streamActive) {
             log("warn", "直连中不能运行 SD 文件");
             return { ok: false, reason: "streaming" };
@@ -2070,7 +2100,8 @@
           }
           let ws;
           try {
-            ws = new WebSocket("ws://" + location.hostname + ":81");
+            ws = new WebSocket("ws://" + location.hostname + ":"
+              + (location.port ? Number(location.port) + 1 : 81));
           } catch (err) {
             this._statusUnavailable();
             return;
@@ -2080,7 +2111,7 @@
             this._wsConnectedOnce = true;
             log("ok", "固件已连接");
             const query = () => {
-              if (ws.readyState === WebSocket.OPEN) ws.send("?");
+              if (!document.hidden && ws.readyState === WebSocket.OPEN) ws.send("?");
             };
             query();
             clearInterval(this._statusTimer);
@@ -4149,6 +4180,7 @@
         const nearBottom =
           logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 48;
         logBody.appendChild(line);
+        while (logBody.childElementCount > 300) logBody.firstElementChild.remove();
         if (nearBottom) logBody.scrollTop = logBody.scrollHeight;
       }
       $("btnClearLog").addEventListener("click", () => { logBody.textContent = ""; });
@@ -6131,8 +6163,10 @@
       // 图片采样二值化（扫描线/描边共用）：返回 {cols,rows,dark[]}
       function imageBinary(img, wMm, hMm, spacingMm) {
         const spacing = Math.min(2, Math.max(0.2, spacingMm || 0.5));
-        const rows = Math.max(1, Math.floor(hMm / spacing));
         const cols = Math.min(600, Math.max(10, Math.round(wMm / spacing)));
+        // 总像素封顶 36 万，防大图细线距同步循环卡死
+        const rows = Math.max(1, Math.min(Math.floor(hMm / spacing),
+          Math.floor(360000 / cols)));
         const threshold = Math.min(250, Math.max(40,
           parseFloat(($("imgThreshold") || {}).value) || 170));
         const cv = document.createElement("canvas");
@@ -6523,8 +6557,8 @@
       /* ---------------- 前端生成 G-code ---------------- */
       // 抬笔/落笔走 Z 舵机轴（抬笔 Z8=500us、落笔 Z0=1000us，
       // 与 FluidNC 配置一致，实测反了改固件方向掩码 Z 位）
-      const PEN_UP_Z = 8;
-      const PEN_DOWN_Z = 0;
+      let PEN_UP_Z = 8; // 可被 config.yaml pen_up_z 覆盖
+      let PEN_DOWN_Z = 0;
       const TRAVEL_FEED = 3000;
       const WRITE_FEED = 1200;
 
@@ -7079,7 +7113,7 @@
         clearInterval(blinkTimer);
         blinkTimer = setInterval(() => {
           blinkOn = !blinkOn;
-          if (editorFocused) drawPreview();
+          if (editorFocused && !document.hidden) drawPreview();
         }, 530);
       }
       function scheduleStrokeRefresh() {
@@ -7522,7 +7556,7 @@
       // 差，.doc/.docx 等常被滤到无可选文件；放宽后选错类型由
       // acceptFile 按扩展名拦截并在日志说明。桌面保持原过滤。
       if (isMobileOrWebView()) {
-        fileInput.accept = ".txt,.doc,.docx,.pdf,text/plain,application/pdf,"
+        fileInput.accept = ".txt,.doc,.docx,.pdf,text/plain,"
           + "application/msword,"
           + "application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*";
       }
@@ -7580,6 +7614,10 @@
         filename = filename || "writing.gcode";
         if (!gcode || btn.disabled) return;
         if (Backend._streamActive) { log("warn", "直连书写进行中"); return; }
+        if (Backend._lastState && Backend._lastState !== "Idle") {
+          log("warn", "机器" + Backend._lastState + "中，不能开始新任务");
+          return;
+        }
         btn.disabled = true;
         const originalText = btn.textContent;
         btn.textContent = "上传并启动中…";
@@ -7643,7 +7681,7 @@
 
       /* ---------------- 手动控制 ---------------- */
       $("btnHome").addEventListener("click", () => {
-        log("info", "回零");
+        log("info", "回原点");
         Backend.home();
       });
       document.querySelectorAll("[data-jog]").forEach((btn) => {
@@ -7887,13 +7925,13 @@
       // 防止拿半截配置覆盖固件。
       let configLoaded = false;
       const CFG_FIELDS = [
-        { id: "cfgXSpeed", label: "X 速度", appendKey: "x_max_rate_mm_per_min",
+        { id: "cfgXSpeed", label: "X 速度", appendKey: "x_max_rate",
           test: (full, key) => /(^|\.)x\.(max_rate|max_rate_mm_per_min|speed)$/.test(full)
             || ["x_max_rate", "x_max_rate_mm_per_min", "max_rate_x"].includes(key) },
-        { id: "cfgYSpeed", label: "Y 速度", appendKey: "y_max_rate_mm_per_min",
+        { id: "cfgYSpeed", label: "Y 速度", appendKey: "y_max_rate",
           test: (full, key) => /(^|\.)y\.(max_rate|max_rate_mm_per_min|speed)$/.test(full)
             || ["y_max_rate", "y_max_rate_mm_per_min", "max_rate_y"].includes(key) },
-        { id: "cfgAccel", label: "加速度", appendKey: "acceleration_mm_per_sec2",
+        { id: "cfgAccel", label: "加速度(X/Y)", appendKey: "x_acceleration",
           test: (full, key) => ["acceleration", "acceleration_mm_per_sec2",
             "accel", "x_acceleration", "y_acceleration"].includes(key) },
         { id: "cfgPenUp", label: "抬笔高度", appendKey: "pen_up_z",
@@ -7924,6 +7962,12 @@
         }
         return out;
       }
+      function syncPenFromConfig() {
+        const up = parseFloat($("cfgPenUp").value);
+        const down = parseFloat($("cfgPenDown").value);
+        if (isFinite(up)) PEN_UP_Z = up;
+        if (isFinite(down)) PEN_DOWN_Z = down;
+      }
       function syncConfigForm() {
         const lines = parseConfigLines($("configText").value);
         for (const field of CFG_FIELDS) {
@@ -7932,6 +7976,7 @@
           $(field.id).value = hit ? hit.value : "";
           $(field.id).placeholder = hit ? "" : "文本无此键";
         }
+        syncPenFromConfig();
       }
       function applyConfigField(field, value) {
         const ta = $("configText");
@@ -8030,6 +8075,11 @@
           $("configHint").textContent = "文本为空，已阻止。";
           return;
         }
+        if (!configLoaded) {
+          log("warn", "配置未成功读取（当前是示例），不应用，先重新读取");
+          $("configHint").textContent = "未读到机器配置，已阻止应用示例。";
+          return;
+        }
         if (!window.confirm("应用配置？将写入 Flash 并立即生效，确认机器空闲。")) return;
         const sv = await Backend.saveConfig(text);
         if (!sv.ok) {
@@ -8040,8 +8090,17 @@
         configLoaded = true;
         const r = await Backend.applyConfig();
         if (r.ok) {
-          $("configHint").textContent = "已写入 Flash 并应用。";
-          log("ok", "配置已应用");
+          syncConfigForm();
+          const d = r.data || {};
+          const bad = [].concat(d.errors || [], d.unknown || []);
+          if (d.status === "partial" || bad.length) {
+            $("configHint").textContent = "已写入并部分应用，未生效："
+              + bad.join("；");
+            log("warn", "配置部分应用：" + bad.join("；"));
+          } else {
+            $("configHint").textContent = "已写入 Flash 并应用。";
+            log("ok", "配置已应用");
+          }
         } else {
           $("configHint").textContent = "已写入 Flash，应用失败（" + r.reason + "）：重启后生效。";
           log("err", "配置应用失败：" + r.reason);
@@ -8050,6 +8109,48 @@
 
       /* ---------------- 字体库管理 ---------------- */
       let fontLibUploading = false;
+      function renderFontFilesBox(data) {
+        const box = $("fontFilesBox");
+        if (!box) return;
+        box.innerHTML = "";
+        const head = (t) => {
+          const d = document.createElement("div");
+          d.className = "ff-head"; d.textContent = t; box.appendChild(d);
+        };
+        const row = (name, size, miss) => {
+          const d = document.createElement("div");
+          d.className = "ff-row" + (miss ? " ff-miss" : "");
+          const a = document.createElement("span"); a.textContent = name;
+          const b = document.createElement("span");
+          b.textContent = miss ? "缺失" : formatFileSize(size || 0);
+          d.append(a, b); box.appendChild(d);
+        };
+        head("Flash 内置");
+        const fl = (data && data.flash) || null;
+        if (fl) row("font.bin.gz（9574 汉字+英文）", fl.size, !fl.exists);
+        else row("font.bin.gz（9574 汉字+英文）", 0, false);
+        const libs = (data && data.libraries) || [];
+        if (!libs.length) {
+          head("SD 字体库");
+          const d = document.createElement("div");
+          d.className = "sd-empty";
+          d.textContent = data && data.mounted === false
+            ? "SD 未挂载" : "暂无";
+          box.appendChild(d);
+        }
+        for (const lib of libs) {
+          head("SD · " + lib.name + "（" + lib.path + "）");
+          const rels = ["latin.json",
+            ..."23456789".split("").map((n) => "medians/" + n + ".json")];
+          const byRel = {};
+          for (const f of lib.files || []) byRel[f.rel] = f;
+          for (const rel of rels) {
+            const f = byRel[rel];
+            if (f) row(rel, f.size, f.exists === false);
+            else row(rel, 0, (lib.missing || []).includes(rel));
+          }
+        }
+      }
       async function refreshFontLibs() {
         const listEl = $("fontLibList"), hint = $("fontLibHint");
         listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
@@ -8058,6 +8159,7 @@
           listEl.innerHTML = '<div class="sd-empty">读取失败：未连接固件或旧固件无此接口（'
             + r.reason + '）</div>';
           hint.textContent = "接口不可用。";
+          renderFontFilesBox(null);
           log("warn", "字体库列表失败：" + r.reason);
           return;
         }
@@ -8065,6 +8167,7 @@
         if (data.mounted === false) {
           listEl.innerHTML = '<div class="sd-empty">SD 卡未挂载，插卡后刷新。</div>';
           hint.textContent = "SD 未挂载。";
+          renderFontFilesBox(data);
           return;
         }
         if (data.busy) {
@@ -8073,6 +8176,7 @@
           return;
         }
         const libs = data.libraries || [];
+        renderFontFilesBox(data);
         hint.textContent = "SD 上 " + libs.length + " 个字体库。";
         listEl.innerHTML = libs.length ? "" : '<div class="sd-empty">还没有字体库，上传一个。</div>';
         for (const lib of libs) {
@@ -8255,7 +8359,11 @@
         if (!window.confirm("重启写字机应用 WiFi 设置？\n连路由器成功后用局域网 IP 打开；连不上自动回热点 GRBL_ESP（192.168.0.1）。")) return;
         log("info", "重启中…稍后按新地址打开网页");
         $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
-        await Backend.wifiApply();
+        const r = await Backend.wifiApply();
+        if (!r.ok) {
+          $("wifiHint").textContent = "重启应用失败（" + r.reason + "）。";
+          log("err", "WiFi 重启应用失败：" + r.reason);
+        }
       });
       $("btnApSave").addEventListener("click", async () => {
         const apSsid = $("apSsid").value.trim();
@@ -8448,12 +8556,14 @@
         const lines = ["; Writing machine G-code (image)",
           "; Image " + soloImg.name + " " + Math.round(soloImg.wMm)
             + "x" + Math.round(soloImg.hMm) + "mm, " + segs.length + " segments",
-          "; Origin at image bottom-left",
+          "; Origin at image top-left; Y up (same as document page),"
+            + " image extends to Y-" + Math.round(soloImg.hMm),
           "G21 ; mm", "G90 ; absolute", "G0 Z" + PEN_UP_Z + " ; pen up"];
         for (const ln of segs) {
           const x1 = ln.x1, x2 = ln.x2;
-          const y1 = soloImg.hMm - ln.y1;
-          const y2 = soloImg.hMm - ln.y2;
+          // 左上角原点：机器 Y 向上与文档页一致，图片往下 Y 为负
+          const y1 = -ln.y1;
+          const y2 = -ln.y2;
           lines.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
           lines.push("G1 Z" + PEN_DOWN_Z + " F600");
           lines.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);

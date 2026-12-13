@@ -318,6 +318,9 @@ void sys_digital_all_off() {
 
 // io_num is the virtual digital pin#
 bool sys_set_digital(uint8_t io_num, bool turnOn) {
+    if (io_num >= MaxUserDigitalPin || !myDigitalOutputs[io_num]) {
+        return false;  // 越界 io_num 不能索引数组外指针
+    }
     return myDigitalOutputs[io_num]->set_level(turnOn);
 }
 
@@ -330,6 +333,14 @@ void sys_analog_all_off() {
 
 // io_num is the virtual analog pin#
 bool sys_set_analog(uint8_t io_num, float percent) {
+    if (io_num >= MaxUserDigitalPin || !myAnalogOutputs[io_num]) {
+        return false;  // 越界 io_num 不能索引数组外指针
+    }
+    if (!(percent >= 0.0f)) {
+        percent = 0.0f;  // 负数/NaN 钳到 0，防转 uint32 回绕成满量程
+    } else if (percent > 100.0f) {
+        percent = 100.0f;
+    }
     auto     analog    = myAnalogOutputs[io_num];
     uint32_t numerator = percent / 100.0 * analog->denominator();
     return analog->set_level(numerator);
@@ -361,14 +372,17 @@ int8_t sys_get_next_PWM_chan_num() {
 		determine the highest precision where (1 << precision) < period
 	*/
 uint8_t sys_calc_pwm_precision(uint32_t freq) {
+    if (freq == 0) {
+        return 0;  // 除零保护
+    }
     uint8_t precision = 0;
 
     // increase the precision (bits) until it exceeds allow by frequency the max or is 16
-    while ((1 << precision) < (uint32_t)(80000000 / freq) && precision <= 16) {  // TODO is there a named value for the 80MHz?
+    while (precision < 16 && (1 << precision) < (uint32_t)(80000000 / freq)) {  // TODO is there a named value for the 80MHz?
         precision++;
     }
 
-    return precision - 1;
+    return precision ? precision - 1 : 0;
 }
 void __attribute__((weak)) user_defined_macro(uint8_t index) {
     // must be in Idle
@@ -402,7 +416,9 @@ void __attribute__((weak)) user_defined_macro(uint8_t index) {
     }
 
     user_macro.replace('&', '\n');
-    user_macro.toCharArray(line, 255, 0);
+    // 预留 1 字节给结尾 \r：旧写法 toCharArray(255) 填满时
+    // strcat 会写到 line[255] 越界一字节。
+    user_macro.toCharArray(line, 254, 0);
     strcat(line, "\r");
     WebUI::inputBuffer.push(line);
 }
