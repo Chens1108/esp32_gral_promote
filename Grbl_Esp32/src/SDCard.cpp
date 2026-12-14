@@ -34,6 +34,7 @@ uint8_t                    SD_client     = CLIENT_SERIAL;
 WebUI::AuthenticationLevel SD_auth_level = WebUI::AuthenticationLevel::LEVEL_GUEST;
 uint32_t                   sd_current_line_number;     // stores the most recent line number read from the SD
 static char                comment[LINE_BUFFER_SIZE];  // Line to be executed. Zero-terminated.
+extern volatile SDState    sd_state;  // 定义在文件后部，closeFile 需提前引用
 
 // attempt to mount the SD card
 /*bool sd_mount()
@@ -78,11 +79,13 @@ static bool sd_path_bad(const char* path) {
 static uint8_t sd_line_buf[4096];
 static size_t  sd_line_pos   = 0;  // 缓冲内下一个未读字节
 static size_t  sd_line_len   = 0;  // 缓冲内有效字节数
+static size_t  sd_file_size  = 0;  // openFile 时缓存，免每 4KB 查 size()
 static bool    sd_line_eof   = false;
 static bool    sd_line_error = false;
 static void    sd_line_reset() {
     sd_line_pos   = 0;
     sd_line_len   = 0;
+    sd_file_size  = 0;
     sd_line_eof   = false;
     sd_line_error = false;
 }
@@ -169,11 +172,21 @@ boolean openFile(fs::FS& fs, const char* path) {
     SD_ready_next          = false;  // this will get set to true when Grbl issues "ok" message
     sd_current_line_number = 0;
     sd_line_reset();
+    sd_file_size = myFile.size();
     return true;
 }
 
 boolean closeFile() {
     if (!myFile) {
+        // 句柄已失效但状态还占着 BusyPrinting 时必须释放，
+        // 否则 SD 永久忙、网页所有 SD 接口都进不来。
+        if (sd_state == SDState::BusyPrinting) {
+            SD_ready_next          = false;
+            sd_current_line_number = 0;
+            sd_line_reset();
+            set_sd_state(SDState::Idle);
+            return true;
+        }
         return false;
     }
     SD_ready_next          = false;
@@ -212,7 +225,7 @@ boolean readFileLine(char* line, int maxlen) {
             // read() 出错返回 -1 被当成 0xFF 字符塞进 G-code，
             // 直到行长上限才停。现在剩余 >0 却读到 <=0 即报错。
             size_t pos  = myFile.position();
-            size_t size = myFile.size();
+            size_t size = sd_file_size;
             if (pos >= size) {
                 sd_line_eof = true;
                 break;
@@ -252,14 +265,14 @@ boolean readFileLine(char* line, int maxlen) {
 
 // return a percentage complete 50.5 = 50.5%
 float sd_report_perc_complete() {
-    if (!myFile || myFile.size() == 0) {
+    if (!myFile || sd_file_size == 0) {
         return 0.0;  // 空文件除零保护
     }
     // position() 是预读到的位置，减去缓冲里还没消费的字节
     size_t buffered = sd_line_len - sd_line_pos;
     size_t pos      = myFile.position();
     pos             = pos > buffered ? pos - buffered : 0;
-    float perc      = (float)pos / (float)myFile.size() * 100.0f;
+    float perc      = (float)pos / (float)sd_file_size * 100.0f;
     return perc > 100.0f ? 100.0f : perc;
 }
 
@@ -267,9 +280,12 @@ uint32_t sd_get_current_line_number() {
     return sd_current_line_number;
 }
 
-SDState sd_state = SDState::Idle;
+// volatile：主任务与网页任务分处两核，状态/挂载标志跨核读写，
+// 不加 volatile 编译器可能把旧值缓存在寄存器里长期看不到更新。
+volatile SDState sd_state = SDState::Idle;
 
-static char sd_mount_error[96] = "";
+static char      sd_mount_error[96] = "";
+static esp_err_t sd_last_mount_err  = ESP_OK;  // 阶梯据此判断无卡早退
 
 const char* sd_last_mount_error() {
     return sd_mount_error;
@@ -281,8 +297,8 @@ const char* sd_last_mount_error() {
 // sdspi_host_init_slot（spi_bus_initialize + 引脚矩阵）-> 卡初始化
 // （CMD0/CMD8/ACMD41，驱动自己压到 400kHz 走完再升速）-> FAT 挂载
 // -> 注册 VFS /sd。每次 begin() 都是一套全新初始化，和 FluidNC 一样。
-static sdmmc_card_t* sd_card    = NULL;
-static bool          sd_mounted = false;
+static sdmmc_card_t* sd_card             = NULL;
+static volatile bool sd_mounted          = false;
 // 挂载/卸载进行中标志。网页处理跑在 clientCheckTask、$SD/Run 等
 // 命令跑在主任务，两个核真并发：不互斥的话两边同时 begin()，
 // 输的一方拿到 INVALID_STATE 后调 unmount 清理，会把赢家刚挂好
@@ -505,7 +521,8 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
         // 所以重试不会 INVALID_STATE；这里再调 unmount 只是双保险，
         // 此时它只会回 INVALID_STATE，无副作用。
         esp_vfs_fat_sdmmc_unmount();
-        sd_card = NULL;
+        sd_card           = NULL;
+        sd_last_mount_err = err;
         snprintf(sd_mount_error, sizeof(sd_mount_error),
                  "sdmmc mount failed: %s (0x%x) at %lu kHz", esp_err_to_name(err),
                  (unsigned)err, (unsigned long)freq_khz);
@@ -518,7 +535,8 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
         // 不能把这种半通状态报成 Idle（文件/字体会时有时无）。
         _impl->mountpoint(NULL);
         esp_vfs_fat_sdmmc_unmount();
-        sd_card = NULL;
+        sd_card           = NULL;
+        sd_last_mount_err = ESP_ERR_INVALID_RESPONSE;  // 非超时：继续降频阶梯
         snprintf(sd_mount_error, sizeof(sd_mount_error),
                  "SD read verify failed at %lu kHz", (unsigned long)freq_khz);
         sd_mounting = false;
@@ -531,6 +549,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
     sd_last_ok_valid      = true;
     sd_space_valid        = false;
     sd_mount_fail_valid   = false;
+    sd_last_mount_err     = ESP_OK;
     sd_mount_error[0]     = '\0';
     sd_mounting           = false;
     return true;
@@ -732,14 +751,27 @@ SDState get_sd_state(bool refresh) {
     // 本就是最高频时即同频重试，初始化偶发失败常第二次过）；
     // 之后 2MHz/1MHz/400kHz 逐档降。旧阶梯 4MHz 直接跳 1MHz，
     // 信号在 4MHz 不稳、2MHz 本可稳跑的板被压到 1/4 速度。
-    uint32_t plan[5];
-    plan[0] = sd_last_good_freq_khz ? sd_last_good_freq_khz : maxKhz;
-    plan[1] = maxKhz;
-    plan[2] = maxKhz < 2000 ? maxKhz : 2000;
-    plan[3] = maxKhz < 1000 ? maxKhz : 1000;
-    plan[4] = 400;
+    uint32_t       cand[5]      = { sd_last_good_freq_khz ? sd_last_good_freq_khz : maxKhz,
+                                    maxKhz,
+                                    maxKhz < 2000 ? maxKhz : 2000,
+                                    maxKhz < 1000 ? maxKhz : 1000,
+                                    400 };
+    uint32_t       plan[5];
+    int            planCount    = 0;
+    for (int i = 0; i < 5; i++) {
+        bool dup = false;
+        for (int j = 0; j < planCount; j++) {
+            dup = dup || plan[j] == cand[i];
+        }
+        // 首档与次档同频是故意重试（初始化偶发失败），保留；
+        // 其余重复档（如上次成功 2MHz 时阶梯里再出现 2MHz）
+        // 纯属空等，跳过。
+        if (!dup || i == 1) {
+            plan[planCount++] = cand[i];
+        }
+    }
     const uint32_t backoffMs[5] = { 0, 100, 200, 300, 500 };
-    for (int attempt = 0; attempt < 5; attempt++) {
+    for (int attempt = 0; attempt < planCount; attempt++) {
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);
         }
@@ -751,6 +783,13 @@ SDState get_sd_state(bool refresh) {
                            (unsigned long)SD.mountedFreqKhz());
             return sd_state;
         }
+        // 初始化阶段驱动固定压到 400kHz 走 CMD0/ACMD41，与目标
+        // 频率无关：连续两次超时 = 卡无应答（未插/没电），再
+        // 降频试也一样，只会让无卡检测多等几秒。读校验/CRC 类
+        // 失败才与频率有关，继续走完阶梯。
+        if (attempt >= 1 && sd_last_mount_err == ESP_ERR_TIMEOUT) {
+            break;
+        }
     }
     sd_state            = SDState::NotPresent;
     sd_mount_fail_ms    = millis();  // 负缓存 1.5 秒，见上
@@ -761,16 +800,18 @@ SDState get_sd_state(bool refresh) {
 }
 
 SDState set_sd_state(SDState state) {
-    // 状态赋值与 sd_try_claim 共用同一把锁：旧写法裸赋值，
-    // 与另一核的 claim 查-改交错时可能把刚 claim 的 Busy
+    // 查旧值+赋值在同一临界区完成：旧写法分两段加锁，中间
+    // 另一核 claim 成功的话，这里的赋值会把刚 claim 的 Busy
     // 踩回 Idle，两边同时碰卡。
     portENTER_CRITICAL(&sd_mux);
     SDState prev = sd_state;
+    sd_state     = state;
     portEXIT_CRITICAL(&sd_mux);
-    if (state == SDState::Idle) {
-        // 刚完成一次 SD 操作且卡还活着：刷新探活时刻，紧接着
-        // 的状态查询不用再打开根目录探活。上传后容量变了，
-        // 让容量缓存失效，下次列表重新算 used。
+    if (state == SDState::Idle && prev != SDState::Idle) {
+        // 真从占用释放到 Idle 才刷新探活时刻：重复释放（prev
+        // 已 Idle）也刷新的话，卡拔掉后探活窗口被反复续命，
+        // 失效挂载迟迟发现不了。上传后容量变了，让容量缓存
+        // 失效，下次列表重新算 used。
         if (sd_mounted) {
             sd_last_ok_ms    = millis();
             sd_last_ok_valid = true;
@@ -779,9 +820,6 @@ SDState set_sd_state(SDState state) {
             sd_space_valid = false;
         }
     }
-    portENTER_CRITICAL(&sd_mux);
-    sd_state = state;
-    portEXIT_CRITICAL(&sd_mux);
     return state;
 }
 

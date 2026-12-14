@@ -116,13 +116,11 @@ namespace WebUI {
 
         //create instance
         _webserver = new WebServer(_port);
-#    ifdef ENABLE_AUTHENTICATION
-        //here the list of headers to be recorded
-        const char* headerkeys[]   = { "Cookie" };
+        // Cookie 供鉴权，If-None-Match 供 SD 字体分片 ETag 复验
+        // （304 时免整片重读重发，见 send_sd_file）。
+        const char* headerkeys[]   = { "Cookie", "If-None-Match" };
         size_t      headerkeyssize = sizeof(headerkeys) / sizeof(char*);
-        //ask server to track these headers
         _webserver->collectHeaders(headerkeys, headerkeyssize);
-#    endif
         _socket_server = new WebSocketsServer(_port + 1);
         _socket_server->begin();
         _socket_server->onEvent(handle_Websocket_Event);
@@ -449,12 +447,12 @@ namespace WebUI {
     // 后删 .bak；tmp 改名失败把 .bak 改回，旧文件不丢。
     // 调用方须已 claim SD。失败时 tmp 保留与否由调用方决定。
     static bool sd_commit_tmp(const String& tmp, const String& target, String& err) {
-        String bak    = target + ".bak";
-        bool   hadOld = SD.exists(target);
-        if (SD.exists(bak)) {
-            SD.remove(bak);
-        }
-        if (hadOld && !SD.rename(target, bak)) {
+        String bak = target + ".bak";
+        SD.remove(bak);  // 不存在时返回 false 忽略，省一次目录扫描
+        bool hadOld = SD.rename(target, bak);
+        if (!hadOld && SD.exists(target)) {
+            // 改名失败但旧文件还在 = 真失败（旧文件不存在则
+            // rename 本就该失败，不是错误）
             err = "cannot backup old file";
             return false;
         }
@@ -499,7 +497,7 @@ namespace WebUI {
                 claimed = false;
                 return SDState::BusyParsing;
             }
-            delay(50);
+            delay(25);
         }
     }
 
@@ -581,6 +579,8 @@ namespace WebUI {
                     scan.present[0] = true;
                     scan.size[0]    = entry.size();
                     scan.rel[0]     = base;
+                    entry.close();
+                    break;  // plain latin 已找到，根目录其余条目无关
                 } else if (lower == "latin.json.gz" && entry.size() > 0 && !scan.present[0]) {
                     scan.present[0] = true;
                     scan.size[0]    = entry.size();
@@ -617,6 +617,18 @@ namespace WebUI {
                             scan.size[idx]    = entry.size();
                             scan.rel[idx]     = "medians/" + base;
                         }
+                        if (!gz) {
+                            int plain = 0;
+                            for (int k = 1; k < 9; k++) {
+                                plain += (scan.present[k] &&
+                                          !scan.rel[k].endsWith(".gz")) ? 1 : 0;
+                            }
+                            if (plain == 8) {
+                                entry.close();
+                                entry = File();
+                                break;  // 8 片 plain 齐了，不再扫
+                            }
+                        }
                     }
                 }
                 entry.close();
@@ -651,12 +663,30 @@ namespace WebUI {
         if (root && root.isDirectory()) {
             File entry   = root.openNextFile();
             int  scanned = 0;
-            while (entry && rootDirCount < 32 && scanned < 512) {
+            // 不能一满 32 个目录就停扫：fontdata/fonts 排在后面时
+            // 会被漏掉、字体库报未检测到。规范目录优先占位，
+            // 其余目录满了就只继续找规范目录。
+            while (entry && scanned < 512) {
                 scanned++;
                 if (entry.isDirectory()) {
                     String base = entry_basename(entry.name());
                     if (base.length() > 0 && base[0] != '.') {
-                        rootDirs[rootDirCount++] = base;
+                        String lower = base;
+                        lower.toLowerCase();
+                        bool canonical = lower == "fontdata" || lower == "fonts";
+                        if (rootDirCount < 32) {
+                            rootDirs[rootDirCount++] = base;
+                        } else if (canonical) {
+                            // 挤掉最后一个非规范目录给规范目录让位
+                            for (int i = rootDirCount - 1; i >= 0; i--) {
+                                String l = rootDirs[i];
+                                l.toLowerCase();
+                                if (l != "fontdata" && l != "fonts") {
+                                    rootDirs[i] = base;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 entry.close();
@@ -715,8 +745,10 @@ namespace WebUI {
             int    nameCount = 0;
             File   fontsDir  = SD.open("/" + fontsDirName);
             if (fontsDir && fontsDir.isDirectory()) {
-                File entry = fontsDir.openNextFile();
-                while (entry && nameCount < 16) {
+                File entry   = fontsDir.openNextFile();
+                int  scanned = 0;
+                while (entry && nameCount < 16 && scanned < 256) {
+                    scanned++;
                     if (entry.isDirectory()) {
                         String base = entry_basename(entry.name());
                         if (valid_font_lib_name(base)) {
@@ -774,6 +806,8 @@ namespace WebUI {
     static uint32_t font_libs_cache_ms    = 0;
     static int      font_libs_cache_count = 0;
     static bool     font_libs_cache_valid = false;
+    // 定义在字体库管理段；前面的删文件/上传接口也要失效缓存
+    static void glyph_cache_invalidate(const String& pathPrefix);
     static int      discover_font_libs_cached() {
         if (font_libs_cache_valid &&
             (uint32_t)(millis() - font_libs_cache_ms) < 3000) {
@@ -830,6 +864,22 @@ namespace WebUI {
             set_sd_state(SDState::Idle);
             return false;
         }
+        // ETag 复验：字体分片每次开页面都重拉 9 片共几 MB，
+        // no-cache+ETag 让浏览器带 If-None-Match 来问，文件没变
+        // 回 304 免整片重读 SD+重发；上传替换后大小/时间变，
+        // ETag 跟着变不会吃旧分片。
+        String etag = "\"" + String(file.size()) + "-"
+                      + String((uint32_t)file.getLastWrite())
+                      + (gzipped ? "-gz" : "") + "\"";
+        if (_webserver->header("If-None-Match") == etag) {
+            file.close();
+            _webserver->sendHeader("ETag", etag);
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            _webserver->send(304, getContentType(path), "");
+            set_sd_state(SDState::Idle);
+            return true;
+        }
+        _webserver->sendHeader("ETag", etag);
         _webserver->setContentLength(file.size());
         if (gzipped) {
             _webserver->sendHeader("Content-Encoding", "gzip");
@@ -1933,28 +1983,52 @@ namespace WebUI {
             file.close();
             return SD.remove(path);
         }
-        file.rewindDirectory();
+        // 先收集一批名字、关目录再删：边迭代边删会改动 FatFs
+        // 目录项，readdir 位置失效后可能跳过条目，表现为删库
+        // 报失败/残留文件。一批 16 个删完重扫，直到目录空或
+        // 一批全删失败（防死循环）。
+        file.close();
         while (true) {
-            File entry = file.openNextFile();
-            if (!entry) {
+            String names[16];
+            bool   isDir[16];
+            int    n = 0;
+            File   dir = SD.open(path);
+            if (!dir || !dir.isDirectory()) {
+                if (dir) {
+                    dir.close();
+                }
+                return false;
+            }
+            File entry = dir.openNextFile();
+            while (entry && n < 16) {
+                names[n] = entry.name();
+                isDir[n] = entry.isDirectory();
+                n++;
+                entry.close();
+                entry = dir.openNextFile();
+            }
+            if (entry) {
+                entry.close();
+            }
+            dir.close();
+            if (n == 0) {
                 break;
             }
-            String entryPath = entry.name();
-            if (entry.isDirectory()) {
-                entry.close();
-                if (!deleteRecursiveDepth(entryPath, depth + 1)) {
+            int progressed = 0;
+            for (int i = 0; i < n; i++) {
+                bool ok = isDir[i] ? deleteRecursiveDepth(names[i], depth + 1)
+                                   : SD.remove(names[i]);
+                if (ok) {
+                    progressed++;
+                } else {
                     result = false;
-                }
-            } else {
-                entry.close();
-                if (!SD.remove(entryPath)) {
-                    result = false;
-                    break;
                 }
             }
             COMMANDS::wait(0);  //wdtFeed
+            if (progressed == 0) {
+                break;  // 全删不动，别无限重扫
+            }
         }
-        file.close();
         return result ? SD.rmdir(path) : false;
     }
 
@@ -2138,7 +2212,9 @@ namespace WebUI {
                     }
                     entry.close();
                     entry = dir.openNextFile();
-                    COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
+                    if ((count & 63) == 0) {
+                        COMMANDS::wait(0);  // 每 64 条喂一次狗即可
+                    }
                 }
             }
             if (dir) {
@@ -2172,11 +2248,6 @@ namespace WebUI {
             return;
         }
         String path = "/" + name;
-        if (!SD.exists(path)) {
-            set_sd_state(SDState::Idle);
-            _webserver->send(404, "text/plain", "cannot find " + path + " on SD card");
-            return;
-        }
         long maxBytes = _webserver->hasArg("max") ? _webserver->arg("max").toInt() : 65536;
         if (maxBytes <= 0) {
             maxBytes = 65536;
@@ -2190,7 +2261,7 @@ namespace WebUI {
                 file.close();
             }
             set_sd_state(SDState::Idle);
-            _webserver->send(404, "text/plain", "cannot open " + path);
+            _webserver->send(404, "text/plain", "cannot find " + path + " on SD card");
             return;
         }
         size_t total    = file.size();
@@ -2276,6 +2347,9 @@ namespace WebUI {
         } else if (f) {
             f.close();  // 目录不删（递归删走 legacy deletedir 且禁根）
         }
+        if (ok) {
+            glyph_cache_invalidate(path);  // 根目录字体库文件也走这里删
+        }
         set_sd_state(SDState::Idle);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
@@ -2322,7 +2396,9 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
+                if ((count & 63) == 0) {
+                    COMMANDS::wait(0);
+                }
             }
             dir.close();
         }
@@ -2366,6 +2442,9 @@ namespace WebUI {
         if (claimed) {
             cachedTotal = SD.totalBytes();
             cachedUsed  = SD.usedBytes();
+        } else if (!mounted) {
+            cachedTotal = 0;  // 拔卡/换卡后不报上一张卡的容量
+            cachedUsed  = 0;
         }
         String json;
         json.reserve(4096);
@@ -2417,7 +2496,9 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
+                if ((count & 63) == 0) {
+                    COMMANDS::wait(0);
+                }
             }
             dir.close();
             set_sd_state(SDState::Idle);
@@ -2982,13 +3063,23 @@ namespace WebUI {
         glyph_cache_dirty  = true;
     }
     static void glyph_cache_invalidate(const String& pathPrefix) {
-        font_libs_cache_valid = false;  // 字体文件变了，发现缓存一并失效
         glyph_cache_ensure_loaded();
+        bool hit = false;
         for (auto& e : glyph_cache) {
             if (e.valid && e.path.startsWith(pathPrefix)) {
                 e.valid           = false;
                 glyph_cache_dirty = true;
+                hit               = true;
             }
+        }
+        // 只有真动了字体（命中字数条目，或路径像字体文件/目录）
+        // 才失效发现缓存：脱机每传一次 writing.gcode 都清的话，
+        // 下次查字体状态要全量重扫目录。
+        String lower = pathPrefix;
+        lower.toLowerCase();
+        if (hit || lower.indexOf("font") >= 0 ||
+            lower.endsWith(".json") || lower.endsWith(".json.gz")) {
+            font_libs_cache_valid = false;
         }
         glyph_cache_save();  // 立刻落盘，重启后不吃旧数
     }
@@ -3017,14 +3108,15 @@ namespace WebUI {
         SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
-        String  json    = "{\"mounted\":";
+        String  json;
+        json.reserve(4096);
+        json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
         json += busy ? "true" : "false";
         if (!mounted) {
             json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
         }
-        json.reserve(4096);
         json += ",\"libraries\":[";
         if (claimed) {
             // 发现+目录扫描一次拿全库与分片大小（见
@@ -3216,9 +3308,7 @@ namespace WebUI {
                 owned = false;
                 return;
             }
-            if (SD.exists(tmpPath)) {
-                SD.remove(tmpPath);  // 上次中断留下的半成品
-            }
+            SD.remove(tmpPath);  // 上次中断的半成品；不存在忽略
             upFile = SD.open(tmpPath, FILE_WRITE);
             if (!upFile) {
                 font_upload_error = "cannot create " + tmpPath;
@@ -3236,6 +3326,24 @@ namespace WebUI {
             if (font_upload_bytes + upload.currentSize > freeAtStart) {
                 font_upload_error = "not enough SD space";
                 return;
+            }
+            if (font_upload_bytes == 0) {
+                // 分片必须是 JSON 对象：传错文件（图片/压缩包）
+                // 在第一块就拦下，免得整片传完才发现库不可用。
+                size_t i = 0;
+                if (upload.currentSize >= 3 && upload.buf[0] == 0xEF &&
+                    upload.buf[1] == 0xBB && upload.buf[2] == 0xBF) {
+                    i = 3;  // UTF-8 BOM
+                }
+                while (i < upload.currentSize &&
+                       (upload.buf[i] == ' ' || upload.buf[i] == '\n' ||
+                        upload.buf[i] == '\r' || upload.buf[i] == '\t')) {
+                    i++;
+                }
+                if (i >= upload.currentSize || upload.buf[i] != '{') {
+                    font_upload_error = "not a font json file";
+                    return;
+                }
             }
             // 聚合 8KB 落盘（见 UploadBufWriter），字体分片
             // 1.4MB 的写调用从约 1000 次降到约 175 次。
@@ -3383,10 +3491,13 @@ namespace WebUI {
                     }
                     if (isDir) {
                         sstatus = "Cannot delete directory with delete";
-                    } else if (!SD.exists(full)) {
+                    } else if (!f) {
                         sstatus = filename + " does not exist!";
                     } else {
                         sstatus = SD.remove(full) ? "Ok" : "Cannot delete " + filename;
+                        if (sstatus == "Ok") {
+                            glyph_cache_invalidate(full);
+                        }
                     }
                 } else if (action == "deletedir") {
                     String full = path + filename;
@@ -3396,6 +3507,9 @@ namespace WebUI {
                         sstatus = filename + " does not exist!";
                     } else {
                         sstatus = deleteRecursive(full) ? "Ok" : "Error deleting: " + filename;
+                        if (sstatus == "Ok") {
+                            glyph_cache_invalidate(full + "/");
+                        }
                     }
                 } else {  // createdir
                     String full = path + filename;
@@ -3437,7 +3551,9 @@ namespace WebUI {
             File entry = dir.openNextFile();
             int  count = 0;
             while (entry) {
-                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
+                if ((count & 63) == 0) {
+                    COMMANDS::wait(0);
+                }
                 if (count >= 512) {
                     truncated = true;
                     entry.close();
@@ -3589,9 +3705,7 @@ namespace WebUI {
                 uploadOwned = false;
                 return;
             }
-            if (SD.exists(tmpPath)) {
-                SD.remove(tmpPath);
-            }
+            SD.remove(tmpPath);
             sdUploadFile = SD.open(tmpPath, FILE_WRITE);
             if (!sdUploadFile) {
                 _upload_status = UploadStatusType::FAILED;
@@ -3658,6 +3772,7 @@ namespace WebUI {
             if (!aborted && !sd_upload_rejected && _upload_status == UploadStatusType::ONGOING) {
                 String err;
                 if (sd_commit_tmp(tmpPath, filename, err)) {
+                    glyph_cache_invalidate(filename);
                     _upload_status = UploadStatusType::SUCCESSFUL;
                 } else {
                     _upload_status = UploadStatusType::FAILED;
