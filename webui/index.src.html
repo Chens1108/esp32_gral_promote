@@ -1280,21 +1280,7 @@
               <label class="field-label" for="wifiPassword" style="margin-top:8px">密码（留空不改已存密码）</label>
               <input type="password" id="wifiPassword" maxlength="63" autocomplete="new-password" placeholder="••••••••" />
             </div>
-            <div class="pen-row">
-              <button type="button" class="btn" id="btnWifiRefresh">刷新状态</button>
-              <button type="button" class="btn" id="btnWifiSave">保存路由器设置</button>
-            </div>
-            <div class="hint" id="wifiHint">保存后点下方「重启应用」生效；连不上路由器会自动回到热点（192.168.0.1）。</div>
-          </div>
-        </section>
-        <!-- 热点设置：机器自己发 AP 时的名称/密码，须管理员密码 -->
-        <section class="section" aria-labelledby="h-ap">
-          <h2 id="h-ap">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M5 12.9a10 10 0 0 1 14 0"/></svg>
-            热点设置
-          </h2>
-          <div class="stack">
-            <div>
+            <div id="wifiApFields" hidden>
               <label class="field-label" for="apSsid">热点名称（SSID）</label>
               <input type="text" id="apSsid" maxlength="32" autocomplete="off" placeholder="GRBL_ESP" />
               <label class="field-label" for="apPassword" style="margin-top:8px">热点密码（留空不改已存密码）</label>
@@ -1303,19 +1289,11 @@
               <input type="password" id="apAdmin" maxlength="63" autocomplete="current-password" placeholder="管理员密码" />
             </div>
             <div class="pen-row">
-              <button type="button" class="btn" id="btnApSave">保存热点设置</button>
-            </div>
-            <div class="hint" id="apHint">保存后点下方「重启应用」，新热点名称/密码生效。</div>
-          </div>
-        </section>
-        <!-- 统一重启：路由器/热点两边保存后都点这一个生效 -->
-        <section class="section" aria-labelledby="h-wifi-apply">
-          <h2 id="h-wifi-apply">重启应用</h2>
-          <div class="stack">
-            <div class="pen-row">
+              <button type="button" class="btn" id="btnWifiRefresh">刷新状态</button>
+              <button type="button" class="btn" id="btnWifiSave">保存设置</button>
               <button type="button" class="btn primary" id="btnWifiApply">重启应用</button>
             </div>
-            <div class="hint" id="wifiApplyHint">路由器和热点设置保存后，点这里统一重启生效。</div>
+            <div class="hint" id="wifiHint">保存后点「重启应用」生效；连不上路由器会自动回到热点（192.168.0.1）。</div>
           </div>
         </section>
       </aside>
@@ -1324,8 +1302,8 @@
         <div class="log-body" style="padding:14px 16px;font-size:13px;line-height:1.8">
           连路由器：机器加入家里 WiFi，手机/电脑连同一 WiFi 后用局域网 IP 打开网页，不用切热点。<br/>
           热点：机器自己发热点（默认 GRBL_ESP），连接后打开 192.168.0.1。<br/>
-          热点名称/密码在左侧「热点设置」改，须输入管理员密码。<br/>
-          路由器/热点任一边保存后，点左侧下方统一的「重启应用」生效；连不上路由器会自动回到热点，不会失联。
+          热点名称/密码在左侧切到「热点」改，须输入管理员密码。<br/>
+          路由器/热点任一边保存后，点「重启应用」生效；连不上路由器会自动回到热点，不会失联。
         </div>
       </aside>
     </div>
@@ -8501,6 +8479,7 @@
       function setWifiMode(mode) {
         wifiMode = mode;
         $("wifiStaFields").hidden = mode !== "sta";
+        $("wifiApFields").hidden = mode !== "ap";
         $("wifiModeSeg").querySelectorAll("button").forEach((b) =>
           b.setAttribute("aria-pressed", String(b.dataset.wifimode === mode)));
       }
@@ -8525,9 +8504,29 @@
       }
       $("btnWifiRefresh").addEventListener("click", refreshWifi);
       $("btnWifiSave").addEventListener("click", async () => {
+        if (wifiMode === "ap") {
+          const apSsid = $("apSsid").value.trim();
+          const apPw = $("apPassword").value;
+          const admin = $("apAdmin").value;
+          if (!apSsid) { log("err", "填热点名称"); $("apSsid").focus(); return; }
+          if (apPw && (apPw.length < 8 || apPw.length > 63)) {
+            log("err", "热点密码须 8–63 位（留空不改已存密码）"); return;
+          }
+          if (!admin) { log("err", "输入管理员密码"); $("apAdmin").focus(); return; }
+          const r = await Backend.wifiApSave(apSsid, apPw, admin);
+          if (r.ok) {
+            $("apPassword").value = ""; $("apAdmin").value = "";
+            $("wifiHint").textContent = "已保存。点「重启应用」，新热点 " + (r.data.apSsid || apSsid) + " 生效。";
+            log("ok", "热点设置已保存，重启后生效");
+          } else {
+            $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
+            log("err", "热点设置失败：" + r.reason);
+          }
+          return;
+        }
         const ssid = $("wifiSsid").value.trim();
         const pw = $("wifiPassword").value;
-        if (wifiMode === "sta" && !ssid) {
+        if (!ssid) {
           log("err", "填路由器名称（SSID）");
           $("wifiSsid").focus();
           return;
@@ -8539,8 +8538,7 @@
         const r = await Backend.wifiSave(wifiMode, ssid, pw);
         if (r.ok) {
           $("wifiPassword").value = "";
-          $("wifiHint").textContent = "已保存。点下方「重启应用」生效；连不上自动回热点。";
-          $("wifiApplyHint").textContent = "路由器设置已保存，点「重启应用」生效。";
+          $("wifiHint").textContent = "已保存。点「重启应用」生效；连不上自动回热点。";
           log("ok", "WiFi 设置已保存");
         } else {
           $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
@@ -8550,31 +8548,11 @@
       $("btnWifiApply").addEventListener("click", async () => {
         if (!window.confirm("重启写字机，应用已保存的路由器/热点设置？\n连路由器成功后用局域网 IP 打开；热点模式连新热点名打开 192.168.0.1；连不上路由器自动回热点。")) return;
         log("info", "重启中…稍后按新地址打开网页");
-        $("wifiApplyHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
+        $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
         const r = await Backend.wifiApply();
         if (!r.ok) {
-          $("wifiApplyHint").textContent = "重启应用失败（" + r.reason + "）。";
+          $("wifiHint").textContent = "重启应用失败（" + r.reason + "）。";
           log("err", "WiFi 重启应用失败：" + r.reason);
-        }
-      });
-      $("btnApSave").addEventListener("click", async () => {
-        const apSsid = $("apSsid").value.trim();
-        const apPw = $("apPassword").value;
-        const admin = $("apAdmin").value;
-        if (!apSsid) { log("err", "填热点名称"); $("apSsid").focus(); return; }
-        if (apPw && (apPw.length < 8 || apPw.length > 63)) {
-          log("err", "热点密码须 8–63 位（留空不改已存密码）"); return;
-        }
-        if (!admin) { log("err", "输入管理员密码"); $("apAdmin").focus(); return; }
-        const r = await Backend.wifiApSave(apSsid, apPw, admin);
-        if (r.ok) {
-          $("apPassword").value = ""; $("apAdmin").value = "";
-          $("apHint").textContent = "已保存。点下方「重启应用」，新热点 " + (r.data.apSsid || apSsid) + " 生效。";
-          $("wifiApplyHint").textContent = "热点设置已保存，点「重启应用」生效。";
-          log("ok", "热点设置已保存，重启后生效");
-        } else {
-          $("apHint").textContent = "保存失败（" + r.reason + "）。";
-          log("err", "热点设置失败：" + r.reason);
         }
       });
 
