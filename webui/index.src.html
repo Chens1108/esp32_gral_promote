@@ -4,6 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f5f7" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000" />
     <link rel="icon" href="data:," />
     <title>写字机排版</title>
     <!-- 字体为 Make Me a Hanzi 笔画中线数据，页面瘦身后不内嵌：运行时从 SD 卡 /fontdata/ 分片按需加载 -->
@@ -467,7 +469,6 @@
         background: var(--paper);
         color: var(--paper-ink);
         box-shadow: var(--shadow);
-        container-type: inline-size;
       }
       .margin-box {
         position: absolute;
@@ -693,8 +694,7 @@
         --line:rgba(255,255,255,.1); --line-strong:rgba(255,255,255,.2);
         --accent:#2997ff; --accent-soft:rgba(41,151,255,.16); } }
       body { letter-spacing:-.01em; }
-      .side { gap:10px; padding:16px 14px 24px; backdrop-filter:blur(20px) saturate(1.6);
-        -webkit-backdrop-filter:blur(20px) saturate(1.6); }
+      .side { gap:10px; padding:16px 14px 24px; }
       .tabbar { backdrop-filter:blur(20px) saturate(1.6);
         -webkit-backdrop-filter:blur(20px) saturate(1.6); }
       .section { background:var(--panel-2); border-radius:var(--radius);
@@ -771,6 +771,18 @@
           -webkit-backdrop-filter:blur(20px) saturate(1.6); }
         .task-ctl { flex:1 1 100%; }
         .task-ctl .btn { flex:1; min-height:44px; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { transition: none !important; }
+      }
+      @media (max-width: 880px) {
+        /* 输入框 16px 防 iOS 聚焦自动缩放；控件触控高 ≥40px */
+        input[type="text"], input[type="password"],
+        input[type="number"], select { font-size: 16px; }
+        .seg button { min-height: 38px; }
+        .zoom-ctl button, .page-ctl button { height: 40px; }
+        .zoom-ctl .zoom-val, .page-ctl .page-val { height: 40px; }
+        .grid-4 input[type="number"] { font-size: 15px; }
       }
       /* 宽屏桌面：机器/WiFi 左栏卡片双列排布填满宽度 */
       @media (min-width: 1280px) {
@@ -936,7 +948,7 @@
               <button type="button" class="btn primary" id="btnGenerateAll">下载整个文档</button>
             </div>
             <button type="button" class="btn primary block" id="btnStart">开始书写</button>
-            <div class="hint">开始书写：有 SD 卡脱机写，无卡弹窗选直连（不可脱机）。</div>
+            <div class="hint">有卡脱机写，无卡弹窗选直连。</div>
             <div class="gcode-viewer" id="gcodeViewer" hidden>
               <div class="gcode-head">
                 <span class="gcode-title">G-code 查看</span>
@@ -964,7 +976,7 @@
               </select>
             </div>
             <div>
-              <label class="field-label" for="fontSecondary">次要字体（主要缺字时查）</label>
+              <label class="field-label" for="fontSecondary">次要字体</label>
               <select id="fontSecondary">
                 <option value="none">无</option>
                 <option value="flash">Flash 内置（9574 字）</option>
@@ -972,11 +984,11 @@
             </div>
             <div>
               <span class="field-label">样式预览</span>
-              <canvas class="font-preview" id="fontPreview" width="640" height="112"
+              <canvas class="font-preview" id="fontPreview" width="640" height="224"
                 aria-label="字体样式预览：主要与次要字体示例字"></canvas>
-              <div class="hint" id="fontPreviewHint">示例「田英章行书永」，上行主要、下行次要；缺字留空标注。</div>
+              <div class="hint" id="fontPreviewHint">上行主要、下行次要，缺字标注。</div>
             </div>
-            <div class="hint" id="fontSrcHint">SD 字体库放根目录 fontdata/，或 fonts/字体名/（各含 latin.json + medians/）。</div>
+            <div class="hint" id="fontSrcHint">SD 库放 fontdata/ 或 fonts/字体名/。</div>
             <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
           </div>
         </section>
@@ -987,7 +999,7 @@
       <main class="preview" aria-label="排版预览">
         <div class="preview-bar">
           <span class="paper-info" id="paperInfo">A4 · 210 × 297 mm</span>
-          <span class="paper-hint">点纸面打字，Ctrl+Enter 分页，框选调局部样式</span>
+          <span class="paper-hint">点纸面打字，框选调样式</span>
           <span class="spacer"></span>
           <div class="page-ctl" role="group" aria-label="分页">
             <button type="button" id="btnPrevPage" aria-label="上一页">上一页</button>
@@ -1019,7 +1031,7 @@
           <span>版心 <b id="statArea">—</b></span>
           <span>每行约 <b id="statChars">—</b> 字</span>
           <span>每页约 <b id="statLines">—</b> 行</span>
-          <span class="warn-text" id="statWarn" hidden>边距过大，版心无可用空间</span>
+          <span class="warn-text" id="statWarn" hidden>边距过大，无版心</span>
           <span>共 <b id="statPages">1</b> 页</span>
           <span>预计 <b id="statEst">—</b></span>
         </div>
@@ -1036,7 +1048,7 @@
           <div class="stack">
             <div class="dropzone" id="imgDropzone">
               <div class="dz-main">上传图片</div>
-              <div class="dz-sub" id="imgDzSub">png / jpg 等，只传一张，预览为书写轨迹</div>
+              <div class="dz-sub" id="imgDzSub">只传一张，预览为轨迹</div>
               <input type="file" id="imgFileInput" accept="image/*,.png,.jpg,.jpeg,.bmp,.gif,.webp" aria-label="选择图片" />
             </div>
             <div class="img-list" id="imgList"></div>
@@ -1049,7 +1061,7 @@
             </div>
             <div class="grid-2">
               <div>
-                <label class="field-label" for="imgThreshold">阈值（越大线越多）</label>
+                <label class="field-label" for="imgThreshold">阈值（大=线多）</label>
                 <input type="number" id="imgThreshold" min="40" max="250" step="10" value="170" />
               </div>
               <div>
@@ -1058,7 +1070,7 @@
               </div>
             </div>
             <div class="grid-2">
-              <div><label class="field-label" for="soloW">宽 mm（长宽比锁定）</label>
+              <div><label class="field-label" for="soloW">宽 mm（锁定比例）</label>
               <input type="number" id="soloW" min="5" max="600" step="1" /></div>
               <div><label class="field-label" for="soloH">高 mm</label>
               <input type="number" id="soloH" min="5" max="600" step="1" /></div>
@@ -1068,7 +1080,7 @@
               <button type="button" class="btn" id="btnSoloDownload">下载 G-code</button>
               <button type="button" class="btn primary" id="btnSoloStart">开始书写</button>
             </div>
-            <div class="hint">默认等比适配文档纸张可用区；改宽高自动按比例；删除后可再传一张。</div>
+            <div class="hint">改宽高自动按比例，删后可再传。</div>
           </div>
         </section>
 
@@ -1206,7 +1218,7 @@
               <button type="button" class="btn" id="btnConfigLoad">重新读取</button>
               <button type="button" class="btn primary" id="btnConfigApply">应用</button>
             </div>
-            <div class="hint" id="configHint">config.yaml 存 Flash，开机自动应用；点应用立即写入并生效。</div>
+            <div class="hint" id="configHint">点应用写入 Flash 并生效。</div>
           </div>
         </section>
 
@@ -1220,7 +1232,7 @@
             <div class="hint" id="fontLibHint">未刷新。</div>
             <div class="sd-file-list" id="fontLibList"></div>
             <div>
-              <label class="field-label" for="fontLibName">新库名（存 SD fonts/库名；填 fontdata 为根目录库）</label>
+              <label class="field-label" for="fontLibName">新库名（填 fontdata 为根目录库）</label>
               <input type="text" id="fontLibName" maxlength="48" placeholder="如 楷体" autocomplete="off" />
             </div>
             <div class="pen-row">
@@ -1234,9 +1246,9 @@
               <div class="cap-track"><div class="cap-fill" id="fontUpFill"></div></div>
               <div class="cap-text" id="fontUpText"></div>
             </div>
-            <div class="hint" id="fontLibSdHint">字体库只能上传到 SD 卡。选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。</div>
+            <div class="hint" id="fontLibSdHint">只能传 SD 卡：选字体库文件夹，或多选 9 个 json。</div>
             <div>
-              <label class="field-label">全部字体文件（Flash 内置 + SD 各库）</label>
+              <label class="field-label">全部字体文件</label>
               <div class="font-files-box" id="fontFilesBox">
                 <div class="sd-empty">刷新后显示。</div>
               </div>
@@ -1293,17 +1305,17 @@
               <button type="button" class="btn" id="btnWifiSave">保存设置</button>
               <button type="button" class="btn primary" id="btnWifiApply">重启应用</button>
             </div>
-            <div class="hint" id="wifiHint">保存后点「重启应用」生效；连不上路由器会自动回到热点（192.168.0.1）。</div>
+            <div class="hint" id="wifiHint">保存后点「重启应用」生效，连不上自动回热点。</div>
           </div>
         </section>
       </aside>
       <aside class="log-panel" aria-label="说明">
         <div class="log-head"><span>说明</span></div>
         <div class="log-body" style="padding:14px 16px;font-size:13px;line-height:1.8">
-          连路由器：机器加入家里 WiFi，手机/电脑连同一 WiFi 后用局域网 IP 打开网页，不用切热点。<br/>
-          热点：机器自己发热点（默认 GRBL_ESP），连接后打开 192.168.0.1。<br/>
-          热点名称/密码在左侧切到「热点」改，须输入管理员密码。<br/>
-          路由器/热点任一边保存后，点「重启应用」生效；连不上路由器会自动回到热点，不会失联。
+          连路由器：同 WiFi 下用局域网 IP 打开。<br/>
+          热点：连 GRBL_ESP 后打开 192.168.0.1。<br/>
+          改热点须管理员密码。<br/>
+          保存后重启生效，连不上自动回热点。
         </div>
       </aside>
     </div>
@@ -1344,8 +1356,7 @@
               var line = document.createElement("div");
               var span = document.createElement("span");
               span.className = "lv-err";
-              span.textContent = "页面脚本出错：" + msg
-                + "（请刷新页面重试；仍出现请截图日志反馈）";
+              span.textContent = "页面出错：" + msg + "，刷新重试";
               line.appendChild(span);
               body.appendChild(line);
               body.scrollTop = body.scrollHeight;
@@ -1504,6 +1515,9 @@
         // 停止书写（非急停）：软复位停任务 -> 抬笔 Z8 -> 回原点。
         // 复位后坐标保持（Grbl 软复位不清零 MPos），回原点安全。
         async stopJob() {
+          if (this._stopInFlight) return { ok: false, reason: "stopping" };
+          this._stopInFlight = true;
+          try {
           this.abortStream();
           this._penLiftedForPause = false;
           log("warn", "停止书写：复位停任务，抬笔回原点…");
@@ -1519,7 +1533,7 @@
             if (this._lastState === "Idle") break;
             await new Promise((res) => setTimeout(res, 200));
           }
-          const up = await this.sendCommand("G0 Z8",
+          const up = await this.sendCommand("G0 Z" + PEN_UP_Z,
             { label: "停止抬笔", quiet: true });
           const home = await this.sendCommand("G0 X0 Y0",
             { label: "回原点", quiet: true });
@@ -1530,6 +1544,9 @@
             log("warn", "已停止任务，但抬笔/回原点未确认，请手动抬笔回零");
           }
           return { ok: true };
+          } finally {
+            this._stopInFlight = false;
+          }
         },
 
         /* ---- 开始书写：上传 SD 卡 + 启动 ---- */
@@ -1669,10 +1686,13 @@
         _beginAck() {
           if (!this._ws || this._ws.readyState !== WebSocket.OPEN
               || this._streamWaiter) return { unconfirmed: true };
-          return { promise: this._waitOk(5000) };
+          const promise = this._waitOk(5000);
+          return { promise, waiter: this._streamWaiter };
         },
         _cancelAck(ack) {
-          if (ack && this._streamWaiter) this._streamWaiter("cancelled");
+          if (ack && ack.waiter && this._streamWaiter === ack.waiter) {
+            ack.waiter("cancelled");
+          }
         },
         async _finishAck(ack) {
           if (!ack) return null;
@@ -1766,7 +1786,7 @@
                   log("err", "直连中断：等本页写完超时");
                   return { ok: false, stage: "stream", reason: "timeout" };
                 }
-                const go = window.confirm("一页写完，换纸后点确定继续，取消停止。");
+                const go = window.confirm("一页写完，换纸后点确定继续。");
                 if (!go) {
                   log("warn", "已在换纸处停止");
                   return { ok: false, stage: "stream", reason: "cancelled at M0" };
@@ -1774,8 +1794,7 @@
                 continue;
               }
               if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
-                log("err", "直连书写中断：固件状态通道已断开（第 " + (i + 1)
-                  + " 行），已停止发送");
+                log("err", "直连中断：第 " + (i + 1) + " 行连接断开，已停发");
                 return { ok: false, stage: "stream", reason: "ws-closed" };
               }
               const wait = this._waitOk(120000);
@@ -1790,18 +1809,15 @@
                 return { ok: false, stage: "stream", reason: "aborted" };
               }
               if (err === "ws-closed") {
-                log("err", "直连书写中断：固件状态通道已断开（第 " + (i + 1)
-                  + " 行），已停止发送；机器可能还在写已排队的笔画");
+                log("err", "直连中断：第 " + (i + 1) + " 行连接断开，已停发");
                 return { ok: false, stage: "stream", reason: "ws-closed" };
               }
               if (err === "timeout") {
-                log("err", "直连书写超时：固件 120 秒未应答（第 " + (i + 1)
-                  + " 行：" + line + "），已停止发送");
+                log("err", "直连超时：第 " + (i + 1) + " 行 120 秒无应答，已停发");
                 return { ok: false, stage: "stream", reason: "timeout" };
               }
               if (err) {
-                log("err", "直连书写中断：第 " + (i + 1) + " 行「" + line
-                  + "」固件报错 " + err);
+                log("err", "直连中断：第 " + (i + 1) + " 行固件报错 " + err);
                 return { ok: false, stage: "stream", reason: err };
               }
               if (onProgress && (i % 20 === 0 || i === lines.length - 1)) {
@@ -2109,6 +2125,7 @@
             this._wsScheduleReconnect();
             return;
           }
+          ws.binaryType = "arraybuffer";
           this._ws = ws;
           ws.onopen = () => {
             if (this._ws !== ws) return;  // 已被新连接取代的旧 socket
@@ -2144,8 +2161,8 @@
             this._wsLastMsgAt = Date.now();
             if (typeof e.data === "string") {
               this._handleStatusData(e.data);
-            } else if (e.data && e.data.text) {
-              e.data.text().then((t) => this._handleStatusData(t));
+            } else if (e.data instanceof ArrayBuffer) {
+              this._handleStatusData(new TextDecoder().decode(e.data));
             }
           };
           ws.onerror = () => { /* 由 onclose 统一处理，避免重复提示 */ };
@@ -2246,13 +2263,17 @@
             if (field.startsWith("MPos:") || field.startsWith("WPos:")) {
               const pos = field.slice(5).split(",").map(Number);
               if (pos.length >= 3 && pos.every(Number.isFinite)) {
-                $("machinePos").textContent = "坐标 X " + pos[0].toFixed(2)
+                setText("machinePos", "坐标 X " + pos[0].toFixed(2)
                   + " · Y " + pos[1].toFixed(2)
-                  + " · Z " + pos[2].toFixed(2) + " mm";
+                  + " · Z " + pos[2].toFixed(2) + " mm");
               }
             } else if (field.startsWith("SD:")) {
-              const pct = parseFloat(field.slice(3));
-              if (Number.isFinite(pct)) setProgress(pct, "书写中：writing.gcode");
+              const sdParts = field.slice(3).split(",");
+              const pct = parseFloat(sdParts[0]);
+              if (Number.isFinite(pct)) {
+                setProgress(pct, "书写中"
+                  + (sdParts[1] ? "：" + sdParts[1] : ""));
+              }
             }
           }
         },
@@ -2919,12 +2940,12 @@
             }
           }
           if (doc.getElementsByTagNameNS("*", "tbl").length) {
-            notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
+            notes.push("表格未还原，文字按段落顺序排");
           }
           if (section.sectionCount > 1) {
-            notes.push("文档有多个节，纸张/边距按最后一节匹配");
+            notes.push("多节文档，纸张/边距按最后一节");
           }
-          if (section.cols > 1) notes.push("分栏布局未还原，按单栏排版");
+          if (section.cols > 1) notes.push("分栏未还原，按单栏排");
           const rich = this._richFinalize(text, segments, paras, notes);
           rich.images = images;
           return rich;
@@ -3034,11 +3055,11 @@
           const head = new TextDecoder("latin1").decode(bytes.subarray(0, 512));
           if (/^\s*\{\\rtf/.test(head)) {
             const r = this._readRtf(bytes);
-            return { ...r, notes: ["该 .doc 实为 RTF，字符/段落格式未还原、图片未导入，已按纯文本导入"] };
+            return { ...r, notes: ["该 .doc 实为 RTF，已按纯文本导入"] };
           }
           if (/^\s*</.test(head)) {
             return { text: this._readHtmlDoc(bytes), layout: null,
-              notes: ["该 .doc 实为 HTML，字符/段落格式未还原、图片未导入，已按纯文本导入"] };
+              notes: ["该 .doc 实为 HTML，已按纯文本导入"] };
           }
           const OLE2 = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
           if (!OLE2.every((b, i) => bytes[i] === b)) {
@@ -3078,8 +3099,7 @@
               if (err2.noFallback) throw err2;
               const text = this._docHeuristicText(word);
               if (text.trim()) {
-                log("warn", ".doc 结构解析失败（" + err2.message
-                  + "），已降级为文本段扫描提取，请核对纸面内容");
+                log("warn", ".doc 解析降级提取，请核对纸面");
                 return { text, layout, notes };
               }
               throw new Error("无法解析该 .doc（" + err2.message
@@ -3891,11 +3911,12 @@
             }
             segKey = null; segProps = null;
           };
+          const chpxIndex = new Map(chpx.map((iv, i) => [iv, i]));
           out.forEach((o, idx) => {
             if (o.ch === "\n" || o.ch === "\f") { flushSeg(idx); return; }
             const iv = intervalAt(chpx, o.cp);
             const para = parasRaw[o.para];
-            const key = (iv ? chpx.indexOf(iv) : -1) + "/"
+            const key = (iv ? chpxIndex.get(iv) : -1) + "/"
               + (para ? para.istd : 0) + (o.pic ? "/pic" + idx : "");
             if (key !== segKey) {
               flushSeg(idx);
@@ -3946,7 +3967,7 @@
               + "（如标题样式）的字号/对齐可能未还原，直接格式已还原");
           }
           if (sawCell) {
-            notes.push("表格边框与单元格布局未还原，单元格文字按段落顺序排版");
+            notes.push("表格未还原，文字按段落顺序排");
           }
           if (picCount) {
             const okCount = docImages.filter((i) => i.bytes).length;
@@ -4148,26 +4169,42 @@
         async _unzipEntry(buf, entryName) {
           const view = new DataView(buf);
           const bytes = new Uint8Array(buf);
-          // 从尾部回扫 End of Central Directory 记录（签名 PK\x05\x06）
-          let eocd = -1;
-          const scanStart = Math.max(0, buf.byteLength - 65557);
-          for (let i = buf.byteLength - 22; i >= scanStart; i--) {
-            if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+          // 中央目录索引按 buf 缓存：同一 docx 取十几个条目只扫一次
+          if (!this._zipIndex) this._zipIndex = new WeakMap();
+          let index = this._zipIndex.get(buf);
+          if (!index) {
+            index = new Map();
+            let eocd = -1;
+            const scanStart = Math.max(0, buf.byteLength - 65557);
+            for (let i = buf.byteLength - 22; i >= scanStart; i--) {
+              if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+            }
+            if (eocd < 0) throw new Error("zip 结构不完整（无中央目录）");
+            const count = view.getUint16(eocd + 10, true);
+            let offset = view.getUint32(eocd + 16, true);
+            const dec = new TextDecoder("utf-8");
+            for (let n = 0; n < count; n++) {
+              if (view.getUint32(offset, true) !== 0x02014b50) break;
+              const nameLen = view.getUint16(offset + 28, true);
+              const extraLen = view.getUint16(offset + 30, true);
+              const commentLen = view.getUint16(offset + 32, true);
+              const name = dec.decode(
+                bytes.subarray(offset + 46, offset + 46 + nameLen));
+              if (!index.has(name)) {
+                index.set(name, {
+                  method: view.getUint16(offset + 10, true),
+                  compSize: view.getUint32(offset + 20, true),
+                  localOffset: view.getUint32(offset + 42, true),
+                });
+              }
+              offset += 46 + nameLen + extraLen + commentLen;
+            }
+            this._zipIndex.set(buf, index);
           }
-          if (eocd < 0) throw new Error("zip 结构不完整（无中央目录）");
-          const count = view.getUint16(eocd + 10, true);
-          let offset = view.getUint32(eocd + 16, true);
-          for (let n = 0; n < count; n++) {
-            if (view.getUint32(offset, true) !== 0x02014b50) break;
-            const method = view.getUint16(offset + 10, true);
-            const compSize = view.getUint32(offset + 20, true);
-            const nameLen = view.getUint16(offset + 28, true);
-            const extraLen = view.getUint16(offset + 30, true);
-            const commentLen = view.getUint16(offset + 32, true);
-            const localOffset = view.getUint32(offset + 42, true);
-            const name = new TextDecoder("utf-8").decode(
-              bytes.subarray(offset + 46, offset + 46 + nameLen));
-            if (name === entryName) {
+          const entry = index.get(entryName);
+          if (entry) {
+            const { method, compSize, localOffset } = entry;
+            {
               if (view.getUint32(localOffset, true) !== 0x04034b50) {
                 throw new Error("zip 本地文件头损坏");
               }
@@ -4183,7 +4220,6 @@
               }
               throw new Error("不支持的 zip 压缩方式（method=" + method + "）");
             }
-            offset += 46 + nameLen + extraLen + commentLen;
           }
           return null;
         },
@@ -4192,9 +4228,30 @@
       /* ---------------- 工具 ---------------- */
       const $ = (id) => document.getElementById(id);
       const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      const setText = (id, v) => {
+        const el = $(id);
+        if (el && el.textContent !== v) el.textContent = v;
+      };
 
       const logBody = $("logBody");
+      let logPinned = true; // 是否贴在底部（跟随新日志）
+      let lastLog = null;   // {level, message, count, body, at}
+      logBody.addEventListener("scroll", () => {
+        logPinned = logBody.scrollHeight - logBody.scrollTop
+          - logBody.clientHeight < 48;
+      }, { passive: true });
       function log(level, message) {
+        const nowMs = Date.now();
+        if (lastLog && lastLog.level === level
+            && lastLog.message === message
+            && nowMs - lastLog.at < 3000
+            && lastLog.body.isConnected) {
+          lastLog.count += 1;
+          lastLog.at = nowMs;
+          lastLog.body.textContent = message + "（×" + lastLog.count + "）";
+          if (logPinned) logBody.scrollTop = logBody.scrollHeight;
+          return;
+        }
         const now = new Date();
         const pad = (n) => String(n).padStart(2, "0");
         const time = pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
@@ -4206,15 +4263,17 @@
         if (level && level !== "info") body.className = "lv-" + level;
         body.textContent = message;
         line.append(t, body);
-        // 仅当滚动位置已在底部附近时才自动跟随到底部，
-        // 用户向上滚动查看历史时不强制拉回
-        const nearBottom =
-          logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 48;
         logBody.appendChild(line);
         while (logBody.childElementCount > 300) logBody.firstElementChild.remove();
-        if (nearBottom) logBody.scrollTop = logBody.scrollHeight;
+        lastLog = { level, message, count: 1, body, at: nowMs };
+        // 仅贴底时跟随，用户上翻看历史时不强制拉回
+        if (logPinned) logBody.scrollTop = logBody.scrollHeight;
       }
-      $("btnClearLog").addEventListener("click", () => { logBody.textContent = ""; });
+      $("btnClearLog").addEventListener("click", () => {
+        logBody.textContent = "";
+        lastLog = null;
+        logPinned = true;
+      });
 
       /* ---------------- 排版设置与预览 ---------------- */
       const PAPER_SIZES = {
@@ -4325,24 +4384,38 @@
           ? Math.max(1, Math.floor((usableW + spacingMm)
               / Math.max(fontMm * 0.5, fontMm + spacingMm))) : 0;
         const linesPerPage = valid ? Math.max(1, Math.floor(usableH / (fontMm * s.lineHeight))) : 0;
-        $("statArea").textContent = valid
-          ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—";
-        $("statChars").textContent = valid ? String(charsPerLine) : "—";
-        $("statLines").textContent = valid ? String(linesPerPage) : "—";
+        setText("statArea", valid
+          ? Math.round(usableW) + " × " + Math.round(usableH) + " mm" : "—");
+        setText("statChars", valid ? String(charsPerLine) : "—");
+        setText("statLines", valid ? String(linesPerPage) : "—");
 
         const name = state.paper === "custom" ? "自定义" : state.paper;
-        $("paperInfo").textContent = name + " · " + W + " × " + H + " mm" +
-          (state.orientation === "landscape" ? " · 横向" : "");
-        $("paperCorner").textContent = W + " × " + H + " mm";
+        setText("paperInfo", name + " · " + W + " × " + H + " mm" +
+          (state.orientation === "landscape" ? " · 横向" : ""));
+        setText("paperCorner", W + " × " + H + " mm");
         syncTypeLabels();
 
         if (opts && opts.followCursor) followCursorPage(layout);
         state.lastGcode = null; // 设置变更后旧 G-code 不再对应当前版面
         if (!$("gcodeViewer").hidden) {
-          $("gcodeMeta").textContent = "文字/设置已变更，以下为上次生成结果，请重新生成";
+          $("gcodeMeta").textContent = "已变更，请重新生成";
         }
         drawPreview(layout);
         saveUiSettings();
+      }
+      // 高频输入（滑杆拖动/边距键入/打字）合并到下一帧只排版一次，
+      // 避免一帧内多次全量排版+绘制；离散操作仍直接 updatePreview
+      let previewQueued = false, previewFollow = false;
+      function schedulePreview(followCursor) {
+        previewFollow = previewFollow || !!followCursor;
+        if (previewQueued) return;
+        previewQueued = true;
+        requestAnimationFrame(() => {
+          previewQueued = false;
+          const follow = previewFollow;
+          previewFollow = false;
+          updatePreview(follow ? { followCursor: true } : undefined);
+        });
       }
 
       function bindSeg(id, attr, onPick) {
@@ -4366,7 +4439,9 @@
       bindSeg("stepSeg", "step", (v) => { state.step = parseFloat(v); });
 
       ["customW", "customH", "marginTop", "marginRight", "marginBottom", "marginLeft"]
-        .forEach((id) => { $(id).addEventListener("input", updatePreview); });
+        .forEach((id) => {
+          $(id).addEventListener("input", () => schedulePreview());
+        });
       // 字号/字间距/行距滑杆：无选区改全文默认，有选区只改选中文字的
       // 覆盖样式（其余属性保持原值），与 Word 选中文字改格式一致
       [["fontSize", "fontSizePt"], ["letterSpacing", "letterSpacingMm"],
@@ -4386,7 +4461,8 @@
           } else {
             state.globalType[prop] = v;
           }
-          updatePreview();
+          syncTypeLabels(); // 标签即时跟手，排版合并到下一帧
+          schedulePreview();
           updateScopeUI();
         });
       });
@@ -4434,8 +4510,7 @@
         if (breaks > 0) {
           setFit(true, "pages");
           updatePreview();
-          log("warn", "文档含 " + breaks + " 个分页符，无法适配到一页，"
-            + "已改为按原页适配（每原页装进一页纸）");
+          log("warn", "含分页符不能压一页，已改按原页适配");
           reportFit(lastLayout || computeLayout());
           return;
         }
@@ -4630,15 +4705,11 @@
         const el = $("styleScopeText");
         if (state.selRange) {
           const n = state.selRange.end - state.selRange.start;
-          el.innerHTML = "滑杆作用范围：<b>已选 " + n
-            + " 字</b>（只改选中文字，点纸面空白处取消选区）";
+          el.innerHTML = "滑杆：<b>已选 " + n + " 字</b>，点空白取消";
         } else if (state.docBase) {
-          el.innerHTML = "滑杆作用范围：<b>全文等比缩放</b>"
-            + "（滑杆为文档正文值，各字号/行距按文档比例缩放；"
-            + "框选后只改选中部分）";
+          el.innerHTML = "滑杆：<b>全文等比缩放</b>，框选只改选中";
         } else {
-          el.innerHTML = "滑杆作用范围：<b>全文</b>"
-            + "（在纸面上拖拽框选文字后，只改选中部分）";
+          el.innerHTML = "滑杆：<b>全文</b>，框选只改选中";
         }
         $("btnClearSelStyle").disabled =
           !state.styleRuns.length && !state.paraStyles.length;
@@ -4826,6 +4897,9 @@
       }
 
       const builtinCache = new Map();
+      const advanceCache = new Map(); // 字 -> 字宽系数（排版热路径）
+      let layoutStale = true; // 字宽表变化后置真，下次绘制强制重排
+      let strokeVersion = 0;  // 笔画缓存变更计数（统计缓存失效用）
       // 英文/内置字形 -> medians（中文标点与数学符号优先内置条目，
       // 其余 ASCII 与全角 ASCII 走 Hershey）
       function builtinMedians(ch) {
@@ -4882,6 +4956,13 @@
         + "/" + rel;
       const latinCache = new Map();    // 库路径 -> latin 字形表
       const latinPending = new Map();  // 库路径 -> Promise
+      const fontFailAt = new Map();    // 请求键 -> 失败时刻（负缓存）
+      const FONT_FAIL_TTL = 60000;
+      function fontRecentlyFailed(key) {
+        const at = fontFailAt.get(key);
+        return at != null && Date.now() - at < FONT_FAIL_TTL;
+      }
+      function clearFontFailures() { fontFailAt.clear(); }
       let flashFontMap = null;         // Flash 内置汉字 Map<char, medians>
       let flashFontPromise = null;
       let flashFontFailed = false;
@@ -5097,8 +5178,7 @@
               || typeof Blob === "undefined" || !Blob.prototype.stream) {
             throw jsErr;
           }
-          log("warn", "纯 JS 解压失败（" + jsErr.message
-            + "），改试浏览器原生解压（3 秒超时）");
+          log("warn", "解压失败：" + jsErr.message + "，改原生解压");
           try {
             const data = await decompressNative(bytes, format);
             return { data, via: "native" };
@@ -5134,6 +5214,7 @@
           }
           shardPending.clear();
           latinPending.clear();
+          clearFontFailures();
           fontStatusInfo = null;
           log("info", "重试加载笔画…");
           checkFontLibrary(true);
@@ -5165,9 +5246,13 @@
         return fetch(url, Object.assign({}, opts, { signal: ctrl.signal }))
           .finally(() => clearTimeout(timer));
       }
+      let fontStatusAt = 0, fontStatusLogKey = "";
       function checkFontLibrary(force) {
-        if (fontStatusInfo && !force) return Promise.resolve(fontStatusInfo);
-        if (fontStatusPromise && !force) return fontStatusPromise;
+        if (fontStatusPromise) return fontStatusPromise; // 并发只发一次
+        if (fontStatusInfo && (!force
+            || Date.now() - fontStatusAt < 1500)) {
+          return Promise.resolve(fontStatusInfo);
+        }
         fontStatusPromise = (async () => {
           try {
             const res = await fetchWithTimeout("/fontdata/status", 10000);
@@ -5189,18 +5274,24 @@
               }
             }
             fontStatusInfo = info;
+            fontStatusAt = Date.now();
             const primaryIsSd = !!fontLibPath(fontPrimary);
+            // 结果没变不重复记日志（开始书写探测/刷新会反复检测）
+            const logKey = [info.mounted, info.busy,
+              (info.libraries || []).map((l) => l.id + (l.complete ? "" : "!")).join(",")].join("|");
+            const logChanged = logKey !== fontStatusLogKey;
+            fontStatusLogKey = logKey;
             if (!info.mounted) {
-              log(primaryIsSd ? "err" : "warn", "SD 未挂载"
+              if (logChanged) log(primaryIsSd ? "err" : "warn", "SD 未挂载"
                 + (info.error ? "：" + info.error : "")
-                + (primaryIsSd ? "，主要字体不可用" : "，只用 Flash 字体"));
+                + (primaryIsSd ? "，主要字体不可用，插卡后重新检测" : "，只用 Flash 字体"));
               if (primaryIsSd) setFontStatus("SD 未挂载，主要字体不可用", true, true);
             } else if (info.busy) {
-              log("warn", "SD 忙，字体库稍后再检测");
+              if (logChanged) log("warn", "SD 忙，稍后再检测字体库");
             } else {
               const libs = info.libraries;
               const bad = libs.filter((l) => !l.complete);
-              log(libs.length && !bad.length ? "ok" : "warn",
+              if (logChanged) log(libs.length && !bad.length ? "ok" : "warn",
                 "SD 字体库 " + libs.length + " 个"
                 + (bad.length ? "，不全：" + bad.map((l) =>
                     l.name + " 缺 " + (l.missing || []).join("、")).join("；") : ""));
@@ -5230,6 +5321,9 @@
         const varint = () => {
           let v = 0, shift = 0;
           while (true) {
+            if (pos >= bytes.length || shift > 35) {
+              throw new Error("内置字体数据损坏");
+            }
             const b = bytes[pos++];
             v += (b & 0x7f) * Math.pow(2, shift);
             if (!(b & 0x80)) return v;
@@ -5256,6 +5350,10 @@
           }
           return strokes;
         };
+        if (!(hanziCount >= 0 && hanziCount <= 100000)
+            || !(latinCount >= 0 && latinCount <= 10000)) {
+          throw new Error("内置字体数据损坏");
+        }
         const map = new Map();
         let cp = 0;
         for (let i = 0; i < hanziCount; i++) {
@@ -5271,7 +5369,7 @@
           const ch = String.fromCodePoint(cp);
           if (!LATIN_GLYPHS[ch]) LATIN_GLYPHS[ch] = { o: w, s: strokes };
         }
-        builtinCache.clear();
+        builtinCache.clear(); advanceCache.clear(); layoutStale = true;
         return map;
       }
       function loadFlashFont() {
@@ -5282,14 +5380,7 @@
           if (!res.ok) throw new Error("font.bin HTTP " + res.status);
           let bytes = new Uint8Array(await res.arrayBuffer());
           if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-            // 原始 gzip：跳过 gzip 头后纯 JS inflate
-            let off = 10;
-            const flg = bytes[3];
-            if (flg & 4) off += 2 + (bytes[off] | (bytes[off + 1] << 8));
-            if (flg & 8) { while (bytes[off++]) {} }
-            if (flg & 16) { while (bytes[off++]) {} }
-            if (flg & 2) off += 2;
-            bytes = await inflateRawBytesAsync(bytes, off, 0);
+            bytes = await gunzipBytesAsync(bytes); // 原始 gzip，纯 JS 解
           }
           flashFontMap = decodeBuiltinFont(bytes);
           flashFontFailed = false;
@@ -5298,8 +5389,7 @@
         })().catch((err) => {
           flashFontPromise = null;
           flashFontFailed = true;
-          log("warn", "Flash 内置字体加载失败：" + err.message
-            + "（uploadfs 是否已烧入 font.bin.gz）");
+          log("warn", "Flash 字体加载失败：" + err.message + "，确认已烧 font.bin.gz");
           return null;
         });
         return flashFontPromise;
@@ -5309,6 +5399,9 @@
       function loadLatin(libPath) {
         if (latinCache.has(libPath)) return Promise.resolve(latinCache.get(libPath));
         if (latinPending.has(libPath)) return latinPending.get(libPath);
+        if (fontRecentlyFailed("latin|" + libPath)) {
+          return Promise.resolve(null);
+        }
         const task = (async () => {
           const res = await fetchWithTimeout(fontLibUrl(libPath, "latin.json"), 30000);
           if (!res.ok) throw new Error("latin.json HTTP " + res.status);
@@ -5317,11 +5410,13 @@
           latinCache.set(libPath, data);
           if (fontLibPath(fontPrimary) === libPath) {
             LATIN_GLYPHS = data;
-            builtinCache.clear();
+            builtinCache.clear(); advanceCache.clear(); layoutStale = true;
           }
           return data;
         })().catch((err) => {
-          log("warn", fontLibName("sd:" + libPath) + " 英文字体加载失败：" + err.message);
+          fontFailAt.set("latin|" + libPath, Date.now());
+          log("warn", fontLibName("sd:" + libPath)
+            + " 英文字体加载失败：" + err.message + "，插卡后点重新检测");
           return null;
         }).finally(() => latinPending.delete(libPath));
         latinPending.set(libPath, task);
@@ -5349,6 +5444,9 @@
         const key = libPath + "|" + name;
         if (shardCache.has(key)) return Promise.resolve(shardCache.get(key));
         if (shardPending.has(key)) return shardPending.get(key);
+        if (fontRecentlyFailed("shard|" + key)) {
+          return Promise.resolve(null);
+        }
         const isPrimary = fontLibPath(fontPrimary) === libPath;
         const task = shardQueue.then(async () => {
           if (shardCache.has(key)) return shardCache.get(key);
@@ -5371,7 +5469,8 @@
           shardCache.set(key, data);
           if (isPrimary) setFontStatus(null);
           return data;
-        }).catch((err) => {
+        })().catch((err) => {
+          fontFailAt.set("shard|" + key, Date.now());
           // 次要库失败只记日志不弹横幅；主要库失败弹重试
           if (!isPrimary) {
             log("warn", fontLibName("sd:" + libPath) + " 分片失败："
@@ -5423,7 +5522,7 @@
         if (strokePending.has(ch)) return strokePending.get(ch);
         if (BUILTIN_GLYPHS[ch]) {
           const builtin = builtinMedians(ch);
-          strokeCache.set(ch, builtin);
+          strokeCache.set(ch, builtin); strokeVersion++;
           return Promise.resolve(builtin);
         }
         const code = ch.codePointAt(0);
@@ -5434,11 +5533,11 @@
           let anyFailed = false;
           for (const src of order) {
             const r = await lookupInSource(src, ch, isLatin, code);
-            if (r) { strokeCache.set(ch, r); return r; }
+            if (r) { strokeCache.set(ch, r); strokeVersion++; return r; }
             if (r === false) anyFailed = true;
           }
           // 任一源失败且没查到：记 false 可重试，不误报缺字
-          strokeCache.set(ch, anyFailed ? false : null);
+          strokeCache.set(ch, anyFailed ? false : null); strokeVersion++;
           return null;
         })().finally(() => strokePending.delete(ch));
         strokePending.set(ch, p);
@@ -5479,6 +5578,13 @@
       const NO_LINE_END = "（「『《〈“‘([{<";
       const WIDE_MATH = "≤≥≠≈∈∉⊂⊃∪∩∞√∑∏∫Ω";
       function charAdvanceFactor(ch) {
+        const cached = advanceCache.get(ch);
+        if (cached !== undefined) return cached;
+        const v = charAdvanceFactorRaw(ch);
+        advanceCache.set(ch, v);
+        return v;
+      }
+      function charAdvanceFactorRaw(ch) {
         if (ch === "℃" || ch === "…" || ch === "—") return 1;
         if (WIDE_MATH.includes(ch)) return 0.75;
         // 中文标点/数学符号等内置字形保持原字格宽；ASCII 与无中文
@@ -5550,19 +5656,23 @@
         const types = new Array(n);
         {
           const runs = [...state.styleRuns].sort((a, b) => a.start - b.start);
+          const typeCache = new Map(); // run（或 null）-> 共享格式对象
           let ri = 0;
           for (let i = 0; i < n; i++) {
             while (ri < runs.length && runs[ri].end <= i) ri += 1;
             const run = ri < runs.length && runs[ri].start <= i
               && i < runs[ri].end ? runs[ri] : null;
-            types[i] = resolveType(run);
-          }
-        }
-        if (k !== 1) {
-          for (const t of types) {
-            t.fontSizePt *= k;
-            t.letterSpacingMm *= k;
-            t.raiseMm *= k;
+            let t = typeCache.get(run);
+            if (!t) {
+              t = resolveType(run);
+              if (k !== 1) {
+                t.fontSizePt *= k;
+                t.letterSpacingMm *= k;
+                t.raiseMm *= k;
+              }
+              typeCache.set(run, t);
+            }
+            types[i] = t;
           }
         }
         const fontMmAt = (i) => (types[i] ? types[i].fontSizePt
@@ -6006,6 +6116,7 @@
       // 行高/字宽/段距与原文档的细微差异累积，等比缩放即可
       // 把一原页恰好装回一页纸
       function computeLayout() {
+        layoutStale = false;
         const target = fitTargetPages();
         const baseLayout = computeLayoutScaled(1);
         if (!target || baseLayout.totalPages <= target
@@ -6023,7 +6134,7 @@
           return atFloor;
         }
         let lo = FIT_MIN_SCALE, hi = 1, best = atFloor;
-        for (let i = 0; i < 12 && hi - lo > 0.001; i++) {
+        for (let i = 0; i < 9 && hi - lo > 0.002; i++) {
           const mid = (lo + hi) / 2;
           const lay = computeLayoutScaled(mid);
           if (lay.totalPages <= target) { lo = mid; best = lay; }
@@ -6045,7 +6156,7 @@
           fit.enabled && fit.mode === "one" ? "取消适配" : "适配到一页";
         let html;
         if (!fit.enabled) {
-          html = "未开启：按原始字号排版，字多时会溢出到下一页";
+          html = "关：原始字号，溢出分页";
         } else {
           const modeText = fit.mode === "one"
             ? "适配到一页" : "按原页适配";
@@ -6053,19 +6164,17 @@
           if (fit.floorHit) {
             const target = fitTargetPages();
             const pages = layout ? layout.totalPages : target + 1;
-            html = modeText + " · <span class=\"fit-warn\">缩放已到下限 "
-              + pct + "%，仍超出 " + (pages - target)
-              + " 页</span>（减小字号或边距可装下）";
+            html = modeText + " · <span class=\"fit-warn\">下限 "
+              + pct + "% 仍超 " + (pages - target)
+              + " 页</span>，减小字号/边距";
           } else if (fit.scale >= 0.999) {
-            html = modeText + " · 缩放 100%，内容正好装下";
+            html = modeText + " · 100% 正好装下";
           } else if (fit.mode === "one") {
-            html = modeText + " · 缩放 <b>" + pct
-              + "%</b>（字号与行距等比缩小，不溢出）";
+            html = modeText + " · 缩放 <b>" + pct + "%</b>";
           } else {
             // 按原页适配用全文统一比例（取最密一页所需的缩放），
             // 各页字号一致，不会一页大一页小
-            html = modeText + " · 全文统一缩放 <b>" + pct
-              + "%</b>（各页字号一致，不溢出）";
+            html = modeText + " · 统一缩放 <b>" + pct + "%</b>";
           }
         }
         const info = $("fitInfo");
@@ -6091,20 +6200,13 @@
         const modeText = fit.mode === "one"
           ? "适配到一页" : "按原页 " + target + " 页";
         if (fit.floorHit) {
-          log("warn", "整页适配：缩放已到下限 " + pct + "% 仍装不进 "
-            + target + " 页（当前 " + layout.totalPages
-            + " 页），已按 " + pct + "% 排版；减小字号/边距或"
-            + "关闭适配可恢复原始大小");
+          log("warn", "整页适配到下限 " + pct + "% 仍溢出（"
+            + layout.totalPages + "/" + target + " 页），减小字号或边距");
         } else if (fit.scale < 0.999) {
-          log("ok", "整页适配已开启（" + modeText
-            + "）：字号与行距等比缩放至 " + pct + "%"
-            + (fit.mode === "pages"
-              ? "（全文统一比例，各页字号一致）" : "")
-            + "，内容恰好装进 " + layout.totalPages
-            + " 页，不再溢出；笔画为矢量坐标，缩放不影响字形");
+          log("ok", "整页适配（" + modeText + "）缩放 " + pct
+            + "%，装进 " + layout.totalPages + " 页");
         } else {
-          log("ok", "整页适配已开启（" + modeText
-            + "）：内容在 100% 下正好装下，无需缩放");
+          log("ok", "整页适配（" + modeText + "）100% 正好装下");
         }
       }
 
@@ -6140,11 +6242,17 @@
         layout = layout || lastLayout || computeLayout();
         state.currentPage = clamp(state.currentPage, 0,
           Math.max(0, layout.totalPages - 1));
-        $("pageIndicator").textContent = "第 " + (state.currentPage + 1)
-          + " / 共 " + layout.totalPages + " 页";
-        $("btnPrevPage").disabled = state.currentPage <= 0;
-        $("btnNextPage").disabled = state.currentPage >= layout.totalPages - 1;
-        $("statPages").textContent = String(layout.totalPages);
+        setText("pageIndicator", "第 " + (state.currentPage + 1)
+          + " / 共 " + layout.totalPages + " 页");
+        const prevDis = state.currentPage <= 0;
+        const nextDis = state.currentPage >= layout.totalPages - 1;
+        if ($("btnPrevPage").disabled !== prevDis) {
+          $("btnPrevPage").disabled = prevDis;
+        }
+        if ($("btnNextPage").disabled !== nextDis) {
+          $("btnNextPage").disabled = nextDis;
+        }
+        setText("statPages", String(layout.totalPages));
       }
       // 预览切到光标所在页（打字、退格、方向键跨页时）
       function followCursorPage(layout) {
@@ -6179,14 +6287,18 @@
         if (paper.style.width !== px) paper.style.width = px;
       }
       // 文档图片：正文 \uFFFC 占位按序对应 state.docImages
-      function imageForPlacement(p) {
-        if (p.ch !== "\uFFFC" || !state.docImages.length) return null;
-        const chars = Array.from($("writeText").value);
+      // 一次排版里图片占位按出现顺序对应 docImages；序号随
+      // placements 顺序数，不再每张图扫一遍全文
+      function docImageOrdinals(placements) {
+        const map = new Map(); // placement.index -> docImg
         let ord = 0;
-        for (let i = 0; i < p.index && i < chars.length; i++) {
-          if (chars[i] === "\uFFFC") ord += 1;
+        for (const p of placements) {
+          if (p.ch === "\uFFFC") {
+            map.set(p.index, state.docImages[ord] || null);
+            ord += 1;
+          }
         }
-        return state.docImages[ord] || null;
+        return map;
       }
       // 图片转扫描线笔画：灰度阈值 + 水平扫描线，线距可调。
       // 返回相对图片左上角的线段 [{x1,x2,y}]（mm，y 向下），
@@ -6200,7 +6312,8 @@
           Math.floor(360000 / cols)));
         const threshold = Math.min(250, Math.max(40,
           parseFloat(($("imgThreshold") || {}).value) || 170));
-        const cv = document.createElement("canvas");
+        const cv = imageBinary._cv
+          || (imageBinary._cv = document.createElement("canvas"));
         cv.width = cols; cv.height = rows;
         const cx = cv.getContext("2d", { willReadFrequently: true });
         cx.fillStyle = "#fff"; cx.fillRect(0, 0, cols, rows);
@@ -6315,8 +6428,14 @@
         const canvas = $("strokeCanvas");
         const paper = $("paper");
         if (!canvas || !paper) return;
-        if ($("pageWrite").hidden) return; // 在第二页：切回时再画
-        layout = layout || computeLayout();
+        if ($("pageWrite").hidden) { // 不在文档页：记住排版，切回再画
+          if (layout) lastLayout = layout;
+          return;
+        }
+        // 无参调用（光标闪烁/选区/缩放/容器尺寸）复用上次排版，
+        // 只有字宽表变化（layoutStale）或从未排版才全量重排
+        layout = layout || (layoutStale || !lastLayout
+          ? computeLayout() : lastLayout);
         lastLayout = layout;
         updatePageControls(layout);
         const s = layout.settings;
@@ -6346,12 +6465,23 @@
         const cssScale = rect.width / s.paperWidthMm;
         const editor = $("writeText");
         const editorFontPx = Math.max(16, layout.fontMm * cssScale);
-        editor.style.fontSize = editorFontPx + "px";
-        editor.style.lineHeight = Math.max(layout.lineMm * cssScale, editorFontPx * 1.2) + "px";
-        editor.style.paddingLeft = s.marginsMm.left * cssScale + "px";
-        editor.style.paddingRight = s.marginsMm.right * cssScale + "px";
-        editor.style.paddingTop = (s.marginsMm.top
-          + (layout.lineMm - layout.fontMm) / 2) * cssScale + "px";
+        const editorCss = [
+          editorFontPx + "px",
+          Math.max(layout.lineMm * cssScale, editorFontPx * 1.2) + "px",
+          s.marginsMm.left * cssScale + "px",
+          s.marginsMm.right * cssScale + "px",
+          (s.marginsMm.top + (layout.lineMm - layout.fontMm) / 2)
+            * cssScale + "px",
+        ].join("|");
+        if (editor._cssKey !== editorCss) {
+          editor._cssKey = editorCss;
+          const v = editorCss.split("|");
+          editor.style.fontSize = v[0];
+          editor.style.lineHeight = v[1];
+          editor.style.paddingLeft = v[2];
+          editor.style.paddingRight = v[3];
+          editor.style.paddingTop = v[4];
+        }
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const wPx = Math.round(rect.width * dpr);
         const hPx = Math.round(rect.height * dpr);
@@ -6396,54 +6526,60 @@
           .filter((p) => p.page === state.currentPage);
         const pageSegments = (layout.underlineSegments || [])
           .filter((seg) => seg.page === state.currentPage);
-        // 书写统计按全文算（不只当前页；加粗双线与下划线都算笔）
-        let writtenChars = 0;
-        let strokeCount = (layout.underlineSegments || []).length;
-        let loading = 0;
-        for (const p of layout.placements) {
-          if (p.ch === "\uFFFC") {
-            const segs = imageSegments(imageForPlacement(p),
-              p.cellW, p.fontMm);
-            if (segs) { writtenChars += 1; strokeCount += segs.length; }
-            continue;
+        const imgByIndex = docImageOrdinals(layout.placements);
+        // 书写统计+预计时长按全文算，一遍扫完并按排版对象缓存：
+        // 光标闪烁等重绘直接复用，不再逐笔 hypot 全文
+        const statsKey = strokeVersion + "|" + state.docImages.length
+          + "|" + ($("imgMode") || {}).value
+          + "|" + ($("imgThreshold") || {}).value
+          + "|" + ($("imgLineSpacing") || {}).value;
+        let stats = layout._stats;
+        if (!stats || layout._statsKey !== statsKey) {
+          let writtenChars = 0;
+          let strokeCount = (layout.underlineSegments || []).length;
+          let loading = 0;
+          let drawMm = 0;
+          for (const p of layout.placements) {
+            if (p.ch === "\uFFFC") {
+              const segs = imageSegments(imgByIndex.get(p.index),
+                p.cellW, p.fontMm);
+              if (segs) {
+                writtenChars += 1;
+                strokeCount += segs.length;
+                for (const ln of segs) {
+                  drawMm += Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1);
+                }
+              }
+              continue;
+            }
+            const medians = strokeCache.get(p.ch);
+            if (medians) {
+              writtenChars += 1;
+              strokeCount += medians.length * (p.bold ? 2 : 1);
+              const k = (p.fontMm || layout.fontMm) / 1024;
+              for (const stroke of medians) {
+                for (let i = 1; i < stroke.length; i++) {
+                  drawMm += Math.hypot(stroke[i][0] - stroke[i - 1][0],
+                    stroke[i][1] - stroke[i - 1][1]) * k;
+                }
+              }
+            } else if (medians === undefined) loading += 1;
           }
-          const medians = strokeCache.get(p.ch);
-          if (medians) {
-            writtenChars += 1;
-            strokeCount += medians.length * (p.bold ? 2 : 1);
-          } else if (medians === undefined) loading += 1;
+          stats = { writtenChars, strokeCount, loading, drawMm };
+          layout._stats = stats;
+          layout._statsKey = statsKey;
         }
+        const { writtenChars, strokeCount, loading, drawMm } = stats;
         const statText = () => loading && !isComposing
           ? "笔画加载中…"
           : writtenChars + " 字 · " + strokeCount + " 笔";
         // 预计时长：落笔路程/书写速度 + 空走估算 + 每笔抬落约 0.35 秒
-        let drawMm = 0;
-        for (const p of layout.placements) {
-          if (p.ch === "\uFFFC") {
-            const segs = imageSegments(imageForPlacement(p),
-              p.cellW, p.fontMm);
-            if (segs) for (const ln of segs) {
-              drawMm += Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1);
-            }
-            continue;
-          }
-          const medians = strokeCache.get(p.ch);
-          if (!medians) continue;
-          const k = (p.fontMm || layout.fontMm) / 1024;
-          for (const stroke of medians) {
-            for (let i = 1; i < stroke.length; i++) {
-              drawMm += Math.hypot(stroke[i][0] - stroke[i-1][0],
-                stroke[i][1] - stroke[i-1][1]) * k;
-            }
-          }
-          if (p.bold) drawMm *= 1; // 双线近似已含在笔数抬落里，不另算
-        }
         const estSec = drawMm / 1200 * 60
           + strokeCount * (layout.fontMm * 0.8) / 3000 * 60
           + strokeCount * 0.35;
-        $("statEst").textContent = !writtenChars ? "—"
+        setText("statEst", !writtenChars ? "—"
           : estSec < 90 ? "约 " + Math.max(1, Math.round(estSec)) + " 秒"
-          : "约 " + Math.round(estSec / 60) + " 分钟";
+          : "约 " + Math.round(estSec / 60) + " 分钟");
         if (!pagePlacements.length && !pageSegments.length) {
           if (!$("writeText").value && state.currentPage === 0) {
             ctx.fillStyle = "#9aa3b0";
@@ -6456,7 +6592,7 @@
               (s.marginsMm.top + layout.lineMm / 2) * scale);
           }
           drawCursor();
-          $("statWrite").textContent = statText();
+          setText("statWrite", statText());
           return;
         }
 
@@ -6486,10 +6622,20 @@
             }
           }
         }
+        // 普通笔画批量 path；图片段要 beginPath 画自己的线，
+        // 先把已攒的笔画 flush 掉免得被清掉
+        ctx.beginPath();
+        const flushStrokes = () => {
+          ctx.strokeStyle = "#232a35";
+          ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
+          ctx.stroke();
+          ctx.beginPath();
+        };
         for (const p of pagePlacements) {
           if (p.ch === "\uFFFC") {
+            flushStrokes();
             // 纸面只画 G-code 实际书写轨迹，不贴原图缩略图
-            const segs = imageSegments(imageForPlacement(p),
+            const segs = imageSegments(imgByIndex.get(p.index),
               p.cellW, p.fontMm);
             ctx.save();
             if (segs) {
@@ -6538,16 +6684,13 @@
             ctx.restore();
             continue;
           }
-          // 加粗：同一笔画右移 boldOffsetMm 再画一遍，与 G-code
-          // 双线轨迹完全一致
+          // 加粗双线与普通笔画同色同宽，全部攒进一条 path
+          // 在循环后一次 stroke（逐笔描边是预览最热的开销）
           const passes = p.bold ? [0, boldOffsetMm(p.fontMm)] : [0];
           for (const dx of passes) {
             for (const stroke of medians) {
+              if (!stroke.length) continue;
               const pts = strokePointsMm(p, stroke, s.paperHeightMm);
-              if (!pts.length) continue;
-              ctx.strokeStyle = "#232a35";
-              ctx.lineWidth = Math.max(1.1 * dpr, 0.38 * scale);
-              ctx.beginPath();
               ctx.moveTo((pts[0].x + dx) * scale, pts[0].yTop * scale);
               for (let i = 1; i < pts.length; i++) {
                 ctx.lineTo((pts[i].x + dx) * scale, pts[i].yTop * scale);
@@ -6556,10 +6699,10 @@
                 ctx.lineTo((pts[0].x + dx) * scale + 0.01,
                   pts[0].yTop * scale);
               }
-              ctx.stroke();
             }
           }
         }
+        flushStrokes();
         // 下划线段（含下划线空格连成的填空线）
         ctx.strokeStyle = "#232a35";
         ctx.lineWidth = Math.max(1.1 * dpr, 0.34 * scale);
@@ -6571,7 +6714,7 @@
         ctx.stroke();
         ctx.restore();
         drawCursor();
-        $("statWrite").textContent = statText();
+        setText("statWrite", statText());
       }
 
       let strokeRefreshToken = 0;
@@ -6642,9 +6785,7 @@
           if (win) {
             // 新页需要时间加载，晚点再回收 blob 地址
             setTimeout(() => URL.revokeObjectURL(url), 60000);
-            log("warn", "已在新页面打开 " + filename
-              + "：请长按页面内容保存，或用浏览器菜单保存；"
-              + "也可回到查看区点「复制」复制全文");
+            log("warn", "已新页打开 " + filename + "，长按保存或回查看区复制");
             return true;
           }
           URL.revokeObjectURL(url);
@@ -6652,8 +6793,7 @@
         };
         const lastResort = () => {
           anchorDownload();
-          log("warn", "已退回浏览器下载方式触发 " + filename
-            + "；若仍无反应，请点查看区「复制」复制全文保存");
+          log("warn", "已触发下载 " + filename + "，没反应就点查看区「复制」");
           return "download";
         };
 
@@ -6661,13 +6801,10 @@
           // 真浏览器（含手机 Edge）：a[download] 直接下载优先
           try {
             anchorDownload();
-            log("ok", "已触发下载 " + filename
-              + "（浏览器下载方式，请看浏览器下载提示/下载列表）；"
-              + "如未开始，可在查看区点「下载 / 保存」重试或点「复制」复制全文");
+            log("ok", "已触发下载 " + filename + "，没开始就点查看区重试/复制");
             return Promise.resolve("download");
           } catch (err) {
-            log("warn", "浏览器下载触发失败（" + err.message
-              + "），改用系统分享保存…");
+            log("warn", "下载失败：" + err.message + "，改系统分享");
             // 落到下方 share → open 兜底
           }
         }
@@ -6685,8 +6822,7 @@
           } catch (e) { canShareFile = false; }
         }
         if (canShareFile) {
-          log("info", "保存 " + filename
-            + "：正在打开系统分享，请选择「保存到文件」/文件管理器等保存位置");
+          log("info", "打开系统分享，选「保存到文件」");
           // 同步调用 share，保留用户手势有效性
           return navigator.share({ files: [file], title: filename }).then(
             () => {
@@ -6695,19 +6831,17 @@
             },
             (err) => {
               if (err && err.name === "AbortError") {
-                log("warn", "已取消分享保存 " + filename
-                  + "；需要时点查看区「下载 / 保存」重新保存，或点「复制」复制全文");
+                log("warn", "已取消分享，需要时点查看区「下载 / 保存」");
                 return "cancelled";
               }
-              log("warn", "系统分享保存失败（"
+              log("warn", "分享失败："
                 + (err && err.name ? err.name : String(err))
-                + "），改用新页面打开方式…");
+                + "，改新页打开");
               if (openInNewPage()) return "open";
               return lastResort();
             });
         }
-        log("info", "保存 " + filename
-          + "：当前环境不支持分享文件，改用新页面打开…");
+        log("info", "不支持分享文件，改新页打开");
         if (openInNewPage()) return Promise.resolve("open");
         return Promise.resolve(lastResort());
       }
@@ -6731,7 +6865,20 @@
       // opts.showViewer=false 时不展开查看区。成功返回 G-code 文本，
       // 失败（当前页为空/纸面为空/无笔画等）返回 undefined，
       // 日志已说明原因，不生成空文件。
+      let generatingGcode = false;
       async function generateGcode(opts) {
+        if (generatingGcode) {
+          log("warn", "正在生成 G-code，稍等");
+          return undefined;
+        }
+        generatingGcode = true;
+        try {
+          return await generateGcodeInner(opts);
+        } finally {
+          generatingGcode = false;
+        }
+      }
+      async function generateGcodeInner(opts) {
         opts = opts || {};
         const scopePage = opts.scope === "page";
         // 当前页以点击那一刻预览所看的页为准，生成途中切页不影响
@@ -6752,9 +6899,8 @@
             .filter((seg) => seg.page === targetPage)
           : (lay.underlineSegments || []);
         const emptyWarning = () => scopePage
-          ? "当前页（第 " + (targetPage + 1) + " 页）为空，未生成 G-code 文件；"
-            + "请切到有文字的页再下载当前页，或下载整个文档"
-          : "纸面为空，请先点击纸面打字，再生成 G-code";
+          ? "当前页为空，切到有字的页或下载整个文档"
+          : "纸面为空，先打字再生成";
         try {
           // 先按当前纸面文字与排版设置排版，并等所需笔画数据全部加载完；
           // 等待期间若文字/设置被改动，重新排版再等新字的数据
@@ -6819,6 +6965,17 @@
           const missing = []; // 无笔画数据（含加载失败）被跳过的字符
           const failed = [];  // 其中因加载失败被跳过的字符
           let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
+          const imgByIndex = docImageOrdinals(allPlacements);
+          const byPage = new Map();
+          for (const p of allPlacements) {
+            if (!byPage.has(p.page)) byPage.set(p.page, []);
+            byPage.get(p.page).push(p);
+          }
+          const segByPage = new Map();
+          for (const seg of allSegments) {
+            if (!segByPage.has(seg.page)) segByPage.set(seg.page, []);
+            segByPage.get(seg.page).push(seg);
+          }
           for (const page of pagesToWrite) {
             if (!scopePage && page > 0) {
               body.push("G0 Z" + PEN_UP_Z + " ; pen up");
@@ -6827,8 +6984,8 @@
             }
             body.push("; ===== 第 " + (page + 1) + " 页 / 共 "
               + contentPages + " 页 =====");
-            for (const p of allPlacements.filter((q) => q.page === page)) {
-            const docImg = imageForPlacement(p);
+            for (const p of byPage.get(page) || []) {
+            const docImg = imgByIndex.get(p.index) || null;
             if (docImg && docImg.img && docImg.img.complete
                 && docImg.img.naturalWidth) {
               const spacing = parseFloat(($("imgLineSpacing") || {}).value) || 0.5;
@@ -6854,8 +7011,7 @@
             if (p.ch === "\uFFFC") {
               // 图片占位但图未就绪（未导入/解码失败/还在加载）：
               // 明确报，不当缺字静默跳过
-              log("warn", "第 " + (page + 1) + " 页有一张图片未描绘"
-                + "（未导入或浏览器解码失败，见导入日志），原位置留空");
+              log("warn", "第 " + (page + 1) + " 页图片未描绘，原位留空");
               continue;
             }
             const medians = strokeCache.get(p.ch);
@@ -6895,7 +7051,7 @@
             }
             }
             // 下划线段（含下划线空格的填空线），坐标与预览一致
-            for (const seg of allSegments.filter((q) => q.page === page)) {
+            for (const seg of segByPage.get(page) || []) {
               const y = s.paperHeightMm - seg.yTop;
               strokeCount += 1;
               if (seg.x1 < minX) minX = seg.x1;
@@ -6912,10 +7068,7 @@
           const skippedUnique = [...new Set(missing)];
           const failedUnique = [...new Set(failed)];
           if (!strokeCount) {
-            log("err", (scopePage
-              ? "当前页（第 " + (targetPage + 1) + " 页）"
-              : "")
-              + "没有可书写的笔画（文字均无笔画数据），未生成 G-code 文件");
+            log("err", "无可写笔画，未生成，检查字体库");
             if (skippedUnique.length) {
               log("warn", "无笔画，留空：" + skippedUnique.join(" "));
             }
@@ -7042,7 +7195,7 @@
           if (copied) {
             log("ok", "G-code 已复制到剪贴板（" + lineCount + " 行）");
           } else {
-            log("warn", "自动复制失败，已选中全部 G-code，请手动复制");
+            log("warn", "复制失败，已全选，请手动复制");
           }
         }
       });
@@ -7156,6 +7309,9 @@
       // 都保留），格式转成样式区间+段落区间，字号以相对正文
       // 的倍率存，滑杆调全文时整体等比缩放；纯文本则做规范化
       function setPaperText(text, rich) {
+        for (const im of state.docImages) {
+          if (im.url) URL.revokeObjectURL(im.url);
+        }
         if (rich) {
           editorEl.value = text;
           state.docBase = rich.base;
@@ -7185,7 +7341,7 @@
             const img = new Image();
             img.onload = () => updatePreview();
             img.onerror = () => log("warn", "第 " + (idx + 1)
-              + " 张图片浏览器解码失败，预览留占位框，生成 G-code 时跳过该图");
+              + " 张图片解码失败，生成时跳过");
             img.src = url;
             return { wMm: im.wMm, hMm: im.hMm, url, img, source: "doc" };
           });
@@ -7223,7 +7379,10 @@
           let ord = 0;
           for (let i = 0; i < d; i++) if (a[i] === "\uFFFC") ord++;
           for (let k = 0; k < oldPh - newPh; k++) {
-            if (ord < state.docImages.length) state.docImages.splice(ord, 1);
+            if (ord < state.docImages.length) {
+              const [gone] = state.docImages.splice(ord, 1);
+              if (gone && gone.url) URL.revokeObjectURL(gone.url);
+            }
           }
           if (typeof renderImgList === "function") renderImgList();
         }
@@ -7233,7 +7392,7 @@
         syncCursorFromEditor();
         syncSelectionFromEditor();
         restartBlink();
-        updatePreview({ followCursor: true });
+        schedulePreview(true);
         // 输入法组合中的拼音字母只作灰字反馈，不去加载笔画数据
         if (!isComposing && !e.isComposing) scheduleStrokeRefresh();
       });
@@ -7270,8 +7429,10 @@
         syncCursorFromEditor();
         syncSelectionFromEditor();
         restartBlink();
-        // 方向键/Home/End/PageUp/PageDown 把光标移过页界时跟随切页
-        const layout = computeLayout();
+        // 方向键/Home/End/PageUp/PageDown 把光标移过页界时跟随切页；
+        // 复用上次排版（文字变化已由 input 处理），不全量重排
+        const layout = layoutStale || !lastLayout
+          ? computeLayout() : lastLayout;
         followCursorPage(layout);
         drawPreview(layout);
       });
@@ -7337,14 +7498,23 @@
           else applyPaperCursor(best, false, null); // 点击取消选区放光标
         }
       });
+      let dragQueued = false, dragPoint = null;
       editorEl.addEventListener("pointermove", (e) => {
         if (!dragSelect || !(e.buttons & 1)) return;
         if (!dragSelect.moved
           && Math.hypot(e.clientX - dragSelect.startX,
             e.clientY - dragSelect.startY) < 4) return;
         dragSelect.moved = true;
-        const layout = lastLayout || computeLayout();
-        applyDragSelection(dragSelect.anchor, nearestIndexAt(e, layout));
+        dragPoint = { clientX: e.clientX, clientY: e.clientY };
+        if (dragQueued) return;
+        dragQueued = true;
+        requestAnimationFrame(() => {
+          dragQueued = false;
+          if (!dragSelect || !dragPoint) return;
+          const layout = lastLayout || computeLayout();
+          applyDragSelection(dragSelect.anchor,
+            nearestIndexAt(dragPoint, layout));
+        });
       });
       const endDrag = () => { dragSelect = null; };
       editorEl.addEventListener("pointerup", endDrag);
@@ -7469,8 +7639,10 @@
         return (bytes / 1024 / 1024).toFixed(2) + " MB";
       }
 
+      let acceptFileToken = 0;
       function acceptFile(file) {
         if (!file) return;
+        const token = ++acceptFileToken;
         let ext = (file.name.split(".").pop() || "").toLowerCase();
         if (!["txt", "doc", "docx", "pdf", "png", "jpg", "jpeg", "bmp", "gif", "webp"].includes(ext)) {
           // Android 文件选择器有时给的文件名不带扩展名，按 MIME 推断；
@@ -7502,6 +7674,7 @@
         log("info", "已选择文件：" + file.name + "（" + formatSize(file.size) + "）");
         // 浏览器本地解析出文本后填入纸面，可继续在纸面上编辑
         Backend.parseDocument(file).then((result) => {
+          if (token !== acceptFileToken) return; // 已选了更新的文件
           if (result && result.ok && typeof result.text === "string") {
             if (!result.text.trim()) {
               log("warn", "文档无文字，未改动");
@@ -7542,9 +7715,7 @@
               if (aligns.has("justify")) parts.push("两端对齐段落");
               if (bold) parts.push("加粗");
               if (underline) parts.push("下划线");
-              log("ok", "已按文档格式排版：" + parts.join("，")
-                + "；段距/行距/缩进/空段落均按文档，"
-                + "滑杆调整时整体等比缩放");
+              log("ok", "已按文档格式排版：" + parts.join("，"));
             }
             const count = Array.from(
               editorEl.value.replace(/[\s\f]/g, "")).length;
@@ -7555,17 +7726,13 @@
             const imgPages = [...new Set(layout.placements
               .filter((p) => p.ch === "\uFFFC").map((p) => p.page + 1))];
             if (imgPages.length) {
-              log("ok", "图片位于第 " + imgPages.join("、")
-                + " 页（预览区上方翻页查看），生成 G-code 时描绘");
+              log("ok", "图片在第 " + imgPages.join("、") + " 页，翻页查看");
             }
-            log("ok", "文档文字已填入纸面（" + count + " 字，共 " + pages
-              + " 页），可直接在纸面上修改"
-              + (pages > 1 ? "，用预览区上方按钮翻页" : ""));
+            log("ok", "已填入纸面（" + count + " 字，" + pages + " 页）");
             if (pageBreaks > 0) {
               reportFit(layout);
             } else if (pages > 1) {
-              log("info", "文档无分页符，未自动适配；如需把全部内容"
-                + "缩放装进一页，点排版设置里的「适配到一页」");
+              log("info", "无分页符未适配，需要可点「适配到一页」");
             }
           } else if (!result || (result.reason !== "pdf-not-implemented"
               && result.reason !== "unsupported")) {
@@ -7624,15 +7791,23 @@
           "空闲": "dot on", "书写中": "dot busy", "回零中": "dot busy",
           "点动中": "dot busy", "报警": "dot alarm",
         }[status] || "dot";
-        $("machineDot").className = dotClass;
-        $("machineText").textContent = "机器状态：" + status;
+        if ($("machineDot").className !== dotClass) {
+          $("machineDot").className = dotClass;
+        }
+        setText("machineText", "机器状态：" + status);
       }
       function setProgress(pct, label) {
         const v = clamp(pct, 0, 100);
-        $("progressFill").style.width = v + "%";
-        $("progressPct").textContent = Math.round(v) + "%";
-        $("progressTrack").setAttribute("aria-valuenow", String(Math.round(v)));
-        if (label) $("progressLabel").textContent = label;
+        const w = v + "%";
+        if ($("progressFill").style.width !== w) {
+          $("progressFill").style.width = w;
+        }
+        setText("progressPct", Math.round(v) + "%");
+        const now = String(Math.round(v));
+        if ($("progressTrack").getAttribute("aria-valuenow") !== now) {
+          $("progressTrack").setAttribute("aria-valuenow", now);
+        }
+        if (label) setText("progressLabel", label);
       }
 
       $("btnGeneratePage").addEventListener("click", () => {
@@ -7671,14 +7846,19 @@
           okBtn.className = "btn primary";
           okBtn.style.flex = "1";
           okBtn.textContent = okText || "确定";
+          const prevFocus = document.activeElement;
           const done = (v) => {
             document.removeEventListener("keydown", onKey, true);
             overlay.remove();
+            if (prevFocus && prevFocus.focus) prevFocus.focus();
             resolve(v);
           };
           const onKey = (e) => {
             if (e.key === "Escape") { e.preventDefault(); done(false); }
-            else if (e.key === "Enter") { e.preventDefault(); done(true); }
+            else if (e.key === "Enter"
+                && document.activeElement !== cancelBtn) {
+              e.preventDefault(); done(true);
+            }
           };
           cancelBtn.addEventListener("click", () => done(false));
           okBtn.addEventListener("click", () => done(true));
@@ -7715,9 +7895,18 @@
         }
         return "unknown";
       }
+      let jobStarting = false;
       async function startJobWithGcode(gcode, btn, filename) {
         filename = filename || "writing.gcode";
-        if (!gcode || btn.disabled) return;
+        if (!gcode || btn.disabled || jobStarting) return;
+        jobStarting = true;
+        try {
+          return await startJobInner(gcode, btn, filename);
+        } finally {
+          jobStarting = false;
+        }
+      }
+      async function startJobInner(gcode, btn, filename) {
         if (Backend._streamActive) { log("warn", "直连书写进行中"); return; }
         if (Backend._lastState && Backend._lastState !== "Idle") {
           log("warn", "机器" + Backend._lastState + "中，不能开始新任务");
@@ -7731,7 +7920,7 @@
           const go = await confirmInPage(message, "直连书写");
           if (!go) {
             log("warn", "已取消，未开始书写");
-            showGcodeViewer(gcode, "未开始书写，需要文件请点「下载 / 保存」", filename);
+            showGcodeViewer(gcode, "未开始书写", filename);
             return;
           }
           btn.textContent = "直连书写中…";
@@ -7742,9 +7931,8 @@
             setProgress(100, "直连书写发送完成");
           } else if (result.reason !== "aborted"
               && result.reason !== "cancelled at M0") {
-            showGcodeViewer(gcode, "直连书写未完成，需要文件请点「下载 / 保存」", filename);
-            log("warn", "直连未完成，未自动下载；需要 " + filename
-              + " 请点查看区「下载 / 保存」");
+            showGcodeViewer(gcode, "直连未完成", filename);
+            log("warn", "直连未完成，需要文件点查看区「下载 / 保存」");
           }
         };
         try {
@@ -7757,11 +7945,8 @@
             sdState = await probeSdState();
           }
           if (sdState !== "ready") {
-            const why = sdState === "absent" ? "未检测到 SD 卡。"
-              : sdState === "busy" ? "SD 卡忙（可能正在书写/上传）。"
-              : "未检测到 SD 卡（状态检测无响应）。";
-            await offerDirect(why
-              + "\n直连逐行书写？不可脱机，不能关网页/断 WiFi。");
+            const why = sdState === "busy" ? "SD 卡忙" : "未检测到 SD 卡";
+            await offerDirect(why + "，改直连书写？不可脱机，不能关网页。");
             return;
           }
           btn.textContent = "上传并启动中…";
@@ -7772,13 +7957,13 @@
           } else if (result.stage === "upload" || result.stage === "verify") {
             // 预检说有卡但上传/校验失败（拔卡、挂载失效、检测后
             // 拔卡等）：机器尚未开始，弹窗改直连，不自动下载
-            await offerDirect("上传 SD 卡失败（" + (result.reason || result.stage)
-              + "），机器未开始。\n改直连逐行书写？不可脱机，不能关网页/断 WiFi。");
+            await offerDirect("上传 SD 失败：" + (result.reason || result.stage)
+              + "，改直连书写？不可脱机，不能关网页。");
           } else {
             // $SD/Run 阶段失败：文件已在 SD 卡，不改直连免得重复写，
             // 也不自动下载
-            showGcodeViewer(gcode, "启动失败（文件已在 SD 卡），需要文件请点「下载 / 保存」", filename);
-            log("warn", "启动失败，未自动下载；检查机器状态后可在文件管理里运行 SD 上的文件");
+            showGcodeViewer(gcode, "启动失败，文件在 SD", filename);
+            log("warn", "启动失败，文件在 SD，可在文件管理里运行");
           }
         } finally {
           btn.disabled = false;
@@ -7863,6 +8048,32 @@
       // 删了机器就起不来的 Flash 文件：删除前额外警告
       const FLASH_CRITICAL = /^(index\.html(\.gz)?|font\.bin(\.gz)?|config(\.ya?ml)?|favicon\.ico)$/i;
 
+      // 流式读文本，上限 cap 字节，超限取消剩余下载
+      async function readTextCapped(res, cap) {
+        if (!res.body || !res.body.getReader) {
+          const t = await res.text();
+          return { text: t.slice(0, cap), truncated: t.length > cap };
+        }
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0, truncated = false;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > cap) {
+            chunks.push(value.subarray(0, value.length - (total - cap)));
+            truncated = true;
+            try { await reader.cancel(); } catch (e) { /* 忽略 */ }
+            break;
+          }
+          chunks.push(value);
+        }
+        const buf = new Uint8Array(Math.min(total, cap));
+        let off = 0;
+        for (const c of chunks) { buf.set(c, off); off += c.length; }
+        return { text: new TextDecoder().decode(buf), truncated };
+      }
       function downloadBlob(blob, filename) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -7886,8 +8097,11 @@
         if (token !== fileListToken || src !== fileSrc) return;
         $("capWrap").hidden = true;
         if (!r.ok) {
-          listEl.innerHTML = '<div class="sd-empty">读取失败：未连接固件或旧固件无此接口（'
-            + r.reason + '）</div>';
+          listEl.textContent = "";
+          const empty = document.createElement("div");
+          empty.className = "sd-empty";
+          empty.textContent = "读取失败：" + r.reason + "，确认已连机器后刷新";
+          listEl.appendChild(empty);
           hint.textContent = "接口不可用，本地排版不受影响。";
           log("warn", "文件列表失败：" + r.reason);
           return;
@@ -7975,11 +8189,9 @@
                 try {
                   const res = await fetchWithTimeout(fileUrl(src, path), 60000);
                   if (!res.ok) throw new Error("HTTP " + res.status);
-                  text = await res.text();
-                  if (text.length > 65536) {
-                    text = text.slice(0, 65536);
-                    truncated = true;
-                  }
+                  const capped = await readTextCapped(res, 65536);
+                  text = capped.text;
+                  truncated = capped.truncated;
                 } catch (err) {
                   log("err", "查看 " + path + " 失败：" + err.message);
                   return;
@@ -8123,9 +8335,8 @@
         if (!hits) {
           if (ta.value && !ta.value.endsWith("\n")) rawLines.push("");
           rawLines.push(field.appendKey + ": " + value);
-          $("configHint").textContent = "文本无「" + field.label
-            + "」对应键，已在末尾追加 " + field.appendKey
-            + "，请确认固件识别此键再应用。";
+          $("configHint").textContent = "无「" + field.label
+            + "」键，已追加 " + field.appendKey + "，确认后再应用。";
           log("warn", "配置无 " + field.label + " 键，已追加 " + field.appendKey);
         }
         ta.value = rawLines.join("\n");
@@ -8135,7 +8346,7 @@
           const v = $(field.id).value.trim();
           if (!v) return;
           if (!configLoaded) {
-            $("configHint").textContent = "尚未成功读取配置，表单暂不回写（防半截覆盖）。先点「重新读取」。";
+            $("configHint").textContent = "未读到配置，先点「重新读取」。";
             return;
           }
           applyConfigField(field, v);
@@ -8179,22 +8390,23 @@
         "pen_down_z: 0",
         "",
       ].join("\n");
+      let loadConfigToken = 0;
       async function loadConfig() {
+        const token = ++loadConfigToken;
         const r = await Backend.getConfig();
+        if (token !== loadConfigToken) return;
         if (!r.ok) {
           configLoaded = false;
           $("configText").value = CONFIG_SAMPLE;
           syncConfigForm();
-          $("configHint").textContent = "未连接固件，显示示例默认配置（"
-            + r.reason + "）。连上机器后自动读 Flash 里的 config.yaml。";
+          $("configHint").textContent = "未连接，显示示例（" + r.reason + "）。";
           log("warn", "配置读取失败，显示示例：" + r.reason);
           return;
         }
         configLoaded = true;
         $("configText").value = r.text;
         syncConfigForm();
-        $("configHint").textContent = "已读取（" + formatFileSize(r.text.length)
-          + "）。开机自动应用；改完点「应用」，立即写入 Flash 并生效。";
+        $("configHint").textContent = "已读取，改完点「应用」生效。";
         log("ok", "配置已读取");
       }
       $("btnConfigLoad").addEventListener("click", loadConfig);
@@ -8206,14 +8418,14 @@
           return;
         }
         if (!configLoaded) {
-          log("warn", "配置未成功读取（当前是示例），不应用，先重新读取");
+          log("warn", "当前是示例配置，先重新读取再应用");
           $("configHint").textContent = "未读到机器配置，已阻止应用示例。";
           return;
         }
-        if (!window.confirm("应用配置？将写入 Flash 并立即生效，确认机器空闲。")) return;
+        if (!window.confirm("应用配置？写入 Flash 并生效，确认机器空闲。")) return;
         const sv = await Backend.saveConfig(text);
         if (!sv.ok) {
-          $("configHint").textContent = "写入失败（" + sv.reason + "）：未连接或旧固件。";
+          $("configHint").textContent = "写入失败：" + sv.reason + "，确认已连机器。";
           log("err", "配置写入失败：" + sv.reason);
           return;
         }
@@ -8232,7 +8444,7 @@
             log("ok", "配置已应用");
           }
         } else {
-          $("configHint").textContent = "已写入 Flash，应用失败（" + r.reason + "）：重启后生效。";
+          $("configHint").textContent = "已写入，应用失败：" + r.reason + "，重启后生效。";
           log("err", "配置应用失败：" + r.reason);
         }
       });
@@ -8253,8 +8465,8 @@
         const hint = $("fontLibSdHint");
         if (hint) {
           hint.textContent = noSd
-            ? "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」。"
-            : "字体库只能上传到 SD 卡。选含 latin.json 与 medians 文件夹的字体库目录，或多选这 9 个 json。";
+            ? "未插 SD 卡，插卡后点「刷新」。"
+            : "只能传 SD 卡：选字体库文件夹，或多选 9 个 json。";
         }
       }
       function renderFontFilesBox(data) {
@@ -8299,13 +8511,19 @@
           }
         }
       }
+      let fontLibsToken = 0;
       async function refreshFontLibs() {
+        const token = ++fontLibsToken;
         const listEl = $("fontLibList"), hint = $("fontLibHint");
         listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
         const r = await Backend.listFontLibs();
+        if (token !== fontLibsToken) return;
         if (!r.ok) {
-          listEl.innerHTML = '<div class="sd-empty">读取失败：未连接固件或旧固件无此接口（'
-            + r.reason + '）</div>';
+          listEl.textContent = "";
+          const empty = document.createElement("div");
+          empty.className = "sd-empty";
+          empty.textContent = "读取失败：" + r.reason + "，确认已连机器后刷新";
+          listEl.appendChild(empty);
           hint.textContent = "接口不可用。";
           renderFontFilesBox(null);
           log("warn", "字体库列表失败：" + r.reason);
@@ -8389,7 +8607,7 @@
       }
       async function uploadFontLib(fileList) {
         if (fontLibSdMounted === false) {
-          log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+          log("err", "未插 SD 卡，插卡刷新后再传字体库");
           $("fontLibHint").textContent = "未插 SD 卡，字体库不能上传。";
           return;
         }
@@ -8402,7 +8620,7 @@
         }
         const picked = pickFontFiles(fileList);
         if (!picked.size) {
-          log("err", "没找到 latin.json / medians 分片，选字体库文件夹或 9 个 json");
+          log("err", "没找到字体文件，选字体库文件夹或 9 个 json");
           return;
         }
         const missing = ["latin.json", ..."23456789".split("")
@@ -8426,7 +8644,7 @@
               if (/未插 SD 卡|no SD card/i.test(r.reason || "")) {
                 fontLibSdMounted = false;
                 syncFontUploadState();
-                log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+                log("err", "未插 SD 卡，插卡刷新后再传字体库");
               } else {
                 log("err", "上传 " + rel + " 失败：" + r.reason);
               }
@@ -8451,7 +8669,7 @@
       $("btnFontLibRefresh").addEventListener("click", refreshFontLibs);
       const fontUploadClick = (inputId) => () => {
         if (fontLibSdMounted === false) {
-          log("err", "未插 SD 卡：字体库只能上传到 SD 卡，插卡后点「刷新」再传");
+          log("err", "未插 SD 卡，插卡刷新后再传字体库");
           return;
         }
         $(inputId).click();
@@ -8484,11 +8702,13 @@
           b.setAttribute("aria-pressed", String(b.dataset.wifimode === mode)));
       }
       bindSeg("wifiModeSeg", "wifimode", setWifiMode);
+      let refreshWifiToken = 0;
       async function refreshWifi() {
+        const token = ++refreshWifiToken;
         const r = await Backend.wifiStatus();
+        if (token !== refreshWifiToken) return;
         if (!r.ok) {
-          $("wifiStatus").textContent = "读取失败：未连接固件或旧固件无此接口（"
-            + r.reason + "）。";
+          $("wifiStatus").textContent = "读取失败：" + r.reason + "，确认已连机器。";
           log("warn", "WiFi 状态失败：" + r.reason);
           return;
         }
@@ -8516,7 +8736,7 @@
           const r = await Backend.wifiApSave(apSsid, apPw, admin);
           if (r.ok) {
             $("apPassword").value = ""; $("apAdmin").value = "";
-            $("wifiHint").textContent = "已保存。点「重启应用」，新热点 " + (r.data.apSsid || apSsid) + " 生效。";
+            $("wifiHint").textContent = "已保存，点「重启应用」后新热点生效。";
             log("ok", "热点设置已保存，重启后生效");
           } else {
             $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
@@ -8538,7 +8758,7 @@
         const r = await Backend.wifiSave(wifiMode, ssid, pw);
         if (r.ok) {
           $("wifiPassword").value = "";
-          $("wifiHint").textContent = "已保存。点「重启应用」生效；连不上自动回热点。";
+          $("wifiHint").textContent = "已保存，点「重启应用」生效。";
           log("ok", "WiFi 设置已保存");
         } else {
           $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
@@ -8546,9 +8766,9 @@
         }
       });
       $("btnWifiApply").addEventListener("click", async () => {
-        if (!window.confirm("重启写字机，应用已保存的路由器/热点设置？\n连路由器成功后用局域网 IP 打开；热点模式连新热点名打开 192.168.0.1；连不上路由器自动回热点。")) return;
+        if (!window.confirm("重启应用 WiFi 设置？连不上自动回热点 192.168.0.1。")) return;
         log("info", "重启中…稍后按新地址打开网页");
-        $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
+        $("wifiHint").textContent = "重启中…用局域网 IP 或热点 192.168.0.1 打开。";
         const r = await Backend.wifiApply();
         if (!r.ok) {
           $("wifiHint").textContent = "重启应用失败（" + r.reason + "）。";
@@ -8580,7 +8800,7 @@
         $("imgFileInput").disabled = has;
         $("imgDzSub").textContent = has
           ? "已有一张，删除后可再上传"
-          : "png / jpg 等，只传一张，预览为书写轨迹";
+          : "只传一张，预览为轨迹";
       }
       function renderImgList() {
         syncImgUploadState(); syncSoloInputs();
@@ -8631,8 +8851,10 @@
         const rect = paper.getBoundingClientRect();
         if (rect.width < 10) return;
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
+        const cw = Math.round(rect.width * dpr);
+        const chh = Math.round(rect.height * dpr);
+        if (canvas.width !== cw) canvas.width = cw;
+        if (canvas.height !== chh) canvas.height = chh;
         const ctx = canvas.getContext("2d");
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         if (!soloImg) {
@@ -8659,19 +8881,30 @@
           ? "约 " + Math.max(1, Math.round(est)) + " 秒"
           : "约 " + Math.round(est / 60) + " 分钟";
       }
+      let insertingImage = false;
       async function insertImageFile(file) {
-        if (!file) return;
+        if (!file || insertingImage) return;
         if (soloImg) { log("warn", "已有一张图片，删除后可再上传"); return; }
+        insertingImage = true;
+        try {
+          await insertImageFileInner(file);
+        } finally {
+          insertingImage = false;
+        }
+      }
+      async function insertImageFileInner(file) {
         try {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           const r = await Backend._readImageFile(file, ext);
           const im = r.rich.images[0];
           const url = URL.createObjectURL(new Blob([im.bytes], { type: im.mime }));
           const img = new Image();
-          soloImg = { img, url, name: file.name,
+          const entry = { img, url, name: file.name,
             wMm: im.wMm, hMm: im.hMm, ratio: im.wMm / im.hMm };
+          soloImg = entry;
           img.onload = () => {
-            soloImg.ratio = img.naturalWidth / img.naturalHeight;
+            if (soloImg !== entry) return; // 已删除/换图
+            entry.ratio = img.naturalWidth / img.naturalHeight;
             soloFitSize(); renderImgList();
           };
           img.onerror = () => log("warn", "图片解码失败：" + file.name);
@@ -8698,16 +8931,14 @@
       // 尺寸锁定长宽比
       $("soloW").addEventListener("change", () => {
         if (!soloImg) return;
-        const v = parseFloat($("soloW").value);
-        if (!(v > 0)) return;
-        soloImg.wMm = v; soloImg.hMm = v / soloImg.ratio;
+        const v = clamp(parseFloat($("soloW").value) || 0, 5, 600);
+        soloImg.wMm = v; soloImg.hMm = clamp(v / soloImg.ratio, 5, 600);
         syncSoloInputs(); drawSolo();
       });
       $("soloH").addEventListener("change", () => {
         if (!soloImg) return;
-        const v = parseFloat($("soloH").value);
-        if (!(v > 0)) return;
-        soloImg.hMm = v; soloImg.wMm = v * soloImg.ratio;
+        const v = clamp(parseFloat($("soloH").value) || 0, 5, 600);
+        soloImg.hMm = v; soloImg.wMm = clamp(v * soloImg.ratio, 5, 600);
         syncSoloInputs(); drawSolo();
       });
       // 适配按钮：按文档页纸张可用区等比缩放图片
@@ -8808,10 +9039,27 @@
             const id = ["marginTop", "marginRight", "marginBottom", "marginLeft"][i];
             if (v != null) $(id).value = v;
           });
-          if (saved.globalType) Object.assign(state.globalType, saved.globalType);
-          if (saved.imgMode) $("imgMode").value = saved.imgMode;
-          if (saved.imgThreshold) $("imgThreshold").value = saved.imgThreshold;
-          if (saved.imgLineSpacing) $("imgLineSpacing").value = saved.imgLineSpacing;
+          if (saved.globalType) {
+            const gt = saved.globalType;
+            if (Number.isFinite(gt.fontSizePt)) {
+              state.globalType.fontSizePt = clamp(gt.fontSizePt, 6, 60);
+            }
+            if (Number.isFinite(gt.letterSpacingMm)) {
+              state.globalType.letterSpacingMm = clamp(gt.letterSpacingMm, -2, 20);
+            }
+            if (Number.isFinite(gt.lineHeight)) {
+              state.globalType.lineHeight = clamp(gt.lineHeight, 0.8, 3);
+            }
+          }
+          if (["outline", "scan"].includes(saved.imgMode)) {
+            $("imgMode").value = saved.imgMode;
+          }
+          if (Number.isFinite(parseFloat(saved.imgThreshold))) {
+            $("imgThreshold").value = clamp(parseFloat(saved.imgThreshold), 40, 250);
+          }
+          if (Number.isFinite(parseFloat(saved.imgLineSpacing))) {
+            $("imgLineSpacing").value = clamp(parseFloat(saved.imgLineSpacing), 0.2, 2);
+          }
           syncTypeSliders();
         } catch (e) { /* 忽略 */ }
       }
@@ -8905,11 +9153,17 @@
           updatePreview(); // 隐藏期间没画的预览切回时补画
         } else if (page === "image") {
           syncSoloInputs(); drawSolo();
-        } else if (page === "machine" && !machinePageLoaded) {
-          machinePageLoaded = true;
-          refreshFileList();
-          loadConfig();
-          refreshFontLibs();
+        } else if (page === "machine") {
+          if (logPinned) logBody.scrollTop = logBody.scrollHeight;
+          if (!machinePageLoaded) {
+            machinePageLoaded = true;
+            // 串行加载，ESP32 并发有限，三请求齐发易互相拖慢
+            (async () => {
+              await refreshFileList().catch(() => {});
+              await loadConfig().catch(() => {});
+              await refreshFontLibs().catch(() => {});
+            })();
+          }
         } else if (page === "wifi" && !wifiPageLoaded) {
           wifiPageLoaded = true;
           refreshWifi();
@@ -8924,7 +9178,9 @@
         if (["image","machine","wifi"].includes(saved)) switchPage(saved);
       } catch (e) { /* 忽略 */ }
       window.addEventListener("load", () => updatePreview());
-      window.addEventListener("pageshow", () => updatePreview());
+      window.addEventListener("pageshow", (e) => {
+        if (e.persisted) updatePreview();
+      });
       window.addEventListener("orientationchange", () => {
         setTimeout(() => updatePreview(), 250);
       });
@@ -8962,8 +9218,10 @@
         })));
         if (token !== fontPreviewToken) return; // 已有更新的一次刷新
         const W = 640, rowH = 112, labelW = 108;
-        canvas.width = W;
-        canvas.height = rowH * rows.length;
+        if (canvas.width !== W) canvas.width = W;
+        if (canvas.height !== rowH * rows.length) {
+          canvas.height = rowH * rows.length;
+        }
         const ctx = canvas.getContext("2d");
         ctx.clearRect(0, 0, W, canvas.height);
         const cell = (W - labelW - 12) / chars.length;
@@ -9037,9 +9295,8 @@
         const hint = $("fontPreviewHint");
         if (hint) {
           hint.textContent = missing.length
-            ? "缺字：" + missing.join("、") + "（书写时查次要库，都缺则留空）。"
-            : "示例「田英章行书永」，上行主要"
-              + (rows.length > 1 ? "、下行次要" : "") + "；缺字留空标注。";
+            ? "缺字：" + missing.join("、") + "，都缺则留空。"
+            : "上行主要" + (rows.length > 1 ? "、下行次要" : "") + "，缺字标注。";
         }
       }
       function refreshFontOptions() {
@@ -9072,11 +9329,11 @@
         const hint = $("fontSrcHint");
         if (hint) {
           hint.textContent = !fontStatusInfo ? "正在检测 SD 字体库…"
-            : !fontStatusInfo.mounted ? "SD 未挂载，只用 Flash 字体。插卡后点重新检测。"
+            : !fontStatusInfo.mounted ? "SD 未挂载，只用 Flash，插卡后重新检测。"
             : fontStatusInfo.busy ? "SD 忙，稍后重新检测。"
             : libs.length ? "SD 字体库 " + libs.length
-                + " 个。更多库放 fonts/字体名/ 后重新检测。"
-              : "SD 上没字体库：把 fontdata/ 拷到根目录，或 fonts/字体名/。";
+                + " 个，更多库放 fonts/字体名/。"
+              : "SD 无字体库，把 fontdata/ 拷到根目录。";
         }
         const sf = $("statFont");
         if (sf) sf.textContent = fontLibName(fontPrimary)
@@ -9093,12 +9350,12 @@
             localStorage.setItem("wm-font-src",
               JSON.stringify({ primary: fontPrimary, secondary: fontSecondary }));
           } catch (e) { /* 忽略 */ }
-          strokeCache.clear();
+          strokeCache.clear(); strokeVersion++;
           // 主要库是 SD 时先加载其 latin（字宽以它为准）再重排
           const libPath = fontLibPath(fontPrimary);
           if (libPath) await loadLatin(libPath);
           else if (flashFontMap) { /* Flash latin 已在 LATIN_GLYPHS */ }
-          builtinCache.clear();
+          builtinCache.clear(); advanceCache.clear(); layoutStale = true;
           log("info", "字体：主要 " + fontLibName(fontPrimary)
             + "，次要 " + fontLibName(fontSecondary));
           refreshFontOptions();
@@ -9109,6 +9366,7 @@
         sec.addEventListener("change", apply);
         $("btnFontRefresh").addEventListener("click", async () => {
           fontStatusInfo = null;
+          clearFontFailures();
           await checkFontLibrary(true);
           refreshFontOptions();
           refreshStrokes().catch(() => {});
@@ -9121,15 +9379,14 @@
       });
       refreshStrokes().catch((err) => {
         log("err", "笔画数据加载失败：" + (err && err.message ? err.message : err));
-        setFontStatus("笔画数据加载失败，请检查 SD 卡 fontdata 后重试", true, true);
+        setFontStatus("笔画加载失败，检查 SD 字体后重试", true, true);
       }).then(() => {
         const chars = uniqueTextChars($("writeText").value);
         const loaded = chars.filter((c) => strokeCache.get(c)).length;
         if (!loaded) {
-          log("err", "笔画未就绪，暂不能生成");
+          log("err", "笔画未就绪，检查字体库后重试");
         } else if (loaded < chars.length) {
-          log("warn", "笔画数据部分就绪：示例文字 " + loaded + "/" + chars.length
-            + " 个字已加载，其余将跳过占位");
+          log("warn", "笔画部分就绪：" + loaded + "/" + chars.length + " 字，其余留空");
         } else {
           log("ok", "笔画就绪（" + loaded + " 字）");
         }

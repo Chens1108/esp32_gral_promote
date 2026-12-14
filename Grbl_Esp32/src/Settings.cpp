@@ -67,6 +67,17 @@ Error Setting::check(char* s) {
 
 nvs_handle Setting::_handle = 0;
 
+// 所有 Setting 写入必须 commit：旧代码全文件只有 nvs_set_*/
+// nvs_erase_key 暂存、从不 nvs_commit，ESP-IDF 不保证未 commit
+// 的写入在重启/掉电后落 Flash。表现为 WiFi 模式/SSID、$$ 参数
+// 改完重启丢失（偶尔被无关的 commit 顺带刷盘才显得能存）。
+// 现在每个 setter/setDefault 写完立即 commit，失败报
+// Error::NvsSetFailed 而不是假报成功。值未变时不写不 commit，
+// 开机 config.yaml 重复应用不会反复刷 Flash。
+static bool setting_commit_ok() {
+    return nvs_commit(Setting::_handle) == ESP_OK;
+}
+
 void Setting::init() {
     if (!_handle) {
         if (esp_err_t err = nvs_open("Grbl_ESP32", NVS_READWRITE, &_handle)) {
@@ -92,7 +103,9 @@ IntSetting::IntSetting(const char*   description,
 
 void IntSetting::load() {
     esp_err_t err = nvs_get_i32(_handle, _keyName, &_storedValue);
-    if (err) {
+    if (err || _storedValue < _minValue || _storedValue > _maxValue) {
+        // NVS 里是越界值（损坏/旧版本遗留）时回落默认，
+        // 不能把越界端口/通道之类直接用起来。
         _storedValue  = std::numeric_limits<int32_t>::min();
         _currentValue = _defaultValue;
     } else {
@@ -103,10 +116,16 @@ void IntSetting::load() {
 void IntSetting::setDefault() {
     if (_currentIsNvm) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = std::numeric_limits<int32_t>::min();
+        setting_commit_ok();
     } else {
         _currentValue = _defaultValue;
         if (_storedValue != _currentValue) {
             nvs_erase_key(_handle, _keyName);
+            // 擦键后必须同步 _storedValue：旧代码不同步，之后
+            // 再设回擦键前的值时误判"已存储"跳过写入，重启丢失。
+            _storedValue = _currentValue;
+            setting_commit_ok();
         }
     }
 }
@@ -134,11 +153,15 @@ Error IntSetting::setStringValue(char* s) {
     if (_storedValue != convertedValue) {
         if (convertedValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            _storedValue = _currentIsNvm ? std::numeric_limits<int32_t>::min() : convertedValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, convertedValue)) {
                 return Error::NvsSetFailed;
             }
             _storedValue = convertedValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -200,6 +223,8 @@ void AxisMaskSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -232,11 +257,15 @@ Error AxisMaskSetting::setStringValue(char* s) {
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            _storedValue = _currentValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, _currentValue)) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -294,10 +323,15 @@ void FloatSetting::load() {
         int32_t ival;
         float   fval;
     } v;
-    if (nvs_get_i32(_handle, _keyName, &v.ival)) {
+    if (nvs_get_i32(_handle, _keyName, &v.ival) || !(v.fval >= _minValue) || v.fval > _maxValue) {
+        // 旧代码 load 不给 _storedValue 赋值（未初始化内存），
+        // 之后 setter 拿它比较决定是否写 NVS，运气不好就跳过
+        // 写入。NaN/越界（NVS 损坏）也回落默认。
         _currentValue = _defaultValue;
+        _storedValue  = _defaultValue;
     } else {
         _currentValue = v.fval;
+        _storedValue  = v.fval;
     }
 }
 
@@ -305,6 +339,8 @@ void FloatSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -328,6 +364,7 @@ Error FloatSetting::setStringValue(char* s) {
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            _storedValue = _currentValue;
         } else {
             union {
                 int32_t ival;
@@ -338,6 +375,9 @@ Error FloatSetting::setStringValue(char* s) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -392,6 +432,12 @@ void StringSetting::load() {
         _currentValue = _defaultValue;
         return;
     }
+    if (len == 0 || len > 256) {
+        // 长度异常（NVS 损坏）不能拿去开 VLA 栈缓冲
+        _storedValue  = _defaultValue;
+        _currentValue = _defaultValue;
+        return;
+    }
     char buf[len];
     err = nvs_get_str(_handle, _keyName, buf, &len);
     if (err) {
@@ -407,6 +453,8 @@ void StringSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -428,6 +476,9 @@ Error StringSetting::setStringValue(char* s) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -474,7 +525,18 @@ EnumSetting::EnumSetting(const char*   description,
 
 void EnumSetting::load() {
     esp_err_t err = nvs_get_i8(_handle, _keyName, &_storedValue);
-    if (err) {
+    bool      known = false;
+    if (!err) {
+        for (auto& opt : *_options) {
+            if (opt.second == _storedValue) {
+                known = true;
+                break;
+            }
+        }
+    }
+    if (err || !known) {
+        // 未知枚举值（NVS 损坏/版本变更）回落默认：Radio/Mode
+        // 若读出未知值，开机 WiFi 直接 OFF 且无从下手。
         _storedValue  = -1;
         _currentValue = _defaultValue;
     } else {
@@ -486,6 +548,8 @@ void EnumSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -526,11 +590,19 @@ Error EnumSetting::setStringValue(char* s) {
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            // 模式切换不落盘的根因：默认 Radio/Mode=AP，STA->AP
+            // 走擦键分支旧代码不同步 _storedValue（仍是 STA），
+            // 接着 AP->STA 时误判已存储跳过 nvs_set，commit 的
+            // 是空的，重启读不到键回落 AP。
+            _storedValue = _currentValue;
         } else {
             if (nvs_set_i8(_handle, _keyName, _currentValue)) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -590,6 +662,8 @@ void FlagSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -606,11 +680,15 @@ Error FlagSetting::setStringValue(char* s) {
     if (_storedValue != (int8_t)_currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            _storedValue = _currentValue;
         } else {
             if (nvs_set_i8(_handle, _keyName, _currentValue)) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -670,6 +748,8 @@ void IPaddrSetting::setDefault() {
     _currentValue = _defaultValue;
     if (_storedValue != _currentValue) {
         nvs_erase_key(_handle, _keyName);
+        _storedValue = _currentValue;
+        setting_commit_ok();
     }
 }
 
@@ -687,11 +767,15 @@ Error IPaddrSetting::setStringValue(char* s) {
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
+            _storedValue = _currentValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, (int32_t)_currentValue)) {
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
+        }
+        if (!setting_commit_ok()) {
+            return Error::NvsSetFailed;
         }
     }
     check(NULL);
@@ -752,4 +836,5 @@ void Coordinates::set(float value[MAX_N_AXIS]) {
     protocol_buffer_synchronize();
 #endif
     nvs_set_blob(Setting::_handle, _name, _currentValue, sizeof(_currentValue));
+    setting_commit_ok();  // 坐标系偏移同样要落盘，见 setting_commit_ok 说明
 }

@@ -163,7 +163,7 @@ void controlCheckTask(void* pvParameters) {
 void IRAM_ATTR isr_control_inputs() {
 #ifdef ENABLE_CONTROL_SW_DEBOUNCE
     // we will start a task that will recheck the switches after a small delay
-    int evt;
+    int evt = 0;  // 旧代码未初始化就入队（值本身不用，但读未初始化内存是 UB）
     if (!debouncing) {  // prevent resending until debounce is done
         debouncing = true;
         xQueueSendFromISR(control_sw_queue, &evt, NULL);
@@ -308,7 +308,9 @@ void sys_digital_all_off() {
     // 这类机器 reset 后恢复启动电平（全高）；其他机器保持全低。
 #ifdef USER_OUTPUTS_START_HIGH
     for (uint8_t io_num = 0; io_num < MaxUserDigitalPin; io_num++) {
-        myDigitalOutputs[io_num]->set_level(HIGH);
+        if (myDigitalOutputs[io_num]) {  // system_ini 前被 reset 调用时为空指针
+            myDigitalOutputs[io_num]->set_level(HIGH);
+        }
     }
 #    ifdef USER_EXTRA_OUTPUT_PIN_0
     digitalWrite(USER_EXTRA_OUTPUT_PIN_0, HIGH);
@@ -318,7 +320,9 @@ void sys_digital_all_off() {
 #    endif
 #else
     for (uint8_t io_num = 0; io_num < MaxUserDigitalPin; io_num++) {
-        myDigitalOutputs[io_num]->set_level(LOW);
+        if (myDigitalOutputs[io_num]) {
+            myDigitalOutputs[io_num]->set_level(LOW);
+        }
     }
 #endif
 }
@@ -334,7 +338,9 @@ bool sys_set_digital(uint8_t io_num, bool turnOn) {
 // Turn off all analog outputs
 void sys_analog_all_off() {
     for (uint8_t io_num = 0; io_num < MaxUserDigitalPin; io_num++) {
-        myAnalogOutputs[io_num]->set_level(0);
+        if (myAnalogOutputs[io_num]) {
+            myAnalogOutputs[io_num]->set_level(0);
+        }
     }
 }
 
@@ -349,6 +355,9 @@ bool sys_set_analog(uint8_t io_num, float percent) {
         percent = 100.0f;
     }
     auto     analog    = myAnalogOutputs[io_num];
+    if (analog->denominator() == 0) {
+        return false;
+    }
     uint32_t numerator = percent / 100.0 * analog->denominator();
     return analog->set_level(numerator);
 }

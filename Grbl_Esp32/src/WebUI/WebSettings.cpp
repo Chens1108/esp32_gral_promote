@@ -752,8 +752,12 @@ namespace WebUI {
             webPrintln("Missing file name!");
             return Error::InvalidValue;
         }
+        // 原子 claim 后再碰卡：旧写法只查 Idle 就 open/remove，
+        // 查完到删之间网页任务可 claim 上传/解析，两边并发碰卡；
+        // 且文件还开着就 remove，FatFs 对打开中的文件删除行为
+        // 未定义（常失败或留下损坏目录项）。
         SDState state = get_sd_state(true);
-        if (state != SDState::Idle) {
+        if (state != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             webPrintln((state == SDState::NotPresent) ? "No SD card" : "Busy");
             return Error::Ok;
         }
@@ -761,31 +765,42 @@ namespace WebUI {
         if (parameter[0] != '/') {
             path = "/" + path;
         }
-        File file2del = SD.open(path);
+        Error  result   = Error::Ok;
+        File   file2del = SD.open(path);
         if (!file2del) {
             webPrintln("Cannot stat file!");
-            return Error::FsFileNotFound;
-        }
-        if (file2del.isDirectory()) {
-            if (!SD.rmdir(path)) {
-                webPrintln("Cannot delete directory! Is directory empty?");
-                return Error::FsFailedDelDir;
-            }
-            webPrintln("Directory deleted.");
+            result = Error::FsFileNotFound;
         } else {
-            if (!SD.remove(path)) {
-                webPrintln("Cannot delete file!");
-                return Error::FsFailedDelFile;
+            bool isDir = file2del.isDirectory();
+            file2del.close();  // 先关再删
+            if (path == "/") {
+                webPrintln("Cannot delete root");
+                result = Error::FsFailedDelDir;
+            } else if (isDir) {
+                if (!SD.rmdir(path)) {
+                    webPrintln("Cannot delete directory! Is directory empty?");
+                    result = Error::FsFailedDelDir;
+                } else {
+                    webPrintln("Directory deleted.");
+                }
+            } else {
+                if (!SD.remove(path)) {
+                    webPrintln("Cannot delete file!");
+                    result = Error::FsFailedDelFile;
+                } else {
+                    webPrintln("File deleted.");
+                }
             }
-            webPrintln("File deleted.");
         }
-        file2del.close();
-        return Error::Ok;
+        set_sd_state(SDState::Idle);
+        return result;
     }
 
     static Error listSDFiles(char* parameter, AuthenticationLevel auth_level) {  // ESP210
+        // 同 deleteSDObject：claim 后再列目录/算容量，防与网页
+        // 上传/书写并发碰卡（旧写法查完 Idle 就裸用）。
         SDState state = get_sd_state(true);
-        if (state != SDState::Idle) {
+        if (state != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             if (state == SDState::NotPresent) {
                 webPrintln("No SD Card");
                 return Error::FsFailedMount;
@@ -796,12 +811,14 @@ namespace WebUI {
         }
         webPrintln("");
         listDir(SD, "/", 10, espresponse->client());
-        String ssd = "[SD Free:" + ESPResponseStream::formatBytes(SD.totalBytes() - SD.usedBytes());
-        ssd += " Used:" + ESPResponseStream::formatBytes(SD.usedBytes());
-        ssd += " Total:" + ESPResponseStream::formatBytes(SD.totalBytes());
+        uint64_t total = SD.totalBytes();
+        uint64_t used  = SD.usedBytes();
+        String   ssd   = "[SD Free:" + ESPResponseStream::formatBytes(total > used ? total - used : 0);
+        ssd += " Used:" + ESPResponseStream::formatBytes(used);
+        ssd += " Total:" + ESPResponseStream::formatBytes(total);
         ssd += "]";
         webPrintln(ssd);
-        SD.end();
+        set_sd_state(SDState::Idle);  // 保持挂载，不卸载
         return Error::Ok;
     }
 #endif
@@ -959,13 +976,8 @@ namespace WebUI {
 #    endif
             case ESP_BT:
 #    if !defined(ENABLE_BLUETOOTH)
-                // writing machine slim build has no Bluetooth: fall
-                // back to WiFi AP so an old NVS Radio/Mode=BT does
-                // not leave the machine without a web page
-                webPrintln("[MSG: Bluetooth disabled, falling back to WiFi AP]");
-                wifi_radio_mode->setStringValue("AP");
-                wifi_config.begin();
-                return Error::Ok;
+                webPrintln("Bluetooth is not enabled!");
+                return Error::BtFailBegin;
 #    else
                 bt_config.begin();
                 return Error::Ok;

@@ -87,7 +87,7 @@ namespace WebUI {
         static void handleFileList();
         static void handleUpdate();
         static void WebUpdateUpload();
-        static void pushError(int code, const char* st, bool web_error = 500, uint16_t timeout = 1000);
+        static void pushError(int code, const char* st, int web_error = 0, uint16_t timeout = 1000);
         static void cancelUpload();
 #ifdef ENABLE_SD_CARD
         // 写字机：从 SD 卡流式发送静态文件（网页/字体分片），成功返回 true

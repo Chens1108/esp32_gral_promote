@@ -57,6 +57,7 @@ namespace WebUI {
 
 #    endif
 #    include <esp_ota_ops.h>
+#    include <esp_system.h>  // esp_random（会话 ID）
 
 //embedded response file if no files on SPIFFS
 #    include "NoFile.h"
@@ -390,6 +391,42 @@ namespace WebUI {
     // rejected 表示本次请求已出现第二个文件字段（多文件拒绝）。
     static bool spiffs_upload_seen     = false;
     static bool spiffs_upload_rejected = false;
+
+    // 网页任务专用 8KB IO 缓冲（发送/查看/数字数/上传聚合共用，
+    // 都只在网页任务串行执行，不会并发重入）。旧代码各处自备
+    // 1~8KB static 或栈缓冲，BSS 合计多占十几 KB。
+    static uint8_t web_io_buf[8192];
+
+    // 上传聚合写：multipart 每块只有 1436 字节，逐块 f.write
+    // 要穿过 VFS/stdio/FatFs 三层且扇区不对齐。聚合到 8KB
+    // （16 扇区）再落盘，写调用次数降到约 1/6，SD 上传明显
+    // 变快、老卡写放大也小。END/ABORTED 时必须 flush/reset。
+    struct UploadBufWriter {
+        size_t len = 0;
+        void   reset() { len = 0; }
+        bool   flush(File& f) {
+            if (len == 0) {
+                return true;
+            }
+            bool ok = f && f.write(web_io_buf, len) == len;
+            len     = 0;
+            return ok;
+        }
+        bool write(File& f, const uint8_t* data, size_t n) {
+            while (n > 0) {
+                size_t room = sizeof(web_io_buf) - len;
+                size_t take = n < room ? n : room;
+                memcpy(web_io_buf + len, data, take);
+                len += take;
+                data += take;
+                n -= take;
+                if (len == sizeof(web_io_buf) && !flush(f)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
 #    ifdef ENABLE_SD_CARD
     static bool     sd_upload_seen     = false;
     static bool     sd_upload_rejected = false;
@@ -731,6 +768,22 @@ namespace WebUI {
     // 任务栈总共 8KB，所以 static。只在网页任务、且 claim SD
     // 期间使用，不存在并发重入。
     static FontLibInfo font_libs_buf[17];
+    // 发现结果 3 秒缓存：网页启动常连发 /fontdata/status 与
+    // /fonts/list，旧代码两次全量扫根目录+每库两级目录。
+    // 字体上传/删库时经 glyph_cache_invalidate 失效。
+    static uint32_t font_libs_cache_ms    = 0;
+    static int      font_libs_cache_count = 0;
+    static bool     font_libs_cache_valid = false;
+    static int      discover_font_libs_cached() {
+        if (font_libs_cache_valid &&
+            (uint32_t)(millis() - font_libs_cache_ms) < 3000) {
+            return font_libs_cache_count;
+        }
+        font_libs_cache_count = discover_font_libs(font_libs_buf, 17);
+        font_libs_cache_ms    = millis();
+        font_libs_cache_valid = true;
+        return font_libs_cache_count;
+    }
 #    endif
 
 
@@ -750,16 +803,26 @@ namespace WebUI {
         if (!claimed) {
             return false;
         }
-        String realPath    = path;
-        bool   gzipped     = false;
-        if (SD.exists(path + ".gz")) {
-            realPath = path + ".gz";
-            gzipped  = true;
-        } else if (!SD.exists(path)) {
-            set_sd_state(SDState::Idle);
-            return false;
+        // 直接试开 .gz 再试原文件：旧写法 exists(.gz)+exists(原)
+        // +open 三次目录查找，每次都是 FatFs 目录扫描，字体
+        // 分片连发 9 个时白白多 18 次。path 本身以 .gz 结尾时
+        // 不再叠一层 .gz.gz。
+        File file;
+        bool gzipped = false;
+        if (!path.endsWith(".gz")) {
+            file = SD.open(path + ".gz", FILE_READ);
+            if (file && !file.isDirectory() && file.size() > 0) {
+                gzipped = true;
+            } else {
+                if (file) {
+                    file.close();
+                }
+                file = SD.open(path, FILE_READ);
+            }
+        } else {
+            file = SD.open(path, FILE_READ);
+            gzipped = true;
         }
-        File file = SD.open(realPath, FILE_READ);
         if (!file || file.isDirectory()) {
             if (file) {
                 file.close();
@@ -773,24 +836,39 @@ namespace WebUI {
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, getContentType(path), "");
-        // 4KB 块（static 不占任务栈；本函数只在网页任务跑）。
-        // 旧代码 1KB 一块且每块 vTaskDelay，1.4MB 分片光延时
-        // 就上千次；现在每 64KB 让一次 CPU 即可，TCP write
-        // 本身阻塞时也会让出。
-        static uint8_t buf[4096];
-        int            chunks = 0;
-        while (file.available()) {
-            int v = file.read(buf, sizeof(buf));
+        // 8KB 块（共用 web_io_buf）。按剩余大小读以区分 EOF
+        // 与读错误；client.write 返回值必须查：旧代码不查，
+        // 客户端断开/TCP 写不满时静默丢字节，浏览器拿到截断
+        // 的分片却以为完整（Content-Length 对不上才报错）。
+        // 读错/写错时主动断开连接，让客户端明确知道截断。
+        size_t total  = file.size();
+        size_t sent   = 0;
+        int    chunks = 0;
+        bool   ioError = false;
+        while (sent < total) {
+            size_t want = total - sent;
+            if (want > sizeof(web_io_buf)) {
+                want = sizeof(web_io_buf);
+            }
+            int v = file.read(web_io_buf, want);
             if (v <= 0) {
+                ioError = true;
                 break;
             }
-            _webserver->client().write(buf, v);  // 按实际读到的字节数发，别补零
-            if (++chunks >= 16) {
+            if (_webserver->client().write(web_io_buf, v) != (size_t)v) {
+                ioError = true;
+                break;
+            }
+            sent += (size_t)v;
+            if (++chunks >= 8) {  // 每 64KB 让一次 CPU
                 chunks = 0;
                 vTaskDelay(1);
             }
         }
         file.close();
+        if (ioError) {
+            _webserver->client().stop();
+        }
         set_sd_state(SDState::Idle);
         return true;
     }
@@ -877,6 +955,12 @@ namespace WebUI {
                 // 不要手动再加头，重复头会导致解码失败，见 handle_root。
             }
             File file = SPIFFS.open(path, FILE_READ);
+            if (!file) {
+                // exists 与 open 之间文件被删/损坏时 streamFile
+                // 不发任何响应，连接挂到超时；明确回 404。
+                _webserver->send(404, "text/plain", "cannot open " + path);
+                return;
+            }
             _webserver->streamFile(file, contentType);
             file.close();
             return;
@@ -913,9 +997,12 @@ namespace WebUI {
                     path = pathWithGz;
                 }
                 File file = SPIFFS.open(path, FILE_READ);
-                _webserver->streamFile(file, contentType);
-                file.close();
-
+                if (file) {
+                    _webserver->streamFile(file, contentType);
+                    file.close();
+                } else {
+                    _webserver->send(404, "text/plain", "not found");
+                }
             } else {
                 //if not template use default page
                 contentType = PAGE_404;
@@ -1146,8 +1233,11 @@ namespace WebUI {
                     String sadminPassword = admin_password->get();
                     String suserPassword  = user_password->get();
 
-                    if (!(sUser == DEFAULT_ADMIN_LOGIN && sPassword == sadminPassword) ||
-                        (sUser == DEFAULT_USER_LOGIN && sPassword == suserPassword)) {
+                    // 旧表达式 !(admin正确) || (user正确)：user
+                    // 密码正确时第二项为真反而报错，普通用户永远
+                    // 登不上，只有 admin 能登。改成两者都不匹配才错。
+                    if (!((sUser == DEFAULT_ADMIN_LOGIN && sPassword == sadminPassword) ||
+                          (sUser == DEFAULT_USER_LOGIN && sPassword == suserPassword))) {
                         msg_alert_error = true;
                         smsg            = "Error: Incorrect password";
                         code            = 401;
@@ -1185,7 +1275,10 @@ namespace WebUI {
                     code            = 500;
                 }
             }
-            if ((code == 200) || (code == 500)) {
+            // 只有校验通过（code==200）才建会话：旧代码 code==500
+            // （缺字段/改密失败）也建 guest 会话占 MAX_AUTH_IP
+            // 名额，刷几次就把正常登录挤掉。
+            if (code == 200) {
                 AuthenticationLevel current_auth_level;
                 if (sUser == DEFAULT_ADMIN_LOGIN) {
                     current_auth_level = AuthenticationLevel::LEVEL_ADMIN;
@@ -1199,8 +1292,10 @@ namespace WebUI {
                     AuthenticationIP* current_auth = new AuthenticationIP;
                     current_auth->level            = current_auth_level;
                     current_auth->ip               = _webserver->client().remoteIP();
-                    strcpy(current_auth->sessionID, create_session_ID());
-                    strcpy(current_auth->userID, sUser.c_str());
+                    strncpy(current_auth->sessionID, create_session_ID(), sizeof(current_auth->sessionID) - 1);
+                    current_auth->sessionID[sizeof(current_auth->sessionID) - 1] = '\0';
+                    strncpy(current_auth->userID, sUser.c_str(), sizeof(current_auth->userID) - 1);
+                    current_auth->userID[sizeof(current_auth->userID) - 1] = '\0';
                     current_auth->last_time = millis();
                     if (AddAuthIP(current_auth)) {
                         String tmps = "ESPSESSIONID=";
@@ -1478,15 +1573,17 @@ namespace WebUI {
     }
 
     //push error code and message to websocket
-    void Web_Server::pushError(int code, const char* st, bool web_error, uint16_t timeout) {
+    void Web_Server::pushError(int code, const char* st, int web_error, uint16_t timeout) {
+        (void)web_error;
+        // 只推 WebSocket，不在这里发 HTTP 响应：所有调用点都在
+        // multipart 上传回调里，主 handler 随后会发正式响应，
+        // 这里再 send 就是同一连接两个响应、协议错乱。旧签名
+        // web_error 是 bool，传 401/500 全变成 true=1，
+        // send(1,...) 发出畸形状态行，客户端直接断开。
         if (_socket_server && st) {
             String s = "ERROR:" + String(code) + ":";
             s += st;
             _socket_server->sendTXT(_id_connection, s);
-            if (web_error != 0 && _webserver && _webserver->client().available() > 0) {
-                _webserver->send(web_error, "text/xml", st);
-            }
-
             uint32_t t = millis();
             while (millis() - t < timeout) {
                 _socket_server->loop();
@@ -1511,9 +1608,15 @@ namespace WebUI {
     // 后清零）、多文件字段拒绝且不踩第一个文件的句柄/文件名、
     // 上传文件名穿越校验。
     void Web_Server::SPIFFSFileupload() {
-        static String filename;
-        static File   fsUploadFile = (File)0;
-        static bool   upOpen       = false;  // 本次文件句柄开着
+        static String         filename;
+        static String         tmpName;
+        static File           fsUploadFile = (File)0;
+        static bool           upOpen       = false;  // 本次文件句柄开着
+        static bool           useTmp       = true;
+        static size_t         uploadBytes  = 0;
+        static uint32_t       freeAtStart  = 0;
+        static uint32_t       lastMs       = 0;
+        static UploadBufWriter writer;
 
         AuthenticationLevel auth_level = is_authenticated();
         if (auth_level == AuthenticationLevel::LEVEL_GUEST) {
@@ -1524,7 +1627,14 @@ namespace WebUI {
             return;
         }
         HTTPUpload& upload = _webserver->upload();
+        uint32_t    prevMs = lastMs;
+        lastMs             = millis();
         if (upload.status == UPLOAD_FILE_START) {
+            if (spiffs_upload_seen && !upOpen && (uint32_t)(millis() - prevMs) > 2000) {
+                // 上次中断、主 handler 没消费 seen 时自愈（同 SD/字体上传）
+                spiffs_upload_seen     = false;
+                spiffs_upload_rejected = false;
+            }
             if (spiffs_upload_seen) {
                 // 第二个文件字段：报错拒绝，不重置 filename/句柄，
                 // 第一个文件在 END/ABORTED 时正常收尾清理。
@@ -1533,7 +1643,9 @@ namespace WebUI {
                 return;
             }
             spiffs_upload_seen = true;
-            String rel         = upload.filename;
+            uploadBytes        = 0;
+            writer.reset();
+            String rel = upload.filename;
             while (rel.startsWith("/")) {
                 rel = rel.substring(1);
             }
@@ -1544,31 +1656,42 @@ namespace WebUI {
                 return;
             }
             filename = auth_level != AuthenticationLevel::LEVEL_ADMIN ? "/user/" + rel : "/" + rel;
-            String sizeargname = upload.filename + "S";
-            if (_webserver->hasArg(sizeargname)) {
-                long     filesize  = _webserver->arg(sizeargname).toInt();
-                uint32_t freespace = SPIFFS.totalBytes() > SPIFFS.usedBytes()
-                                         ? SPIFFS.totalBytes() - SPIFFS.usedBytes()
-                                         : 0;
-                // 覆盖同名文件时旧文件空间可回收，预检按净增算
-                if (SPIFFS.exists(filename)) {
-                    File old = SPIFFS.open(filename, FILE_READ);
-                    if (old) {
-                        freespace += old.size();
-                        old.close();
-                    }
-                }
-                if (filesize < 0 || (uint32_t)filesize > freespace) {
-                    _upload_status = UploadStatusType::FAILED;
-                    grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
-                    pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
-                    return;
+            tmpName  = filename + ".tmp";
+            uint32_t freespace = SPIFFS.totalBytes() > SPIFFS.usedBytes()
+                                     ? SPIFFS.totalBytes() - SPIFFS.usedBytes()
+                                     : 0;
+            uint32_t oldSize   = 0;
+            if (SPIFFS.exists(filename)) {
+                File old = SPIFFS.open(filename, FILE_READ);
+                if (old) {
+                    oldSize = old.size();
+                    old.close();
                 }
             }
-            if (SPIFFS.exists(filename)) {
+            freeAtStart        = freespace;
+            String sizeargname = upload.filename + "S";
+            long   knownSize   = _webserver->hasArg(sizeargname)
+                                     ? _webserver->arg(sizeargname).toInt()
+                                     : -1;
+            if (knownSize == 0 || knownSize < -1 ||
+                (knownSize > 0 && (uint32_t)knownSize > freespace + oldSize)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
+                pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
+                return;
+            }
+            // 先写 .tmp、成功再备份改名替换（同 SD 上传）：旧写法
+            // START 就删旧文件，上传中断/失败时 index.html 之类
+            // 关键文件直接没了。只有空间装不下 tmp+旧文件并存、
+            // 必须靠回收旧文件空间时才直写目标。
+            useTmp = !(knownSize > 0 && (uint32_t)knownSize > freespace);
+            if (useTmp && SPIFFS.exists(tmpName)) {
+                SPIFFS.remove(tmpName);
+            }
+            if (!useTmp && SPIFFS.exists(filename)) {
                 SPIFFS.remove(filename);
             }
-            fsUploadFile = SPIFFS.open(filename, FILE_WRITE);
+            fsUploadFile = SPIFFS.open(useTmp ? tmpName : filename, FILE_WRITE);
             if (!fsUploadFile) {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
@@ -1578,29 +1701,56 @@ namespace WebUI {
             upOpen         = true;
             _upload_status = UploadStatusType::ONGOING;
         } else if (upload.status == UPLOAD_FILE_WRITE) {
-            vTaskDelay(1 / portTICK_RATE_MS);
             if (spiffs_upload_rejected || _upload_status != UploadStatusType::ONGOING) {
                 return;  // 已拒绝/已失败：吞掉后续数据，不重复报错
             }
-            if (!upOpen || !fsUploadFile ||
-                upload.currentSize != fsUploadFile.write(upload.buf, upload.currentSize)) {
+            // 聚合 8KB 再落盘（见 UploadBufWriter）；旧代码每
+            // 1436 字节块还 vTaskDelay(1)，上传速度被延时封顶。
+            if (!upOpen || !fsUploadFile || !writer.write(fsUploadFile, upload.buf, upload.currentSize)) {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
                 pushError(ESP_ERROR_FILE_WRITE, "File write failed");
+                return;
+            }
+            uploadBytes += upload.currentSize;
+            if ((uploadBytes & 0xFFFF) < upload.currentSize) {
+                vTaskDelay(1);  // 每约 64KB 让一次 CPU
             }
         } else if (upload.status == UPLOAD_FILE_END) {
             if (upOpen && fsUploadFile) {
+                if (!spiffs_upload_rejected && _upload_status == UploadStatusType::ONGOING &&
+                    !writer.flush(fsUploadFile)) {
+                    _upload_status = UploadStatusType::FAILED;
+                }
+                writer.reset();
                 fsUploadFile.close();
                 upOpen = false;
                 if (!spiffs_upload_rejected && _upload_status == UploadStatusType::ONGOING) {
                     String sizeargname = upload.filename + "S";
-                    File   check       = SPIFFS.open(filename, FILE_READ);
-                    uint32_t filesize  = check ? check.size() : 0;
-                    if (check) {
-                        check.close();
-                    }
-                    if (_webserver->hasArg(sizeargname) && _webserver->arg(sizeargname) != String(filesize)) {
+                    if (uploadBytes == 0 ||
+                        (_webserver->hasArg(sizeargname) &&
+                         _webserver->arg(sizeargname) != String(uploadBytes))) {
                         _upload_status = UploadStatusType::FAILED;
+                    } else if (useTmp) {
+                        // 备份改名替换，失败恢复旧文件（同 sd_commit_tmp）
+                        String bak    = filename + ".bak";
+                        bool   hadOld = SPIFFS.exists(filename);
+                        if (SPIFFS.exists(bak)) {
+                            SPIFFS.remove(bak);
+                        }
+                        if (hadOld && !SPIFFS.rename(filename, bak)) {
+                            _upload_status = UploadStatusType::FAILED;
+                        } else if (!SPIFFS.rename(tmpName, filename)) {
+                            if (hadOld) {
+                                SPIFFS.rename(bak, filename);
+                            }
+                            _upload_status = UploadStatusType::FAILED;
+                        } else {
+                            if (hadOld) {
+                                SPIFFS.remove(bak);
+                            }
+                            _upload_status = UploadStatusType::SUCCESSFUL;
+                        }
                     } else {
                         _upload_status = UploadStatusType::SUCCESSFUL;
                     }
@@ -1609,21 +1759,24 @@ namespace WebUI {
                 _upload_status = UploadStatusType::FAILED;
             }
             if (_upload_status == UploadStatusType::FAILED) {
-                // 半成品不留（多文件拒绝时第一个文件也一并删，
-                // 整次上传失败不留半截状态）
-                if (filename.length() && SPIFFS.exists(filename)) {
-                    SPIFFS.remove(filename);
+                // 半成品 tmp 不留，旧文件原样保留（直写模式下
+                // 目标本身就是半成品，一并删）
+                String partial = useTmp ? tmpName : filename;
+                if (partial.length() && SPIFFS.exists(partial)) {
+                    SPIFFS.remove(partial);
                 }
                 grbl_send(CLIENT_ALL, "[MSG:Upload error]\r\n");
             }
         } else {  // UPLOAD_FILE_ABORTED
+            writer.reset();
             if (upOpen && fsUploadFile) {
                 fsUploadFile.close();
             }
             upOpen         = false;
             _upload_status = UploadStatusType::FAILED;
-            if (filename.length() && SPIFFS.exists(filename)) {
-                SPIFFS.remove(filename);
+            String partial = useTmp ? tmpName : filename;
+            if (partial.length() && SPIFFS.exists(partial)) {
+                SPIFFS.remove(partial);
             }
             return;
         }
@@ -1650,7 +1803,7 @@ namespace WebUI {
 
         //if success restart
         if (_upload_status == UploadStatusType::SUCCESSFUL) {
-            COMMANDS::wait(1000);
+            delay(1000);  // COMMANDS::wait 是忙等不让 CPU，网页任务白转 1 秒
             COMMANDS::restart_ESP();
         } else {
             _upload_status = UploadStatusType::NONE;
@@ -1676,9 +1829,11 @@ namespace WebUI {
                 if (upload.status == UPLOAD_FILE_START) {
                     grbl_send(CLIENT_ALL, "[MSG:Update Firmware]\r\n");
                     _upload_status     = UploadStatusType::ONGOING;
+                    maxSketchSpace     = 0;  // 不沿用上次上传的残留值
                     String sizeargname = upload.filename + "S";
                     if (_webserver->hasArg(sizeargname)) {
-                        maxSketchSpace = _webserver->arg(sizeargname).toInt();
+                        long sz = _webserver->arg(sizeargname).toInt();
+                        maxSketchSpace = sz > 0 ? (uint32_t)sz : 0;
                     }
                     //check space
                     size_t flashsize = 0;
@@ -1706,15 +1861,16 @@ namespace WebUI {
                     //Upload write
                     //**************
                 } else if (upload.status == UPLOAD_FILE_WRITE) {
-                    vTaskDelay(1 / portTICK_RATE_MS);
                     //check if no error
                     if (_upload_status == UploadStatusType::ONGOING) {
-                        if (((100 * upload.totalSize) / maxSketchSpace) != last_upload_update) {
-                            if (maxSketchSpace > 0) {
-                                last_upload_update = (100 * upload.totalSize) / maxSketchSpace;
-                            } else {
-                                last_upload_update = upload.totalSize;
-                            }
+                        // 先判 maxSketchSpace>0 再除：旧写法先算
+                        // (100*total)/maxSketchSpace 再判零，无大小
+                        // 参数时除零崩溃（整数除零在 ESP32 上 panic）。
+                        size_t progress = maxSketchSpace > 0
+                                              ? (size_t)((100ULL * upload.totalSize) / maxSketchSpace)
+                                              : upload.totalSize;
+                        if (progress != last_upload_update) {
+                            last_upload_update = progress;
 
                             String s = "Update ";
                             s += String(last_upload_update);
@@ -1742,7 +1898,9 @@ namespace WebUI {
                 } else if (upload.status == UPLOAD_FILE_ABORTED) {
                     grbl_send(CLIENT_ALL, "[MSG:Update failed]\r\n");
                     _upload_status = UploadStatusType::FAILED;
-                    return;
+                    // 不 return：落到下面 FAILED 收尾调 Update.end()
+                    // 中止本次更新，否则 Update 停留在 running
+                    // 状态，下一次 OTA 的 begin 直接失败。
                 }
             }
         }
@@ -1762,7 +1920,7 @@ namespace WebUI {
     // 写字机修复：根目录/空路径/穿越段一律拒绝（防 deletedir
     // 传 "/" 把整卡递归删掉），递归深度上限防深目录爆栈。
     static bool deleteRecursiveDepth(String path, int depth) {
-        if (depth > 16 || path.length() == 0 || path == "/" || has_bad_path_chars(path) ||
+        if (depth > 10 || path.length() == 0 || path == "/" || has_bad_path_chars(path) ||
             has_dot_segment(path)) {
             return false;
         }
@@ -1849,7 +2007,7 @@ namespace WebUI {
             // 见 discover_font_libs），latin/medians 顶层字段取
             // fontdata 库的扫描结果，不再逐文件 open 重复查。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs(libs, 17);
+            int          libCount = discover_font_libs_cached();
             FontLibScan fontdataScan;
             for (int i = 0; i < libCount; i++) {
                 if (libs[i].lib == "fontdata") {
@@ -2007,7 +2165,9 @@ namespace WebUI {
             _webserver->send(400, "text/plain", "bad file name");
             return;
         }
-        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
+        bool claimed = false;
+        claim_sd_wait(SDState::BusyParsing, claimed);
+        if (!claimed) {
             _webserver->send(503, "text/plain", "SD busy or not present");
             return;
         }
@@ -2040,22 +2200,36 @@ namespace WebUI {
         _webserver->sendHeader("X-Truncated", total > toSend ? "1" : "0");
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "text/plain; charset=utf-8", "");
-        uint8_t buf[1024];
-        size_t  sent = 0;
-        while (sent < toSend && file.available()) {
+        // 8KB 共用缓冲（旧 1KB 栈缓冲+每块延时，256KB 查看
+        // 光延时 256ms）；write 返回值要查，断开即停并断连接
+        // 表明截断（同 send_sd_file）。
+        size_t sent   = 0;
+        int    chunks = 0;
+        bool   ioError = false;
+        while (sent < toSend) {
             size_t want = toSend - sent;
-            if (want > sizeof(buf)) {
-                want = sizeof(buf);
+            if (want > sizeof(web_io_buf)) {
+                want = sizeof(web_io_buf);
             }
-            int v = file.read(buf, want);
+            int v = file.read(web_io_buf, want);
             if (v <= 0) {
+                ioError = true;
                 break;
             }
-            _webserver->client().write(buf, v);
-            sent += v;
-            vTaskDelay(1 / portTICK_RATE_MS);
+            if (_webserver->client().write(web_io_buf, v) != (size_t)v) {
+                ioError = true;
+                break;
+            }
+            sent += (size_t)v;
+            if (++chunks >= 8) {
+                chunks = 0;
+                vTaskDelay(1);
+            }
         }
         file.close();
+        if (ioError) {
+            _webserver->client().stop();
+        }
         set_sd_state(SDState::Idle);
     }
 
@@ -2088,7 +2262,9 @@ namespace WebUI {
                              "{\"status\":\"font library files: use /fonts/delete\"}");
             return;
         }
-        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
+        bool claimed = false;
+        claim_sd_wait(SDState::BusyParsing, claimed);
+        if (!claimed) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
@@ -2270,6 +2446,9 @@ namespace WebUI {
             int32_t i;
             float   f;
         } u;
+        if (nvs_get_i32(Setting::_handle, key, &u.i) == ESP_OK && u.f == value) {
+            return true;  // 值未变不写不 commit（开机自动应用每次都走这里）
+        }
         u.f = value;
         // 必须 commit：只 set 不 commit 掉电/重启可能丢（其他
         // Setting 写入路径都靠后续统一 commit，这里单独补）。
@@ -2398,7 +2577,10 @@ namespace WebUI {
             _webserver->send(413, "application/json", "{\"status\":\"config too large, max 8192 bytes\"}");
             return;
         }
-        if (SPIFFS.totalBytes() - SPIFFS.usedBytes() < body.length() + 1024) {
+        size_t spiffsFree = SPIFFS.totalBytes() > SPIFFS.usedBytes()
+                                ? SPIFFS.totalBytes() - SPIFFS.usedBytes()
+                                : 0;  // 直接相减在 used>total 时无符号回绕成天文数字
+        if (spiffsFree < body.length() + 1024) {
             _webserver->send(507, "application/json", "{\"status\":\"not enough SPIFFS space\"}");
             return;
         }
@@ -2547,7 +2729,9 @@ namespace WebUI {
                 // pen_up_z / pen_down_z：无 $$ 对应，校验后存 NVS
                 char* endp = NULL;
                 float v    = strtof(value.c_str(), &endp);
-                if (!endp || *endp != '\0' || v < -50.0f || v > 50.0f) {
+                // !(v>=-50) 同时挡 NaN（strtof("nan") 的比较全为假，
+                // 旧写法 NaN 能存进 NVS，网页生成 G-code 全乱）
+                if (!endp || *endp != '\0' || !(v >= -50.0f) || v > 50.0f) {
                     addItem(errors, "\"" + String(match->key) + ": rejected value " + json_escape(value) + "\"");
                     continue;
                 }
@@ -2654,13 +2838,13 @@ namespace WebUI {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
         uint32_t    count  = 0;
-        static char buf[8192 + 8];
+        char*       buf    = (char*)web_io_buf;  // 共用 8KB，见 web_io_buf 说明
         size_t      carry  = 0;
         uint32_t    totalRead = 0;
         uint32_t    fileSize  = f.size();
         f.seek(0);
         while (totalRead < fileSize) {
-            int v = f.read((uint8_t*)buf + carry, 8192);
+            int v = f.read((uint8_t*)buf + carry, sizeof(web_io_buf) - carry);
             if (v <= 0) {
                 return false;  // 没读完就出错/提前 EOF
             }
@@ -2702,18 +2886,32 @@ namespace WebUI {
         if (!glyph_cache_loaded || !glyph_cache_dirty) {
             return;
         }
-        File f = SPIFFS.open("/glyphcache.txt", FILE_WRITE);
+        // 写 tmp 再改名：旧写法直接截断原文件写，断电/写满时
+        // 缓存文件半截损坏且 dirty 被清掉不再重试。写失败保留
+        // dirty，下次有机会再落盘。
+        File f = SPIFFS.open("/glyphcache.tmp", FILE_WRITE);
         if (!f) {
             return;  // SPIFFS 满/未挂载：缓存降级为仅 RAM，不报错
         }
+        bool ok = true;
         for (auto& e : glyph_cache) {
-            if (e.valid) {
-                f.printf("%lu %lu %s\n", (unsigned long)e.size,
-                         (unsigned long)e.glyphs, e.path.c_str());
+            if (e.valid && f.printf("%lu %lu %s\n", (unsigned long)e.size,
+                                    (unsigned long)e.glyphs, e.path.c_str()) <= 0) {
+                ok = false;
+                break;
             }
         }
         f.close();
-        glyph_cache_dirty = false;
+        if (!ok) {
+            SPIFFS.remove("/glyphcache.tmp");
+            return;
+        }
+        if (SPIFFS.exists("/glyphcache.txt")) {
+            SPIFFS.remove("/glyphcache.txt");
+        }
+        if (SPIFFS.rename("/glyphcache.tmp", "/glyphcache.txt")) {
+            glyph_cache_dirty = false;
+        }
     }
     static void glyph_cache_ensure_loaded() {
         if (glyph_cache_loaded) {
@@ -2724,8 +2922,13 @@ namespace WebUI {
         if (!f) {
             return;
         }
-        while (f.available()) {
+        int lines = 0;
+        while (f.available() && lines < 320) {  // 条目上限 160，坏文件不无限读
+            lines++;
             String line = f.readStringUntil('\n');
+            if (line.length() > 256) {
+                continue;  // 正常行远短于此，超长是损坏数据
+            }
             line.trim();
             int sp1 = line.indexOf(' ');
             int sp2 = sp1 < 0 ? -1 : line.indexOf(' ', sp1 + 1);
@@ -2779,6 +2982,7 @@ namespace WebUI {
         glyph_cache_dirty  = true;
     }
     static void glyph_cache_invalidate(const String& pathPrefix) {
+        font_libs_cache_valid = false;  // 字体文件变了，发现缓存一并失效
         glyph_cache_ensure_loaded();
         for (auto& e : glyph_cache) {
             if (e.valid && e.path.startsWith(pathPrefix)) {
@@ -2828,7 +3032,7 @@ namespace WebUI {
             // 才打开读内容；缓存持久化在 SPIFFS，重启后通常
             // 全部命中，本接口不再扫几 MB 数据。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs(libs, 17);
+            int          libCount = discover_font_libs_cached();
             for (int i = 0; i < libCount; i++) {
                 String   missing;
                 String   filesJson;
@@ -2931,9 +3135,10 @@ namespace WebUI {
     void Web_Server::handle_fonts_upload_file() {
         static File     upFile;
         static bool     owned = false;  // 本次已 claim SD 且句柄开着
-        static String   target;
-        static String   tmpPath;
-        static uint64_t freeAtStart = 0;
+        static String         target;
+        static String         tmpPath;
+        static uint64_t       freeAtStart = 0;
+        static UploadBufWriter writer;
         HTTPUpload&     upload      = _webserver->upload();
         uint32_t        prevMs      = font_upload_last_ms;
         font_upload_last_ms         = millis();
@@ -2988,6 +3193,7 @@ namespace WebUI {
                 return;
             }
             owned   = true;
+            writer.reset();
             target  = font_lib_path(lib) + "/" + rel;
             tmpPath = target + ".tmp";
             // 逐级建目录（claim 之后才碰 SD）
@@ -3031,14 +3237,23 @@ namespace WebUI {
                 font_upload_error = "not enough SD space";
                 return;
             }
-            if (upload.currentSize != upFile.write(upload.buf, upload.currentSize)) {
+            // 聚合 8KB 落盘（见 UploadBufWriter），字体分片
+            // 1.4MB 的写调用从约 1000 次降到约 175 次。
+            if (!writer.write(upFile, upload.buf, upload.currentSize)) {
                 font_upload_error = "write failed (SD full?)";
                 return;
             }
             font_upload_bytes += upload.currentSize;
-            COMMANDS::wait(0);
+            if ((font_upload_bytes & 0xFFFF) < upload.currentSize) {
+                vTaskDelay(1);
+            }
         } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
             bool aborted = upload.status == UPLOAD_FILE_ABORTED;
+            if (owned && upFile && !aborted && !font_upload_rejected &&
+                !font_upload_error.length() && !writer.flush(upFile)) {
+                font_upload_error = "write failed (SD full?)";
+            }
+            writer.reset();
             if (upFile) {
                 upFile.close();
             }
@@ -3083,13 +3298,26 @@ namespace WebUI {
             _webserver->send(400, "application/json", "{\"status\":\"bad library name\"}");
             return;
         }
-        if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
+        bool claimed = false;
+        claim_sd_wait(SDState::BusyParsing, claimed);
+        if (!claimed) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
         String path = font_lib_path(lib);
-        if (!SD.exists(path) && lib != "fontdata" && SD.exists("/" + lib)) {
-            path = "/" + lib;  // 根目录位置的库（discover 认的那种）
+        if (!SD.exists(path) && lib != "fontdata") {
+            // 根目录位置的库（discover 认的那种）才回落到 /<lib>，
+            // 且必须真的是字体库：旧写法 lib=fonts 时 /fonts/fonts
+            // 不存在就回落 /fonts，把全部字体库递归删光；lib=webui
+            // /writing 同理能删任意根目录。
+            String lower = lib;
+            lower.toLowerCase();
+            if (lower != "fonts" && lower != "fontdata" && SD.exists("/" + lib)) {
+                FontLibScan scan = scan_font_lib("/" + lib);
+                if (scan.dirExists && (scan.present[0] || scan.presentCount >= 4)) {
+                    path = "/" + lib;
+                }
+            }
         }
         bool ok = SD.exists(path) && deleteRecursive(path);
         if (ok) {
@@ -3130,8 +3358,9 @@ namespace WebUI {
         bool     list_files = true;
         uint64_t totalspace = 0;
         uint64_t usedspace  = 0;
-        SDState  state      = get_sd_state(true);
-        if (state != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
+        bool     claimed    = false;
+        SDState  state      = claim_sd_wait(SDState::BusyParsing, claimed);
+        if (!claimed) {
             String status = "{\"status\":\"";
             status += state == SDState::NotPresent ? "No SD Card\"}" : "Busy\"}";
             _webserver->sendHeader("Cache-Control", "no-cache");
@@ -3188,8 +3417,8 @@ namespace WebUI {
         String dirPath = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
         if (dirPath != "/" && !SD.exists(dirPath)) {
             String resp = "{\"status\":\"" + json_escape(dirPath) + " does not exist on SD Card\"}";
+            set_sd_state(SDState::Idle);  // 先释放再发响应，发送阻塞期间不占 SD
             _webserver->send(200, "application/json", resp);
-            set_sd_state(SDState::Idle);  // 保持挂载，不卸载（见 SDCard.h）
             return;
         }
         bool truncated = false;
@@ -3200,8 +3429,8 @@ namespace WebUI {
                     dir.close();
                 }
                 String resp = "{\"status\":\"" + json_escape(dirPath) + " is not a directory\"}";
-                _webserver->send(200, "application/json", resp);
                 set_sd_state(SDState::Idle);
+                _webserver->send(200, "application/json", resp);
                 return;
             }
             dir.rewindDirectory();
@@ -3250,9 +3479,9 @@ namespace WebUI {
         jsonfile += "\"occupation\":\"";
         jsonfile += totalspace ? String(occupedspace) : "-1";
         jsonfile += "\",\"mode\":\"direct\",\"status\":\"" + json_escape(sstatus) + "\"}";
+        set_sd_state(SDState::Idle);  // 先释放再发，见上；保持挂载免重挂
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", jsonfile);
-        set_sd_state(SDState::Idle);  // 保持挂载，免下次重挂
     }
 
     //SD File upload with direct access to SD///////////////////////////////
@@ -3267,9 +3496,10 @@ namespace WebUI {
         static String   filename;
         static String   tmpPath;
         static File     sdUploadFile;
-        static bool     uploadOwned = false;  // 本次已 claim SD 且句柄开着
-        static size_t   uploadBytes = 0;
-        static uint64_t freeAtStart = 0;
+        static bool           uploadOwned = false;  // 本次已 claim SD 且句柄开着
+        static size_t         uploadBytes = 0;
+        static uint64_t       freeAtStart = 0;
+        static UploadBufWriter writer;
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             sd_upload_seen = true;
             _upload_status = UploadStatusType::FAILED;
@@ -3313,14 +3543,19 @@ namespace WebUI {
             }
             filename = dir + base;
             tmpPath  = filename + ".tmp";
-            // 先原子占用，之后才建目录/查空间/开文件
-            if (get_sd_state(true) != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+            // 先原子占用，之后才建目录/查空间/开文件。挂载/
+            // 解析中等待完成再占用（同字体上传），不直接报
+            // cancelled 让离线上传撞上开机挂载就失败。
+            bool claimed = false;
+            claim_sd_wait(SDState::BusyUploading, claimed);
+            if (!claimed) {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload cancelled]\r\n");
                 pushError(ESP_ERROR_UPLOAD_CANCELLED, "Upload cancelled");
                 return;
             }
             uploadOwned = true;
+            writer.reset();
             String partial;
             for (int i = 1; i < (int)dir.length(); i++) {
                 if (dir[i] == '/') {
@@ -3368,7 +3603,6 @@ namespace WebUI {
             }
             _upload_status = UploadStatusType::ONGOING;
         } else if (upload.status == UPLOAD_FILE_WRITE) {
-            vTaskDelay(1 / portTICK_RATE_MS);
             if (!uploadOwned || sd_upload_rejected || _upload_status != UploadStatusType::ONGOING) {
                 return;
             }
@@ -3378,15 +3612,27 @@ namespace WebUI {
                 pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
                 return;
             }
-            if (!sdUploadFile || upload.currentSize != sdUploadFile.write(upload.buf, upload.currentSize)) {
+            // 聚合 8KB 落盘；旧代码每 1436 字节块还延时 1ms，
+            // 离线 G-code 上传速度被延时封在约 1.4MB/s 以下，
+            // SD 本身 4MHz 能跑更快。
+            if (!sdUploadFile || !writer.write(sdUploadFile, upload.buf, upload.currentSize)) {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
                 pushError(ESP_ERROR_FILE_WRITE, "File write failed");
                 return;
             }
             uploadBytes += upload.currentSize;
+            if ((uploadBytes & 0xFFFF) < upload.currentSize) {
+                vTaskDelay(1);
+            }
         } else if (upload.status == UPLOAD_FILE_END || upload.status == UPLOAD_FILE_ABORTED) {
             bool aborted = upload.status == UPLOAD_FILE_ABORTED;
+            if (uploadOwned && sdUploadFile && !aborted && !sd_upload_rejected &&
+                _upload_status == UploadStatusType::ONGOING && !writer.flush(sdUploadFile)) {
+                _upload_status = UploadStatusType::FAILED;
+                grbl_send(CLIENT_ALL, "[MSG:Upload failed: write]\r\n");
+            }
+            writer.reset();
             if (sdUploadFile) {
                 sdUploadFile.close();
             }
@@ -3487,8 +3733,12 @@ namespace WebUI {
         }
         for (size_t i = 0; i < ssid.length(); i++) {
             uint8_t c = (uint8_t)ssid[i];
-            if (c < 0x20 || c > 0x7e) {
-                return false;  // 与 isSSIDValid 的 printable 校验一致
+            // 中文 SSID 是 UTF-8 多字节（每字 3 字节），旧校验
+            // c>0x7e 全拒，中文路由器/热点名存不进去。只拒
+            // 控制字符/DEL；32 是字节上限（802.11），中文名
+            // 最多约 10 个字，与 isSSIDValid 口径一致。
+            if (c < 0x20 || c == 0x7f) {
+                return false;
             }
         }
         return true;
@@ -3522,7 +3772,14 @@ namespace WebUI {
         }
         char buf[96];
         pw.toCharArray(buf, sizeof(buf));
-        return setting->setStringValue(buf) == Error::Ok;
+        if (setting->setStringValue(buf) != Error::Ok) {
+            return false;
+        }
+        // 强制直写 NVS 再由调用方 commit：清空密码是直写 NVS
+        // 空串，Setting 的 _storedValue 还记着旧密码，之后设回
+        // 同一密码时 setStringValue 误判"已存储"跳过写入，
+        // 重启读到空串变开放网络。直写保证这次一定落盘。
+        return nvs_set_str(Setting::_handle, nvsKey, pw.c_str()) == ESP_OK;
     }
     static bool wifi_radio_save(const char* mode) {
 #ifdef WIFI_OR_BLUETOOTH
@@ -3592,6 +3849,7 @@ namespace WebUI {
         }
         // ---- 校验全过才保存；中途失败回滚已存项 ----
         String oldSsid = wifi_sta_ssid->get();
+        String oldPw   = wifi_sta_password->get();
         if (mode == "sta") {
             char buf[96];
             ssid.toCharArray(buf, sizeof(buf));
@@ -3606,13 +3864,52 @@ namespace WebUI {
                 return;
             }
         }
-        if (!wifi_radio_save(mode == "sta" ? "STA" : "AP")) {
-            _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
+        if (!wifi_radio_save(mode == "sta" ? "STA" : "AP") || !wifi_nvs_commit()) {
+            // 回滚 SSID/密码到保存前（密码清空已直写+commit，
+            // 只回滚 SSID 会留下半套配置）
+            if (mode == "sta") {
+                char buf[96];
+                oldSsid.toCharArray(buf, sizeof(buf));
+                wifi_sta_ssid->setStringValue(buf);
+                nvs_set_str(Setting::_handle, "Sta/Password", oldPw.c_str());
+                wifi_nvs_commit();
+            }
+            _webserver->send(500, "application/json", "{\"status\":\"WiFi 设置保存失败，已回滚\"}");
             return;
         }
-        if (!wifi_nvs_commit()) {
-            _webserver->send(500, "application/json", "{\"status\":\"WiFi 设置写入 Flash 失败\"}");
-            return;
+        // 回读校验（同热点设置）：NVS 里存的必须就是刚设的值，
+        // 设成默认值时键被 erase、回读无键按默认值算通过。
+        if (mode == "sta") {
+            bool   found  = false;
+            String stored = wifi_nvs_read_str("Sta/SSID", found);
+            if ((!found && ssid != wifi_sta_ssid->getDefaultString()) ||
+                (found && stored != ssid)) {
+                _webserver->send(500, "application/json",
+                                 "{\"status\":\"SSID 保存校验失败，请重试\"}");
+                return;
+            }
+            if (pwAct == 1 || pwAct == 2) {
+                String storedPw = wifi_nvs_read_str("Sta/Password", found);
+                if (!found || storedPw != (pwAct == 2 ? String("") : pw)) {
+                    _webserver->send(500, "application/json",
+                                     "{\"status\":\"密码保存校验失败，请重试\"}");
+                    return;
+                }
+            }
+        }
+        {
+            int8_t storedMode = -1;
+            bool   modeFound  = nvs_get_i8(Setting::_handle, "Radio/Mode", &storedMode) == ESP_OK;
+            int8_t wantMode   = mode == "sta" ? ESP_WIFI_STA : ESP_WIFI_AP;
+            // 设成默认模式时键被 erase，回读无键按默认算通过
+            String defMode       = wifi_radio_mode->getDefaultString();
+            bool   wantIsDefault = (mode == "sta" && defMode == "STA") ||
+                                   (mode == "ap" && defMode == "AP");
+            if ((modeFound && storedMode != wantMode) || (!modeFound && !wantIsDefault)) {
+                _webserver->send(500, "application/json",
+                                 "{\"status\":\"模式保存校验失败，请重试\"}");
+                return;
+            }
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json",
@@ -3624,7 +3921,12 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        wifi_nvs_commit();  // 兜底刷盘一切暂存的 Setting 写入再重启
+        if (!wifi_nvs_commit()) {
+            // 刷盘失败还重启等于把刚保存的设置丢掉且假报成功
+            _webserver->send(500, "application/json",
+                             "{\"status\":\"设置写入 Flash 失败，未重启\"}");
+            return;
+        }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", "{\"status\":\"restarting\"}");
         _webserver->client().flush();
@@ -3654,10 +3956,25 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
+        // 管理员密码尝试限速：固定 8 位数字、无限次尝试可在线
+        // 枚举。连续错 5 次锁定 60 秒（成功清零）。
+        static uint8_t  adminFailCount = 0;
+        static uint32_t adminLockUntil = 0;
+        if (adminLockUntil && (int32_t)(millis() - adminLockUntil) < 0) {
+            _webserver->send(429, "application/json",
+                             "{\"status\":\"尝试次数过多，请稍后再试\"}");
+            return;
+        }
         if (!admin_password_check(_webserver->arg("adminPassword"))) {
+            if (++adminFailCount >= 5) {
+                adminFailCount = 0;
+                adminLockUntil = millis() + 60000;
+            }
             _webserver->send(403, "application/json", "{\"status\":\"管理员密码错误\"}");
             return;
         }
+        adminFailCount = 0;
+        adminLockUntil = 0;
         // ---- 先全部校验，不落盘 ----
         String ssid = _webserver->arg("apSsid");
         ssid.trim();
@@ -3679,6 +3996,7 @@ namespace WebUI {
         // ---- 保存热点名/密码，并同时切 AP 模式（旧代码只存
         // 名称密码不切模式，重启后仍是 STA，热点不生效）----
         String oldSsid = wifi_ap_ssid->get();
+        String oldPw   = wifi_ap_password->get();
         char   buf[96];
         ssid.toCharArray(buf, sizeof(buf));
         if (wifi_ap_ssid->setStringValue(buf) != Error::Ok) {
@@ -3691,12 +4009,13 @@ namespace WebUI {
             _webserver->send(500, "application/json", "{\"status\":\"热点密码保存失败\"}");
             return;
         }
-        if (!wifi_radio_save("AP")) {
-            _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
-            return;
-        }
-        if (!wifi_nvs_commit()) {
-            _webserver->send(500, "application/json", "{\"status\":\"热点设置写入 Flash 失败\"}");
+        if (!wifi_radio_save("AP") || !wifi_nvs_commit()) {
+            // 回滚热点名/密码（密码清空已直写+commit，见 STA 同款）
+            oldSsid.toCharArray(buf, sizeof(buf));
+            wifi_ap_ssid->setStringValue(buf);
+            nvs_set_str(Setting::_handle, "AP/Password", oldPw.c_str());
+            wifi_nvs_commit();
+            _webserver->send(500, "application/json", "{\"status\":\"热点设置保存失败，已回滚\"}");
             return;
         }
         // 回读校验：NVS 里存的必须就是刚设的名字。设成默认
@@ -3754,6 +4073,25 @@ namespace WebUI {
             } break;
             case WStype_TEXT:
             case WStype_BIN:
+#    ifdef ENABLE_AUTHENTICATION
+                {
+                    // WS 通道没有 Cookie 可查，旧代码完全不鉴权：
+                    // guest 连上 WS 就能发 G-code/实时指令，绕过
+                    // HTTP 的登录校验。至少要求来源 IP 有未过期
+                    // 的已登录会话才转发。
+                    IPAddress   ip     = _socket_server->remoteIP(num);
+                    bool        authed = false;
+                    for (AuthenticationIP* cur = _head; cur; cur = cur->_next) {
+                        if (cur->ip == ip && (millis() - cur->last_time) <= 360000) {
+                            authed = true;
+                            break;
+                        }
+                    }
+                    if (!authed) {
+                        break;
+                    }
+                }
+#    endif
                 // 写字机：把浏览器发来的内容转发给 Grbl 内核。
                 // 原代码这里是空的，网页每 2 秒发的 "?" 状态查询
                 // 到不了内核，坐标/进度永远不更新。实时字符（? ! ~ 0x18）
@@ -3795,7 +4133,7 @@ namespace WebUI {
     String Web_Server::getContentType(String filename) {
         String file_name = filename;
         file_name.toLowerCase();
-        if (filename.endsWith(".htm")) {
+        if (file_name.endsWith(".htm")) {  // 大小写不敏感（旧代码用未转小写的 filename）
             return "text/html";
         } else if (file_name.endsWith(".html")) {
             return "text/html";
@@ -3853,7 +4191,7 @@ namespace WebUI {
 
     //add the information in the linked list if possible
     bool Web_Server::AddAuthIP(AuthenticationIP* item) {
-        if (_nb_ip > MAX_AUTH_IP) {
+        if (_nb_ip >= MAX_AUTH_IP) {  // 旧 > 实际放行 MAX+1 个
             return false;
         }
         item->_next = _head;
@@ -3869,21 +4207,12 @@ namespace WebUI {
         for (int i = 0; i < 17; i++) {
             sessionID[i] = '\0';
         }
-        //get time
-        uint32_t now = millis();
-        //get remote IP
-        IPAddress remoteIP = _webserver->client().remoteIP();
-        //generate SESSIONID
-        if (0 > sprintf(sessionID,
-                        "%02X%02X%02X%02X%02X%02X%02X%02X",
-                        remoteIP[0],
-                        remoteIP[1],
-                        remoteIP[2],
-                        remoteIP[3],
-                        (uint8_t)((now >> 0) & 0xff),
-                        (uint8_t)((now >> 8) & 0xff),
-                        (uint8_t)((now >> 16) & 0xff),
-                        (uint8_t)((now >> 24) & 0xff))) {
+        // 会话 ID 用硬件随机数：旧写法 IP+millis 拼接，局域网
+        // 内可预测（知道 IP 和大致登录时刻就能枚举），冒充
+        // admin 会话。esp_random 是真随机源。
+        uint32_t r1 = esp_random();
+        uint32_t r2 = esp_random();
+        if (0 > sprintf(sessionID, "%08X%08X", (unsigned)r1, (unsigned)r2)) {
             strcpy(sessionID, "NONE");
         }
         return sessionID;

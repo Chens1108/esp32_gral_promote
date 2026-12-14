@@ -69,10 +69,17 @@ namespace WebUI {
             if (WiFi.getMode() == WIFI_MODE_APSTA) {
                 result += "]\r\n[MSG:";
             }
-            result += "Mode=AP:SSDI=";
+            result += "Mode=AP:SSID=";
             wifi_config_t conf;
             esp_wifi_get_config(WIFI_IF_AP, &conf);
-            result += (const char*)conf.ap.ssid;
+            // ssid 是定长 33 字节数组，32 字节满长时不保证有
+            // 结尾 \0，按 ssid_len 有界构造，旧写法当 C 字符串
+            // 读会越界读到相邻字段。
+            char ssidBuf[33];
+            uint8_t ssidLen = conf.ap.ssid_len > 32 ? 32 : conf.ap.ssid_len;
+            memcpy(ssidBuf, conf.ap.ssid, ssidLen);
+            ssidBuf[ssidLen] = '\0';
+            result += ssidBuf;
             result += ":IP=";
             result += WiFi.softAPIP().toString();
             result += ":MAC=";
@@ -146,7 +153,13 @@ namespace WebUI {
             return true;
         }
         for (int i = 0; i < strlen(ssid); i++) {
-            if (!isPrintable(ssid[i])) {
+            uint8_t c = (uint8_t)ssid[i];
+            // SSID 是字节串（最长 32 字节），中文路由器/热点名
+            // 是 UTF-8 多字节。旧 isPrintable 对 >=0x80 全拒，
+            // 中文 SSID 根本存不进去。只拒控制字符和 DEL，
+            // >=0x80 的 UTF-8 字节放行（长度由 StringSetting
+            // 按字节数校验，32 字节上限与 802.11 一致）。
+            if (c < 0x20 || c == 0x7f) {
                 return false;
             }
         }
@@ -241,8 +254,21 @@ namespace WebUI {
         String      msg, msg_out;
         uint8_t     count  = 0;
         uint8_t     dot    = 0;
+        uint8_t     failStreak = 0;
         wl_status_t status = WiFi.status();
         while (status != WL_CONNECTED && count < 40) {
+            // 明确失败（找不到 SSID/连接被拒）连续约 5 秒就放弃
+            // 回 AP 兜底：旧代码不管什么状态都等满 40*500ms=20s，
+            // 路由器改名/密码错误时每次开机热点晚 20 秒才出现，
+            // 用户以为机器死了。刚开机路由器未就绪时 5 秒也足够
+            // 让它广播，之后回 AP 仍可改配置再重启重试。
+            if (status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED) {
+                if (++failStreak >= 10) {
+                    break;
+                }
+            } else {
+                failStreak = 0;
+            }
             switch (status) {
                 case WL_NO_SSID_AVAIL:
                     msg = "No SSID";
@@ -303,7 +329,15 @@ namespace WebUI {
         //if not DHCP
         if (IP_mode != DHCP_MODE) {
             IPAddress ip(IP), mask(MK), gateway(GW);
-            WiFi.config(ip, gateway, mask);
+            if ((uint32_t)ip == 0 || (uint32_t)mask == 0) {
+                // 静态 IP 没填（0.0.0.0）时 WiFi.config 会把接口
+                // 配成不可用且不报错，表现为连上路由器却没 IP。
+                // 回落 DHCP 至少能拿到地址。
+                grbl_send(CLIENT_ALL, "[MSG:STA static IP invalid, using DHCP]\r\n");
+                WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+            } else {
+                WiFi.config(ip, gateway, mask);
+            }
         }
         if (WiFi.begin(SSID.c_str(), (password.length() > 0) ? password.c_str() : NULL)) {
             grbl_send(CLIENT_ALL, "\n[MSG:Client Started]\r\n");
@@ -347,10 +381,24 @@ namespace WebUI {
 
         int32_t   IP = wifi_ap_ip->get();
         IPAddress ip(IP);
+        if ((uint32_t)ip == 0) {
+            ip.fromString(DEFAULT_AP_IP);  // 0.0.0.0 配 AP 会让热点无地址
+        }
         IPAddress mask;
         mask.fromString(DEFAULT_AP_MK);
         //Set static IP
-        WiFi.softAPConfig(ip, ip, mask);
+        if (!WiFi.softAPConfig(ip, ip, mask)) {
+            grbl_send(CLIENT_ALL, "[MSG:AP IP config failed, using default]\r\n");
+            ip.fromString(DEFAULT_AP_IP);
+            WiFi.softAPConfig(ip, ip, mask);
+        }
+        if (password.length() > 0 && password.length() < 8) {
+            // WPA 密码至少 8 位，1-7 位 softAP 直接失败、热点
+            // 起不来且无兜底（旧数据/直写 NVS 可能造成）。降级
+            // 为开放热点保证能连上改配置，并明确打日志。
+            grbl_send(CLIENT_ALL, "[MSG:AP password too short, starting open AP]\r\n");
+            password = "";
+        }
         //Start AP
         if (WiFi.softAP(SSID.c_str(), (password.length() > 0) ? password.c_str() : NULL, channel)) {
             grbl_sendf(CLIENT_ALL, "\n[MSG:Local access point %s started, %s]\r\n", SSID.c_str(), WiFi.softAPIP().toString().c_str());
@@ -420,15 +468,13 @@ namespace WebUI {
      * Reset ESP
      */
     void WiFiConfig::reset_settings() {
-        bool error = false;
+        // 只重置带描述的 Web 设置（WiFi/HTTP/主机名等），不动
+        // 机器运动参数。setDefault 现在内部 commit 落盘
+        // （见 Settings.cpp），重启后不会恢复旧值。
         for (Setting* s = Setting::List; s; s = s->next()) {
             if (s->getDescription()) {
                 s->setDefault();
             }
-        }
-        // TODO commit the changes and check that for errors
-        if (error) {
-            grbl_send(CLIENT_ALL, "[MSG:WiFi reset error]\r\n");
         }
         grbl_send(CLIENT_ALL, "[MSG:WiFi reset done]\r\n");
     }

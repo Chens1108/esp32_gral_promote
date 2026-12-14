@@ -45,19 +45,68 @@ static char                comment[LINE_BUFFER_SIZE];  // Line to be executed. Z
   return true;
 }*/
 
-void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
-    //char temp_filename[128]; // to help filter by extension	TODO: 128 needs a definition based on something
+// 路径校验：反斜杠/控制字符/独立的 ".." 或 "." 段一律拒绝。
+// VFS 层是 mountpoint+path 直接拼接（/sd + /../x），FatFs 虽然
+// 把根目录的 .. 当根目录，但不依赖这一层行为做安全边界。
+static bool sd_path_bad(const char* path) {
+    if (!path || !path[0]) {
+        return true;
+    }
+    const char* seg = path;
+    for (const char* p = path;; p++) {
+        uint8_t c = (uint8_t)*p;
+        if (c && (c < 0x20 || c == 0x7f || c == '\\')) {
+            return true;
+        }
+        if (c == '/' || c == '\0') {
+            size_t len = (size_t)(p - seg);
+            if ((len == 1 && seg[0] == '.') || (len == 2 && seg[0] == '.' && seg[1] == '.')) {
+                return true;
+            }
+            if (c == '\0') {
+                return false;
+            }
+            seg = p + 1;
+        }
+    }
+}
+
+// 离线书写逐行读的 4KB 缓冲：旧实现 myFile.read() 逐字节读，
+// 每字节一次 VFS/fread 调用，一行 G-code 几十次系统调用；
+// 现在一次 fread 4KB（8 个扇区）供几百行用。只在主任务
+// （Protocol/WebSettings 的 readFileLine）使用，无并发。
+static uint8_t sd_line_buf[4096];
+static size_t  sd_line_pos   = 0;  // 缓冲内下一个未读字节
+static size_t  sd_line_len   = 0;  // 缓冲内有效字节数
+static bool    sd_line_eof   = false;
+static bool    sd_line_error = false;
+static void    sd_line_reset() {
+    sd_line_pos   = 0;
+    sd_line_len   = 0;
+    sd_line_eof   = false;
+    sd_line_error = false;
+}
+
+static void listDirBudget(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client, int& budget) {
     File root = fs.open(dirname);
     if (!root) {
         report_status_message(Error::FsFailedOpenDir, client);
         return;
     }
     if (!root.isDirectory()) {
+        root.close();
         report_status_message(Error::FsDirNotFound, client);
         return;
     }
     File file = root.openNextFile();
     while (file) {
+        if (budget-- <= 0) {
+            // 条目总数上限：卡上文件极多时不无限刷屏/占主任务，
+            // 明确报截断而不是看起来像列完了。
+            file.close();
+            grbl_sendf(CLIENT_ALL, "[MSG:SD list truncated]\r\n");
+            break;
+        }
         if (file.isDirectory()) {
             if (levels) {
                 // 先关掉 entry 再递归：max_files 有限，每层多占一个
@@ -65,13 +114,35 @@ void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
                 // close 后 file.name() 指向的内存就没了。
                 String subdir = file.name();
                 file.close();
-                listDir(fs, subdir.c_str(), levels - 1, client);
+                if (!sd_path_bad(subdir.c_str())) {
+                    listDirBudget(fs, subdir.c_str(), levels - 1, client, budget);
+                }
+            } else {
+                file.close();
             }
         } else {
-            grbl_sendf(CLIENT_ALL, "[FILE:%s|SIZE:%d]\r\n", file.name(), file.size());
+            // size() 是 size_t，旧 %d 在 >2GB 文件上是未定义行为
+            grbl_sendf(CLIENT_ALL, "[FILE:%s|SIZE:%lu]\r\n", file.name(),
+                       (unsigned long)file.size());
+            file.close();
         }
         file = root.openNextFile();
     }
+    root.close();
+}
+
+void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
+    if (sd_path_bad(dirname)) {
+        report_status_message(Error::FsFailedOpenDir, client);
+        return;
+    }
+    // 每层递归占 1 个目录句柄，max_files=8；调用方传 10 层时
+    // 深层 open 必然失败，钳到 6 层留余量给其他句柄。
+    if (levels > 6) {
+        levels = 6;
+    }
+    int budget = 1024;
+    listDirBudget(fs, dirname, levels, client, budget);
 }
 
 boolean openFile(fs::FS& fs, const char* path) {
@@ -80,7 +151,7 @@ boolean openFile(fs::FS& fs, const char* path) {
     if (!sd_try_claim(SDState::BusyPrinting)) {
         return false;
     }
-    if (!path || !path[0]) {
+    if (sd_path_bad(path)) {
         set_sd_state(SDState::Idle);
         return false;
     }
@@ -97,6 +168,7 @@ boolean openFile(fs::FS& fs, const char* path) {
     }
     SD_ready_next          = false;  // this will get set to true when Grbl issues "ok" message
     sd_current_line_number = 0;
+    sd_line_reset();
     return true;
 }
 
@@ -106,6 +178,7 @@ boolean closeFile() {
     }
     SD_ready_next          = false;
     sd_current_line_number = 0;
+    sd_line_reset();
     myFile.close();  // 状态还是 BusyPrinting 时关，别人抢不进来
     set_sd_state(SDState::Idle);
     // 不卸载：保持挂载，下次访问免重挂（见 SDCard.h end() 说明）。
@@ -121,27 +194,60 @@ boolean closeFile() {
   return true if a line is
 */
 boolean readFileLine(char* line, int maxlen) {
-    if (!myFile) {
+    if (!myFile || maxlen < 2) {
         report_status_message(Error::FsFailedRead, SD_client);
         return false;
     }
+    if (sd_line_error) {
+        return false;  // 已报错停机，不重复刷错误
+    }
     sd_current_line_number += 1;
     int len = 0;
-    while (myFile.available()) {
+    while (true) {
+        if (sd_line_pos >= sd_line_len) {
+            if (sd_line_eof) {
+                break;
+            }
+            // 按剩余大小读，区分真 EOF 与读错误：旧逐字节版
+            // read() 出错返回 -1 被当成 0xFF 字符塞进 G-code，
+            // 直到行长上限才停。现在剩余 >0 却读到 <=0 即报错。
+            size_t pos  = myFile.position();
+            size_t size = myFile.size();
+            if (pos >= size) {
+                sd_line_eof = true;
+                break;
+            }
+            size_t want = size - pos;
+            if (want > sizeof(sd_line_buf)) {
+                want = sizeof(sd_line_buf);
+            }
+            int v = myFile.read(sd_line_buf, want);
+            if (v <= 0) {
+                sd_line_error = true;
+                line[len]     = '\0';
+                report_status_message(Error::FsFailedRead, SD_client);
+                return false;
+            }
+            sd_line_pos = 0;
+            sd_line_len = (size_t)v;
+        }
+        char c = (char)sd_line_buf[sd_line_pos++];
+        if (c == '\n') {
+            line[len] = '\0';
+            return true;  // 空行也返回 true（len=0），与旧语义一致
+        }
         if (len >= maxlen - 1) {
             // 超长行：明确报错停机，不能当 EOF 静默截断任务；
             // 预留 1 字节给结尾 \0 防越界写
+            sd_line_error = true;
+            line[len]     = '\0';
             report_status_message(Error::FsFailedRead, SD_client);
             return false;
-        }
-        char c = myFile.read();
-        if (c == '\n') {
-            break;
         }
         line[len++] = c;
     }
     line[len] = '\0';
-    return len || myFile.available();
+    return len > 0;  // 最后一行无换行符时返回该行，下次返回 false
 }
 
 // return a percentage complete 50.5 = 50.5%
@@ -149,7 +255,12 @@ float sd_report_perc_complete() {
     if (!myFile || myFile.size() == 0) {
         return 0.0;  // 空文件除零保护
     }
-    return (float)myFile.position() / (float)myFile.size() * 100.0f;
+    // position() 是预读到的位置，减去缓冲里还没消费的字节
+    size_t buffered = sd_line_len - sd_line_pos;
+    size_t pos      = myFile.position();
+    pos             = pos > buffered ? pos - buffered : 0;
+    float perc      = (float)pos / (float)myFile.size() * 100.0f;
+    return perc > 100.0f ? 100.0f : perc;
 }
 
 uint32_t sd_get_current_line_number() {
@@ -193,7 +304,8 @@ static uint32_t sd_mounted_freq_khz   = 0;
 // 最近一次探活/挂载成功时刻。get_sd_state 每次被调用都打开
 // 根目录探活的话，网页连发几个接口就要重复读目录；1.5 秒内
 // 刚确认过活着就跳过探活（拔卡最多晚 1.5 秒发现，可接受）。
-static uint32_t sd_last_ok_ms = 0;
+static uint32_t sd_last_ok_ms    = 0;
+static bool     sd_last_ok_valid = false;  // millis()==0/回绕时不能拿 0 当哨兵
 // 容量缓存：f_getfree 在 FSINFO 失效时要扫整张 FAT（老卡可达
 // 上百 KB、1MHz 下秒级），而 totalBytes/usedBytes 旧代码各扫
 // 一遍。合并成一次计算并缓存 3 秒，上传释放占用时失效。
@@ -216,19 +328,22 @@ static void sd_prepare_pins() {
     const gpio_num_t cs   = (gpio_num_t)GRBL_SPI_SS;
     // 先断开 GPIO 矩阵（上次挂载/卸载后引脚可能还连着 SPI
     // 外设，不 reset 的话 gpio_set_level 驱动不到焊盘）。
+    // CS 先配成输出高电平再动其他脚：reset 后引脚是输入浮空，
+    // 先 reset 全部再逐个配的话，CS 浮空期间卡可能被误选，
+    // 后面的 dummy clocks 就打进半截事务里。
+    gpio_reset_pin(cs);
+    gpio_set_direction(cs, GPIO_MODE_OUTPUT);
+    gpio_set_pull_mode(cs, GPIO_PULLUP_ONLY);
+    gpio_set_level(cs, 1);  // 不选中
     gpio_reset_pin(miso);
     gpio_reset_pin(mosi);
     gpio_reset_pin(sck);
-    gpio_reset_pin(cs);
     gpio_set_direction(miso, GPIO_MODE_INPUT);
     gpio_set_pull_mode(miso, GPIO_PULLUP_ONLY);
     gpio_set_direction(mosi, GPIO_MODE_OUTPUT);
     gpio_set_pull_mode(mosi, GPIO_PULLUP_ONLY);
     gpio_set_direction(sck, GPIO_MODE_OUTPUT);
     gpio_set_pull_mode(sck, GPIO_PULLDOWN_ONLY);  // SPI mode0 时钟空闲低
-    gpio_set_direction(cs, GPIO_MODE_OUTPUT);
-    gpio_set_pull_mode(cs, GPIO_PULLUP_ONLY);
-    gpio_set_level(cs, 1);    // 不选中
     gpio_set_level(mosi, 1);  // 规范要求 dummy clocks 期间 MOSI 高
     gpio_set_level(sck, 0);
     // 96 个 dummy clocks（约 250kHz），覆盖规范的 >=74 个。
@@ -315,8 +430,10 @@ static bool sd_verify_mounted() {
         return true;  // 根目录没有文件可读，目录两遍一致即通过
     }
     // 同一文件读两遍比对：单遍读成功不代表数据没错位。
-    static uint8_t bufA[512];
-    static uint8_t bufB[512];
+    // 4KB 两遍比对（8 个扇区）：512B 只验一个扇区，信号问题
+    // 常在多扇区连续传输才暴露，字体分片就是这种读法。
+    static uint8_t bufA[4096];
+    static uint8_t bufB[4096];
     size_t         want = firstSize > sizeof(bufA) ? sizeof(bufA) : firstSize;
     for (int pass = 0; pass < 2; pass++) {
         File f = SD.open(firstFile, FILE_READ);
@@ -358,6 +475,10 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot         = HSPI_HOST;
     host.max_freq_khz = (int)freq_khz;
+    // 单命令超时：默认 0 走驱动默认值（约 1s）。老卡写扇区
+    // 擦除忙等待可超 1s，超时会让上传/写文件偶发失败；给 2s。
+    // 无卡时 CMD0 是无应答不是忙等待，不会因此拖慢挂载阶梯。
+    host.command_timeout_ms = 2000;
 
     sdspi_slot_config_t slot = SDSPI_SLOT_CONFIG_DEFAULT();
     slot.gpio_miso           = (gpio_num_t)GRBL_SPI_MISO;
@@ -371,8 +492,8 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
     esp_vfs_fat_mount_config_t mount_config = {};
     mount_config.format_if_mount_failed     = false;  // 绝不格式化用户的卡
     // 同时打开的文件数上限。目录遍历每层占 1 个句柄、deleteRecursive
-    // 类似，5 个只够两三层深；8 个每份 FIL 约几百字节，堆上可接受。
-    mount_config.max_files                  = 8;
+    // 类似，5 个只够两三层深；12 个每份 FIL 约几百字节，堆上可接受。
+    mount_config.max_files                  = 12;  // deleteRecursive 深目录每层占 1 个
     // 只在 format_if_mount_failed 时才用得上，这里不格式化，无影响；
     // 128/256MB 老卡的 FAT12/16 由 f_mount 直接识别，不靠这个参数。
     mount_config.allocation_unit_size       = 0;
@@ -407,6 +528,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
     sd_mounted_freq_khz   = freq_khz;
     sd_last_good_freq_khz = freq_khz;
     sd_last_ok_ms         = millis();
+    sd_last_ok_valid      = true;
     sd_space_valid        = false;
     sd_mount_fail_valid   = false;
     sd_mount_error[0]     = '\0';
@@ -437,6 +559,7 @@ void SdMmcFS::end(bool force) {
     sd_mounted          = false;
     sd_mounted_freq_khz = 0;
     sd_last_ok_ms       = 0;
+    sd_last_ok_valid    = false;
     sd_space_valid      = false;
     sd_mounting         = false;
     sd_prepare_pins();  // CS 拉高+上拉，插回的卡从干净状态开始
@@ -509,12 +632,28 @@ SDState get_sd_state(bool refresh) {
         return sd_state;
     }
     if (SDCARD_DET_PIN != UNDEFINED_PIN) {
-        if (digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL && !sd_mounting) {
+        if (digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL) {
+            // 原子确认仍是 Idle/NotPresent 再置 NotPresent：旧写法
+            // 裸查裸改，查完到改之间另一任务 claim 成功（开始
+            // 书写/上传），这里会把 Busy 踩成 NotPresent 且试图
+            // 卸载正在用的卡。置 NotPresent 后 claim 必然失败，
+            // end(true) 再在锁内复核状态后才真卸载。
+            portENTER_CRITICAL(&sd_mux);
+            if (sd_state != SDState::Idle && sd_state != SDState::NotPresent) {
+                SDState cur = sd_state;
+                portEXIT_CRITICAL(&sd_mux);
+                return cur;
+            }
+            if (sd_mounting) {
+                portEXIT_CRITICAL(&sd_mux);
+                return SDState::BusyParsing;
+            }
+            sd_state = SDState::NotPresent;
+            portEXIT_CRITICAL(&sd_mux);
             if (SD.isMounted()) {
                 SD.end(true);  // 卡已拔：卸掉旧挂载，插回后才能真重挂
             }
-            sd_state = SDState::NotPresent;
-            return sd_state;
+            return SDState::NotPresent;
         }
     }
     if (!refresh) {
@@ -534,7 +673,7 @@ SDState get_sd_state(bool refresh) {
     // 不重复读根目录。
     portENTER_CRITICAL(&sd_mux);
     if (sd_state == SDState::Idle && sd_mounted && !sd_mounting &&
-        sd_last_ok_ms != 0 && (uint32_t)(millis() - sd_last_ok_ms) < 1500) {
+        sd_last_ok_valid && (uint32_t)(millis() - sd_last_ok_ms) < 1500) {
         portEXIT_CRITICAL(&sd_mux);
         return SDState::Idle;
     }
@@ -547,7 +686,8 @@ SDState get_sd_state(bool refresh) {
             root.close();
         }
         if (alive) {
-            sd_last_ok_ms = millis();
+            sd_last_ok_ms    = millis();
+            sd_last_ok_valid = true;
             sd_state      = SDState::Idle;
             return SDState::Idle;  // 已挂载且活着，绝不卸载重挂
         }
@@ -587,13 +727,19 @@ SDState get_sd_state(bool refresh) {
     // 连试 3 次间隔 100ms：初始化时序不对时 3 次全灭、频率
     // 不对时也全灭，且 1MHz 让字体扫描慢到分钟级。
     const uint32_t maxKhz = GRBL_SPI_FREQ / 1000;
-    uint32_t       plan[4];
+    // plan[0] 上次成功频率先行（或最高频）；plan[1] 最高频
+    // （上次降频成功可能是旧卡，换卡后给升速机会；plan[0]
+    // 本就是最高频时即同频重试，初始化偶发失败常第二次过）；
+    // 之后 2MHz/1MHz/400kHz 逐档降。旧阶梯 4MHz 直接跳 1MHz，
+    // 信号在 4MHz 不稳、2MHz 本可稳跑的板被压到 1/4 速度。
+    uint32_t plan[5];
     plan[0] = sd_last_good_freq_khz ? sd_last_good_freq_khz : maxKhz;
     plan[1] = maxKhz;
-    plan[2] = maxKhz < 1000 ? maxKhz : 1000;
-    plan[3] = 400;
-    const uint32_t backoffMs[4] = { 0, 150, 300, 600 };
-    for (int attempt = 0; attempt < 4; attempt++) {
+    plan[2] = maxKhz < 2000 ? maxKhz : 2000;
+    plan[3] = maxKhz < 1000 ? maxKhz : 1000;
+    plan[4] = 400;
+    const uint32_t backoffMs[5] = { 0, 100, 200, 300, 500 };
+    for (int attempt = 0; attempt < 5; attempt++) {
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);
         }
@@ -615,19 +761,28 @@ SDState get_sd_state(bool refresh) {
 }
 
 SDState set_sd_state(SDState state) {
+    // 状态赋值与 sd_try_claim 共用同一把锁：旧写法裸赋值，
+    // 与另一核的 claim 查-改交错时可能把刚 claim 的 Busy
+    // 踩回 Idle，两边同时碰卡。
+    portENTER_CRITICAL(&sd_mux);
+    SDState prev = sd_state;
+    portEXIT_CRITICAL(&sd_mux);
     if (state == SDState::Idle) {
         // 刚完成一次 SD 操作且卡还活着：刷新探活时刻，紧接着
         // 的状态查询不用再打开根目录探活。上传后容量变了，
         // 让容量缓存失效，下次列表重新算 used。
         if (sd_mounted) {
-            sd_last_ok_ms = millis();
+            sd_last_ok_ms    = millis();
+            sd_last_ok_valid = true;
         }
-        if (sd_state == SDState::BusyUploading) {
+        if (prev == SDState::BusyUploading) {
             sd_space_valid = false;
         }
     }
+    portENTER_CRITICAL(&sd_mux);
     sd_state = state;
-    return sd_state;
+    portEXIT_CRITICAL(&sd_mux);
+    return state;
 }
 
 // 开机后台挂载任务：等电源/user_outputs 稳定后挂一次。
@@ -646,9 +801,14 @@ void sd_start_boot_mount() {
     if (started) {
         return;
     }
-    started = true;
     sd_prepare_pins();  // 立刻 CS 拉高+上拉，防开机期间误选卡
-    xTaskCreatePinnedToCore(sd_boot_mount_task, "sd_mount", 8192, NULL, 1, NULL, 0);
+    // 创建失败（堆不足）不能把 started 置死，否则永远没有
+    // 后台挂载且无任何日志；失败时下次调用还能重试。
+    if (xTaskCreatePinnedToCore(sd_boot_mount_task, "sd_mount", 8192, NULL, 1, NULL, 0) == pdPASS) {
+        started = true;
+    } else {
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD boot mount task create failed");
+    }
 }
 
 void sd_get_current_filename(char* name) {
