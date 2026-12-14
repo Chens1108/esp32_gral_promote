@@ -1282,10 +1282,9 @@
             </div>
             <div class="pen-row">
               <button type="button" class="btn" id="btnWifiRefresh">刷新状态</button>
-              <button type="button" class="btn" id="btnWifiSave">保存</button>
-              <button type="button" class="btn primary" id="btnWifiApply">重启应用</button>
+              <button type="button" class="btn" id="btnWifiSave">保存路由器设置</button>
             </div>
-            <div class="hint" id="wifiHint">连不上路由器会自动回到热点 GRBL_ESP（192.168.0.1）。</div>
+            <div class="hint" id="wifiHint">保存后点下方「重启应用」生效；连不上路由器会自动回到热点（192.168.0.1）。</div>
           </div>
         </section>
         <!-- 热点设置：机器自己发 AP 时的名称/密码，须管理员密码 -->
@@ -1304,9 +1303,19 @@
               <input type="password" id="apAdmin" maxlength="63" autocomplete="current-password" placeholder="管理员密码" />
             </div>
             <div class="pen-row">
-              <button type="button" class="btn primary" id="btnApSave">保存热点设置</button>
+              <button type="button" class="btn" id="btnApSave">保存热点设置</button>
             </div>
-            <div class="hint" id="apHint">保存后点上方「重启应用」，新热点名称/密码生效。</div>
+            <div class="hint" id="apHint">保存后点下方「重启应用」，新热点名称/密码生效。</div>
+          </div>
+        </section>
+        <!-- 统一重启：路由器/热点两边保存后都点这一个生效 -->
+        <section class="section" aria-labelledby="h-wifi-apply">
+          <h2 id="h-wifi-apply">重启应用</h2>
+          <div class="stack">
+            <div class="pen-row">
+              <button type="button" class="btn primary" id="btnWifiApply">重启应用</button>
+            </div>
+            <div class="hint" id="wifiApplyHint">路由器和热点设置保存后，点这里统一重启生效。</div>
           </div>
         </section>
       </aside>
@@ -1316,7 +1325,7 @@
           连路由器：机器加入家里 WiFi，手机/电脑连同一 WiFi 后用局域网 IP 打开网页，不用切热点。<br/>
           热点：机器自己发热点（默认 GRBL_ESP），连接后打开 192.168.0.1。<br/>
           热点名称/密码在左侧「热点设置」改，须输入管理员密码。<br/>
-          保存后点「重启应用」生效；连不上路由器会自动回到热点，不会失联。
+          路由器/热点任一边保存后，点左侧下方统一的「重启应用」生效；连不上路由器会自动回到热点，不会失联。
         </div>
       </aside>
     </div>
@@ -1589,8 +1598,9 @@
         },
         // 开始书写：先上传 writing.gcode 到 SD 卡，再发 Grbl_ESP32
         // 的 SD 运行指令 $SD/Run=/writing.gcode 启动。任一步失败都
-        // 明确报错并返回 { ok:false, stage }，调用方据此走本地
-        // 下载兜底（手动拷入 SD 卡）。
+        // 明确报错并返回 { ok:false, stage }，调用方据此弹窗问
+        // 是否改直连（upload/verify 阶段机器未开始）；开始书写
+        // 不自动下载到电脑，保存文件只走下载按钮。
         async sendJob(gcode) {
           // 脱机书写流程：生成 G-code → 上传到 SD 卡 → 校验大小
           // → $SD/Run 启动，机器从 SD 卡读文件执行。启动后关
@@ -2081,6 +2091,15 @@
         _wsConnectedOnce: false,
         _statusTimer: null,
         _statusWarned: false,
+        // 连接日志降噪：_wsDown 表示正处于一次「断开」事件中，
+        // 同一事件内无论重连失败多少次都不再记日志；恢复时只记
+        // 一条「已重连」。旧逻辑 _wsConnectedOnce 一旦为真永不复位，
+        // 每次重连失败/闪断都刷一条「断开，10 秒后重连」+ 一条
+        // 「已连接」，固件重启或 WiFi 抖动时日志刷屏。
+        _wsDown: false,
+        _wsReconnectTimer: null,
+        _wsReconnectDelay: 2000,  // 退避：2→5→10→20→30 秒封顶
+        _wsLastMsgAt: 0,          // 最近收到 WS 消息时刻（半开连接探活）
         _lastState: null,     // 最近状态报告的状态词（Idle/Run/Hold…）
         _lastStateAt: 0,      // 最近状态报告时刻（判报告是否停更）
         _wsLineBuf: "",       // WS 分片缓冲：ok/error 可能被拆到两条消息
@@ -2098,26 +2117,53 @@
             }
             return;
           }
+          // 已有连接/正在连接/已排重连时不重复发起，免得两条
+          // WS 互相踢（ESP3D 客户端数有限）造成闪断循环
+          if (this._ws && (this._ws.readyState === WebSocket.OPEN
+              || this._ws.readyState === WebSocket.CONNECTING)) return;
+          clearTimeout(this._wsReconnectTimer);
+          this._wsReconnectTimer = null;
           let ws;
           try {
             ws = new WebSocket("ws://" + location.hostname + ":"
               + (location.port ? Number(location.port) + 1 : 81));
           } catch (err) {
-            this._statusUnavailable();
+            this._wsScheduleReconnect();
             return;
           }
           this._ws = ws;
           ws.onopen = () => {
+            if (this._ws !== ws) return;  // 已被新连接取代的旧 socket
+            const wasDown = this._wsDown;
             this._wsConnectedOnce = true;
-            log("ok", "固件已连接");
+            this._wsDown = false;
+            this._wsReconnectDelay = 2000;
+            this._wsLastMsgAt = Date.now();
+            // 只在状态变化时记：首次连上 / 断开后恢复各一条
+            log("ok", wasDown ? "固件已重连" : "固件已连接");
             const query = () => {
-              if (!document.hidden && ws.readyState === WebSocket.OPEN) ws.send("?");
+              if (this._ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+              if (document.hidden) {
+                // 后台不发查询也不判超时，回前台重新计时
+                this._wsLastMsgAt = Date.now();
+                return;
+              }
+              // 半开连接（WiFi 掉线但 TCP 未断）：30 秒无任何
+              // 消息就主动关掉走重连，别一直显示旧状态（阈值放
+              // 宽，避免大文件上传占住固件 Web 任务时误判断线）
+              if (Date.now() - this._wsLastMsgAt > 30000) {
+                try { ws.close(); } catch (e) { /* 忽略 */ }
+                return;
+              }
+              try { ws.send("?"); } catch (e) { /* onclose 统一处理 */ }
             };
             query();
             clearInterval(this._statusTimer);
             this._statusTimer = setInterval(query, 2000);
           };
           ws.onmessage = (e) => {
+            if (this._ws !== ws) return;
+            this._wsLastMsgAt = Date.now();
             if (typeof e.data === "string") {
               this._handleStatusData(e.data);
             } else if (e.data && e.data.text) {
@@ -2126,9 +2172,10 @@
           };
           ws.onerror = () => { /* 由 onclose 统一处理，避免重复提示 */ };
           ws.onclose = () => {
+            if (this._ws !== ws) return;  // 旧 socket 的关闭不影响新连接
             clearInterval(this._statusTimer);
             this._statusTimer = null;
-            if (this._ws === ws) this._ws = null;
+            this._ws = null;
             this._lastState = null;
             this._wsLineBuf = "";
             // 直连书写中通道断开：立刻中断等待，不要等满
@@ -2136,23 +2183,29 @@
             if (this._streamActive && this._streamWaiter) {
               this._streamWaiter("ws-closed");
             }
-            if (this._wsConnectedOnce) {
-              // 曾经连上又断开（固件重启/掉线）：提示一次并自动重连；
-              // 从未连上（演示环境）不重试、不刷屏
-              setMachineStatus("未连接固件");
-              log("warn", "固件连接断开，10 秒后重连");
-              setTimeout(() => this.connectStatus(), 10000);
-            } else {
-              this._statusUnavailable();
-            }
+            this._wsScheduleReconnect();
           };
         },
-        _statusUnavailable() {
+        // 断开/连不上统一走这里：一次断开事件只提示一条，
+        // 之后静默退避重连（2→5→10→20→30 秒封顶），恢复时
+        // onopen 记一条「已重连」。从未连上也重试（固件后开机
+        // 能自动连上），同样只提示一次、不刷屏。
+        _wsScheduleReconnect() {
           setMachineStatus("未连接固件");
-          if (!this._statusWarned) {
-            this._statusWarned = true;
-            log("warn", "未连接固件");
+          if (!this._wsDown) {
+            this._wsDown = true;
+            log("warn", this._wsConnectedOnce
+              ? "固件连接断开，自动重连中"
+              : "未连接固件，自动重连中");
           }
+          if (this._wsReconnectTimer) return;
+          const delay = this._wsReconnectDelay;
+          this._wsReconnectDelay = Math.min(delay * 2, 30000);
+          if (delay === 2000) this._wsReconnectDelay = 5000;
+          this._wsReconnectTimer = setTimeout(() => {
+            this._wsReconnectTimer = null;
+            this.connectStatus();
+          }, delay);
         },
         _handleStatusData(text) {
           // 一条消息可能含多条状态报告，也可能把一行拆到两条
@@ -7610,6 +7663,80 @@
       $("btnGenerateAll").addEventListener("click", () => {
         generateGcode({ scope: "all" });
       });
+      // 页内确认弹窗（不用 window.confirm：iframe/部分浏览器会
+      // 静默拦截原生弹窗直接返回 false，看起来像「不弹窗」）。
+      // 返回 Promise<boolean>，Esc/点遮罩/取消 = false。
+      function confirmInPage(message, okText) {
+        return new Promise((resolve) => {
+          const overlay = document.createElement("div");
+          overlay.style.cssText = "position:fixed;inset:0;z-index:9999;"
+            + "background:rgba(0,0,0,.45);display:flex;align-items:center;"
+            + "justify-content:center;padding:20px";
+          const box = document.createElement("div");
+          box.setAttribute("role", "alertdialog");
+          box.setAttribute("aria-modal", "true");
+          box.style.cssText = "background:var(--panel);color:var(--ink);"
+            + "border-radius:14px;padding:20px;max-width:360px;width:100%;"
+            + "box-shadow:var(--shadow);font-size:15px;line-height:1.55";
+          const text = document.createElement("div");
+          text.style.whiteSpace = "pre-line";
+          text.textContent = message;
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex;gap:10px;margin-top:18px";
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn";
+          cancelBtn.style.flex = "1";
+          cancelBtn.textContent = "取消";
+          const okBtn = document.createElement("button");
+          okBtn.type = "button";
+          okBtn.className = "btn primary";
+          okBtn.style.flex = "1";
+          okBtn.textContent = okText || "确定";
+          const done = (v) => {
+            document.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+            resolve(v);
+          };
+          const onKey = (e) => {
+            if (e.key === "Escape") { e.preventDefault(); done(false); }
+            else if (e.key === "Enter") { e.preventDefault(); done(true); }
+          };
+          cancelBtn.addEventListener("click", () => done(false));
+          okBtn.addEventListener("click", () => done(true));
+          overlay.addEventListener("click", (e) => {
+            if (e.target === overlay) done(false);
+          });
+          document.addEventListener("keydown", onKey, true);
+          row.appendChild(cancelBtn);
+          row.appendChild(okBtn);
+          box.appendChild(text);
+          box.appendChild(row);
+          overlay.appendChild(box);
+          document.body.appendChild(overlay);
+          okBtn.focus();
+        });
+      }
+      // SD 状态三态+未知：只有明确 mounted 且不 busy 才算可脱机。
+      // 旧逻辑只认 checkFontLibrary 的 mounted===false 才弹窗，
+      // 检测请求失败/超时/无 mounted 字段时 sdMounted 停在 null，
+      // 被当成「有卡」直接上传，上传失败又自动下载到电脑——
+      // 未插卡不弹窗+误下载就是这么来的。现在未知/忙/无卡一律
+      // 先弹窗问直连；字体接口无响应时再用 /sd/list 复核一次。
+      async function probeSdState() {
+        const info = await checkFontLibrary(true).catch(() => null);
+        if (info && typeof info.mounted === "boolean") {
+          if (!info.mounted) return "absent";
+          return info.busy ? "busy" : "ready";
+        }
+        const list = await Backend.listFiles("sd").catch(() => null);
+        const data = list && list.ok ? list.data : null;
+        if (data && typeof data.mounted === "boolean") {
+          if (!data.mounted) return "absent";
+          return data.busy ? "busy" : "ready";
+        }
+        return "unknown";
+      }
       async function startJobWithGcode(gcode, btn, filename) {
         filename = filename || "writing.gcode";
         if (!gcode || btn.disabled) return;
@@ -7620,35 +7747,60 @@
         }
         btn.disabled = true;
         const originalText = btn.textContent;
-        btn.textContent = "上传并启动中…";
-        try {
-          let sdMounted = null;
-          const sdInfo = await checkFontLibrary(true).catch(() => null);
-          if (sdInfo) sdMounted = !!sdInfo.mounted;
-          let result;
-          if (sdMounted === false) {
-            const go = window.confirm("未检测到 SD 卡。\n直连逐行书写？不可脱机，不能关网页/断 WiFi。");
-            if (!go) { log("warn", "已取消，未开始"); return; }
-            btn.textContent = "直连书写中…";
-            setMachineStatus("书写中");
-            result = await Backend.streamJob(gcode,
-              (pct) => setProgress(pct, "直连书写中（不可脱机）"));
-            if (result.ok) setProgress(100, "直连书写发送完成");
-            else if (result.reason !== "aborted" && result.reason !== "cancelled at M0") {
-              showGcodeViewer(gcode, "直连书写中断，本地保存兜底", filename);
-              await downloadGcode(gcode, filename);
-              log("warn", filename + " 已保存，可拷入 SD 运行");
-            }
+        // 开始书写全程绝不触发浏览器下载：失败只展开查看区，
+        // 要保存文件由用户自己点「下载 / 保存」。
+        const offerDirect = async (message) => {
+          const go = await confirmInPage(message, "直连书写");
+          if (!go) {
+            log("warn", "已取消，未开始书写");
+            showGcodeViewer(gcode, "未开始书写，需要文件请点「下载 / 保存」", filename);
             return;
           }
-          result = await Backend.sendJob(gcode);
+          btn.textContent = "直连书写中…";
+          setMachineStatus("书写中");
+          const result = await Backend.streamJob(gcode,
+            (pct) => setProgress(pct, "直连书写中（不可脱机）"));
+          if (result.ok) {
+            setProgress(100, "直连书写发送完成");
+          } else if (result.reason !== "aborted"
+              && result.reason !== "cancelled at M0") {
+            showGcodeViewer(gcode, "直连书写未完成，需要文件请点「下载 / 保存」", filename);
+            log("warn", "直连未完成，未自动下载；需要 " + filename
+              + " 请点查看区「下载 / 保存」");
+          }
+        };
+        try {
+          btn.textContent = "检测 SD 卡…";
+          let sdState = await probeSdState();
+          // busy 多半是字体检测/上传的短暂占用，等一下再判，
+          // 别一忙就误报无卡；持续忙则弹窗让用户选直连
+          for (let i = 0; sdState === "busy" && i < 3; i++) {
+            await new Promise((r) => setTimeout(r, 1000));
+            sdState = await probeSdState();
+          }
+          if (sdState !== "ready") {
+            const why = sdState === "absent" ? "未检测到 SD 卡。"
+              : sdState === "busy" ? "SD 卡忙（可能正在书写/上传）。"
+              : "未检测到 SD 卡（状态检测无响应）。";
+            await offerDirect(why
+              + "\n直连逐行书写？不可脱机，不能关网页/断 WiFi。");
+            return;
+          }
+          btn.textContent = "上传并启动中…";
+          const result = await Backend.sendJob(gcode);
           if (result.ok) {
             setMachineStatus("书写中");
             setProgress(0, "书写中：" + filename);
+          } else if (result.stage === "upload" || result.stage === "verify") {
+            // 预检说有卡但上传/校验失败（拔卡、挂载失效、检测后
+            // 拔卡等）：机器尚未开始，弹窗改直连，不自动下载
+            await offerDirect("上传 SD 卡失败（" + (result.reason || result.stage)
+              + "），机器未开始。\n改直连逐行书写？不可脱机，不能关网页/断 WiFi。");
           } else {
-            showGcodeViewer(gcode, "上传/启动失败，本地保存兜底", filename);
-            await downloadGcode(gcode, filename);
-            log("warn", filename + " 已保存，可拷入 SD 运行");
+            // $SD/Run 阶段失败：文件已在 SD 卡，不改直连免得重复写，
+            // 也不自动下载
+            showGcodeViewer(gcode, "启动失败（文件已在 SD 卡），需要文件请点「下载 / 保存」", filename);
+            log("warn", "启动失败，未自动下载；检查机器状态后可在文件管理里运行 SD 上的文件");
           }
         } finally {
           btn.disabled = false;
@@ -8366,8 +8518,8 @@
           ? "当前：连路由器 " + (d.connectedSsid || d.ssid || "—")
             + (d.connected ? "，IP " + d.ip : "，未连上")
           : "当前：热点 " + (d.apSsid || "GRBL_ESP") + "，IP " + (d.apIp || "192.168.0.1");
-        if (d.ssid && !$("wifiSsid").value) $("wifiSsid").value = d.ssid;
-        if (d.apSsid && !$("apSsid").value) $("apSsid").value = d.apSsid;
+        if (d.ssid) $("wifiSsid").value = d.ssid;
+        if (d.apSsid) $("apSsid").value = d.apSsid;
         setWifiMode(d.radioMode === "STA" ? "sta" : "ap");
         log("ok", "WiFi 状态已读取");
       }
@@ -8387,7 +8539,8 @@
         const r = await Backend.wifiSave(wifiMode, ssid, pw);
         if (r.ok) {
           $("wifiPassword").value = "";
-          $("wifiHint").textContent = "已保存。点「重启应用」生效；连不上自动回热点 GRBL_ESP。";
+          $("wifiHint").textContent = "已保存。点下方「重启应用」生效；连不上自动回热点。";
+          $("wifiApplyHint").textContent = "路由器设置已保存，点「重启应用」生效。";
           log("ok", "WiFi 设置已保存");
         } else {
           $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
@@ -8395,12 +8548,12 @@
         }
       });
       $("btnWifiApply").addEventListener("click", async () => {
-        if (!window.confirm("重启写字机应用 WiFi 设置？\n连路由器成功后用局域网 IP 打开；连不上自动回热点 GRBL_ESP（192.168.0.1）。")) return;
+        if (!window.confirm("重启写字机，应用已保存的路由器/热点设置？\n连路由器成功后用局域网 IP 打开；热点模式连新热点名打开 192.168.0.1；连不上路由器自动回热点。")) return;
         log("info", "重启中…稍后按新地址打开网页");
-        $("wifiHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
+        $("wifiApplyHint").textContent = "重启中…连路由器看路由器后台 IP，或连热点打开 192.168.0.1。";
         const r = await Backend.wifiApply();
         if (!r.ok) {
-          $("wifiHint").textContent = "重启应用失败（" + r.reason + "）。";
+          $("wifiApplyHint").textContent = "重启应用失败（" + r.reason + "）。";
           log("err", "WiFi 重启应用失败：" + r.reason);
         }
       });
@@ -8416,7 +8569,8 @@
         const r = await Backend.wifiApSave(apSsid, apPw, admin);
         if (r.ok) {
           $("apPassword").value = ""; $("apAdmin").value = "";
-          $("apHint").textContent = "已保存。点上方「重启应用」，新热点 " + apSsid + " 生效。";
+          $("apHint").textContent = "已保存。点下方「重启应用」，新热点 " + (r.data.apSsid || apSsid) + " 生效。";
+          $("wifiApplyHint").textContent = "热点设置已保存，点「重启应用」生效。";
           log("ok", "热点设置已保存，重启后生效");
         } else {
           $("apHint").textContent = "保存失败（" + r.reason + "）。";

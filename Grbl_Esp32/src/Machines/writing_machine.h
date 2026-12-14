@@ -16,7 +16,8 @@ Part of Grbl_ESP32
   定义为 Z8（抬笔位），且 min_pulse=1000/max_pulse=500
   反向。实测若反了，把 DEFAULT_DIRECTION_INVERT_MASK
   的 Z 位去掉并调整舵机校准，见下。
-- SD 卡 SPI：SCK16 MISO15 MOSI21 CS22，1MHz
+- SD 卡 SPI：SCK16 MISO15 MOSI21 CS22，最高 4MHz（挂载时
+  频率阶梯自动降频，见 SDCard.cpp get_sd_state）
 - 无限位开关：回零/硬限位/软限位全关，手动定位后写。
 - FluidNC 的 user_outputs digital0..5（GPIO14/13/4/19/18/5
   启动全置高）用途不明，本固件已照做（见下方 USER_DIGITAL/
@@ -74,7 +75,11 @@ the Free Software Foundation, either version 3 of the License, or
 #define GRBL_SPI_MISO GPIO_NUM_15
 #define GRBL_SPI_MOSI GPIO_NUM_21
 #define GRBL_SPI_SS GPIO_NUM_22
-#define GRBL_SPI_FREQ 1000000 // 与 FluidNC 一致 1MHz；四个 SPI 脚要改必须连这个一起定义
+// SD SPI 最高频率。旧值 1MHz（照抄 FluidNC 配置）让字体库
+// 扫描/分片下载慢 4 倍；Grbl 默认就是 4MHz。挂载走频率阶梯
+// 4MHz->1MHz->400kHz 并做读校验，信号不行会自动降下来，
+// 不会因为提速挂不上。四个 SPI 脚要改必须连这个一起定义。
+#define GRBL_SPI_FREQ 4000000
 
 #define SPINDLE_TYPE SpindleType::NONE
 

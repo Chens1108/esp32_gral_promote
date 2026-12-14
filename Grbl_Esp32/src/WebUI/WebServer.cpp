@@ -433,6 +433,304 @@ namespace WebUI {
         }
         return true;
     }
+
+    // 等待式 claim：SD 正在挂载/探活/被别的任务短暂解析
+    // （BusyParsing）时等一会儿再试，而不是立刻回 busy+空列表。
+    // 旧写法开机扫字体时若撞上挂载进行中，接口回 busy、
+    // libraries=[]，网页把这个结果缓存下来，表现为"SD 识别
+    // 成功但字体库识别不出"，要手动重扫才好。书写/上传占用
+    // （BusyPrinting/BusyUploading）是真忙，立即返回不等待。
+    static SDState claim_sd_wait(SDState busy, bool& claimed, uint32_t wait_ms = 4000) {
+        uint32_t start = millis();
+        while (true) {
+            SDState state = get_sd_state(true);
+            if (state == SDState::Idle) {
+                claimed = sd_try_claim(busy);
+                if (claimed) {
+                    return state;
+                }
+                // claim 输给刚插队的任务：按忙类型继续判断
+                state = get_sd_state(false);
+                if (state != SDState::BusyParsing) {
+                    return state;
+                }
+            } else if (state != SDState::BusyParsing) {
+                claimed = false;
+                return state;  // NotPresent 或真忙
+            }
+            if ((uint32_t)(millis() - start) >= wait_ms) {
+                claimed = false;
+                return SDState::BusyParsing;
+            }
+            delay(50);
+        }
+    }
+
+    // ---- 字体库发现与扫描（/fontdata/status 与 /fonts/list 共用）----
+    // 库的规范位置是 /fontdata 与 /fonts/<名>/，但用户拷卡方式
+    // 五花八门：解压多套一层（/fontdata/fontdata/...）、整个
+    // 字体文件夹直接放根目录（/楷体/...）、大小写不同
+    // （/FONTDATA）。旧代码只认规范路径，拷错一层就报"未检测
+    // 到"。这里扫根目录实际条目做发现：规范位置优先，其次
+    // 嵌套一层、根目录下含 latin.json 的任意目录。
+    // 扫描用目录列表一次拿全 9 个分片的大小，不再逐个 open
+    // （旧代码一个库 9 次 open、status 还重复查两遍）。
+    static bool valid_font_lib_name(const String& name) {
+        if (name.length() == 0 || name.length() > 48 || name[0] == '.') {
+            return false;
+        }
+        for (size_t i = 0; i < name.length(); i++) {
+            uint8_t c = (uint8_t)name[i];
+            if (c < 0x20 || c == '/' || c == '\\' || c == '"' || c == ':') {
+                return false;
+            }
+        }
+        return name.indexOf("..") < 0;
+    }
+    static String font_lib_path(const String& lib) {
+        return lib == "fontdata" ? String("/fontdata") : "/fonts/" + lib;
+    }
+
+    // 一个库 9 个分片的扫描结果：[0]=latin，[1..8]=medians/2..9。
+    // rel 是实际相对路径（可能是 .json.gz，发送时固件优先发 gz，
+    // 检测也应认 gz，否则只有 gz 时误报缺片）。
+    struct FontLibScan {
+        bool     dirExists    = false;
+        bool     present[9]   = {};
+        uint32_t size[9]      = {};
+        String   rel[9];
+        int      presentCount = 0;
+        bool     complete() const { return presentCount == 9; }
+    };
+    static const char* font_rel_canonical(int idx) {
+        static const char* rels[9] = { "latin.json",     "medians/2.json", "medians/3.json",
+                                       "medians/4.json", "medians/5.json", "medians/6.json",
+                                       "medians/7.json", "medians/8.json", "medians/9.json" };
+        return rels[idx];
+    }
+    // 目录条目名取基名（VFSImpl 的 name() 是完整路径）。
+    static String entry_basename(const String& name) {
+        String n = name;
+        while (n.length() > 1 && n.endsWith("/")) {
+            n = n.substring(0, n.length() - 1);
+        }
+        int pos = n.lastIndexOf('/');
+        return pos >= 0 ? n.substring(pos + 1) : n;
+    }
+    // 扫一个库目录。调用方须已 claim SD。
+    static FontLibScan scan_font_lib(const String& path) {
+        FontLibScan scan;
+        for (int i = 0; i < 9; i++) {
+            scan.rel[i] = font_rel_canonical(i);
+        }
+        // 库根目录：找 latin.json(.gz)；.gz 只在没有 plain 时用。
+        File dir = SD.open(path);
+        if (!dir || !dir.isDirectory()) {
+            if (dir) {
+                dir.close();
+            }
+            return scan;
+        }
+        scan.dirExists = true;
+        File entry     = dir.openNextFile();
+        int  scanned   = 0;
+        while (entry && scanned < 256) {
+            scanned++;
+            if (!entry.isDirectory()) {
+                String base  = entry_basename(entry.name());
+                String lower = base;
+                lower.toLowerCase();
+                if (lower == "latin.json" && entry.size() > 0) {
+                    scan.present[0] = true;
+                    scan.size[0]    = entry.size();
+                    scan.rel[0]     = base;
+                } else if (lower == "latin.json.gz" && entry.size() > 0 && !scan.present[0]) {
+                    scan.present[0] = true;
+                    scan.size[0]    = entry.size();
+                    scan.rel[0]     = base;
+                }
+            }
+            entry.close();
+            entry = dir.openNextFile();
+        }
+        if (entry) {
+            entry.close();  // 扫满上限时多打开的那个
+        }
+        dir.close();
+        // medians 子目录：一次列表拿 2~9.json(.gz) 全部大小。
+        // FatFs 路径大小写不敏感，MEDIANS 也能这样打开。
+        File mdir = SD.open(path + "/medians");
+        if (mdir && mdir.isDirectory()) {
+            entry   = mdir.openNextFile();
+            scanned = 0;
+            while (entry && scanned < 256) {
+                scanned++;
+                if (!entry.isDirectory()) {
+                    String base  = entry_basename(entry.name());
+                    String lower = base;
+                    lower.toLowerCase();
+                    bool gz = lower.endsWith(".json.gz");
+                    if ((gz || lower.endsWith(".json")) && lower.length() >= 6 &&
+                        lower[0] >= '2' && lower[0] <= '9' && lower[1] == '.' &&
+                        entry.size() > 0) {
+                        int idx = lower[0] - '2' + 1;
+                        // plain 优先于 gz：已记录 plain 时不被 gz 覆盖
+                        if (!scan.present[idx] || !gz) {
+                            scan.present[idx] = true;
+                            scan.size[idx]    = entry.size();
+                            scan.rel[idx]     = "medians/" + base;
+                        }
+                    }
+                }
+                entry.close();
+                entry = mdir.openNextFile();
+            }
+            if (entry) {
+                entry.close();
+            }
+        }
+        if (mdir) {
+            mdir.close();
+        }
+        for (int i = 0; i < 9; i++) {
+            if (scan.present[i]) {
+                scan.presentCount++;
+            }
+        }
+        return scan;
+    }
+
+    struct FontLibInfo {
+        String      lib;   // fontdata 或库名（删除/上传用）
+        String      path;  // 实际路径（可能是嵌套/根目录位置）
+        FontLibScan scan;
+    };
+    // 发现全部字体库，返回个数（<= maxOut）。调用方须已 claim SD。
+    static int discover_font_libs(FontLibInfo* out, int maxOut) {
+        // 先扫根目录，收集实际目录名（保留真实大小写）。
+        String rootDirs[32];
+        int    rootDirCount = 0;
+        File   root         = SD.open("/");
+        if (root && root.isDirectory()) {
+            File entry   = root.openNextFile();
+            int  scanned = 0;
+            while (entry && rootDirCount < 32 && scanned < 512) {
+                scanned++;
+                if (entry.isDirectory()) {
+                    String base = entry_basename(entry.name());
+                    if (base.length() > 0 && base[0] != '.') {
+                        rootDirs[rootDirCount++] = base;
+                    }
+                }
+                entry.close();
+                entry = root.openNextFile();
+            }
+            if (entry) {
+                entry.close();
+            }
+        }
+        if (root) {
+            root.close();
+        }
+        auto findRootDir = [&](const char* lowerName) -> String {
+            for (int i = 0; i < rootDirCount; i++) {
+                String lower = rootDirs[i];
+                lower.toLowerCase();
+                if (lower == lowerName) {
+                    return rootDirs[i];
+                }
+            }
+            return String("");
+        };
+        int count = 0;
+        // 在 base 与 base/<nested> 之间选更完整的一个（解压多套
+        // 一层时外层只有内层目录、9 片全缺，内层才是真库）。
+        auto pickBest = [&](const String& base, const String& nestedName,
+                            FontLibScan& bestScan) -> String {
+            FontLibScan scan = scan_font_lib(base);
+            if (!scan.complete() && nestedName.length() > 0) {
+                String      nestedPath = base + "/" + nestedName;
+                FontLibScan nested     = scan_font_lib(nestedPath);
+                if (nested.presentCount > scan.presentCount) {
+                    bestScan = nested;
+                    return nestedPath;
+                }
+            }
+            bestScan = scan;
+            return base;
+        };
+        // 1) /fontdata（实际大小写以卡上为准）
+        String fontdataDir = findRootDir("fontdata");
+        if (fontdataDir.length() > 0 && count < maxOut) {
+            FontLibScan scan;
+            String      path = pickBest("/" + fontdataDir, fontdataDir, scan);
+            if (scan.dirExists) {
+                out[count].lib  = "fontdata";
+                out[count].path = path;
+                out[count].scan = scan;
+                count++;
+            }
+        }
+        // 2) /fonts/<名>/
+        String fontsDirName = findRootDir("fonts");
+        if (fontsDirName.length() > 0) {
+            String names[16];
+            int    nameCount = 0;
+            File   fontsDir  = SD.open("/" + fontsDirName);
+            if (fontsDir && fontsDir.isDirectory()) {
+                File entry = fontsDir.openNextFile();
+                while (entry && nameCount < 16) {
+                    if (entry.isDirectory()) {
+                        String base = entry_basename(entry.name());
+                        if (valid_font_lib_name(base)) {
+                            names[nameCount++] = base;
+                        }
+                    }
+                    entry.close();
+                    entry = fontsDir.openNextFile();
+                }
+                if (entry) {
+                    entry.close();
+                }
+            }
+            if (fontsDir) {
+                fontsDir.close();
+            }
+            for (int i = 0; i < nameCount && count < maxOut; i++) {
+                FontLibScan scan;
+                String      path = pickBest("/" + fontsDirName + "/" + names[i], names[i], scan);
+                if (scan.dirExists) {
+                    out[count].lib  = names[i];
+                    out[count].path = path;
+                    out[count].scan = scan;
+                    count++;
+                }
+            }
+        }
+        // 3) 根目录下其他含字体分片的目录（整个字体文件夹直接
+        // 放根目录的拷法）。含 latin 或至少 4 个 medians 才算库，
+        // 免得把 writing/webui 之类目录误列进来。
+        for (int i = 0; i < rootDirCount && count < maxOut; i++) {
+            String lower = rootDirs[i];
+            lower.toLowerCase();
+            if (lower == "fontdata" || lower == "fonts" || !valid_font_lib_name(rootDirs[i])) {
+                continue;
+            }
+            FontLibScan scan;
+            String      path = pickBest("/" + rootDirs[i], rootDirs[i], scan);
+            if (scan.dirExists && (scan.present[0] || scan.presentCount >= 4)) {
+                out[count].lib  = rootDirs[i];
+                out[count].path = path;
+                out[count].scan = scan;
+                count++;
+            }
+        }
+        return count;
+    }
+    // 发现结果缓冲：17 个库带 String 数组放栈上要几 KB，网页
+    // 任务栈总共 8KB，所以 static。只在网页任务、且 claim SD
+    // 期间使用，不存在并发重入。
+    static FontLibInfo font_libs_buf[17];
 #    endif
 
 
@@ -440,18 +738,16 @@ namespace WebUI {
 
 #    ifdef ENABLE_SD_CARD
     // 写字机：从 SD 卡流式发送一个静态文件。
-    // 字体分片最大约 1.4MB，整文件读进内存会爆，所以 1KB 一块边读边发。
+    // 字体分片最大约 1.4MB，整文件读进内存会爆，所以分块边读边发。
     // path 是 SD 卡上的绝对路径，如 /webui/index.html、/fontdata/medians/4.json。
     // 同名 .gz 存在时优先发压缩版并带 Content-Encoding: gzip 头。
-    // 文件不存在或 SD 忙（正在书写/上传）时返回 false，由调用方决定回退或报错。
+    // 文件不存在或 SD 真忙（正在书写/上传）时返回 false，由调用方
+    // 决定回退或报错；只是挂载/解析中则等它完成再发，免得开机
+    // 首次加载分片撞上挂载就 404。
     bool Web_Server::send_sd_file(const String& path) {
-        if (get_sd_state(true) != SDState::Idle) {
-            return false;  // SD 忙或没卡：不抢，免得打断书写任务
-        }
-        // 原子占用后再碰文件：查 Idle 与占用之间主任务可能刚开始
-        // 书写（$SD/Run），旧写法会把 BusyPrinting 踩成 BusyUploading
-        // 并与书写并发读卡。
-        if (!sd_try_claim(SDState::BusyUploading)) {
+        bool claimed = false;
+        claim_sd_wait(SDState::BusyUploading, claimed, 3000);
+        if (!claimed) {
             return false;
         }
         String realPath    = path;
@@ -477,14 +773,22 @@ namespace WebUI {
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, getContentType(path), "");
-        uint8_t buf[1024];
+        // 4KB 块（static 不占任务栈；本函数只在网页任务跑）。
+        // 旧代码 1KB 一块且每块 vTaskDelay，1.4MB 分片光延时
+        // 就上千次；现在每 64KB 让一次 CPU 即可，TCP write
+        // 本身阻塞时也会让出。
+        static uint8_t buf[4096];
+        int            chunks = 0;
         while (file.available()) {
             int v = file.read(buf, sizeof(buf));
             if (v <= 0) {
                 break;
             }
             _webserver->client().write(buf, v);  // 按实际读到的字节数发，别补零
-            vTaskDelay(1 / portTICK_RATE_MS);    // 让出 CPU，别饿死运动控制任务
+            if (++chunks >= 16) {
+                chunks = 0;
+                vTaskDelay(1);
+            }
         }
         file.close();
         set_sd_state(SDState::Idle);
@@ -1060,7 +1364,7 @@ namespace WebUI {
                                     }
                                     entry.close();
                                     entry = dir.openNextFile();
-                                    COMMANDS::wait(1);
+                                    COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
                                 }
                                 dir.close();
                             }
@@ -1154,7 +1458,7 @@ namespace WebUI {
                 }
                 fileparsed.close();
                 fileparsed = dir.openNextFile();
-                COMMANDS::wait(1);
+                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
             }
             dir.close();
         }
@@ -1525,11 +1829,11 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        SDState state   = get_sd_state(true);
+        // 等待式 claim：撞上开机挂载/别的解析时等它完成，
+        // 不回 busy+空库让网页缓存成"字体未检测到"。
+        bool    claimed = false;
+        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
         bool    mounted = state != SDState::NotPresent;
-        // 先原子占用再组 JSON，占用失败（刚被书写/上传抢走）按忙报，
-        // 不能查完 Idle 就直接读文件。
-        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
         String  json;
         json.reserve(1024);
@@ -1540,124 +1844,62 @@ namespace WebUI {
         if (!mounted) {
             json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
         }
-        auto fileJson = [](const String& path) {
-            String out = "{\"exists\":";
-            if (SD.exists(path)) {
-                File f = SD.open(path, FILE_READ);
-                out += "true,\"size\":";
-                out += f ? String(f.size()) : String(0);
-                if (f) {
-                    f.close();
-                }
-            } else {
-                out += "false,\"size\":0";
-            }
-            out += "}";
-            return out;
-        };
-        // 单个分片是否可用：存在、是文件且非空（空文件按缺失算）。
-        auto fileOk = [](const String& path) {
-            File f  = SD.open(path, FILE_READ);
-            bool ok = f && !f.isDirectory() && f.size() > 0;
-            if (f) {
-                f.close();
-            }
-            return ok;
-        };
-        auto isDir = [](const String& path) {
-            File d  = SD.open(path);
-            bool ok = d && d.isDirectory();
-            if (d) {
-                d.close();
-            }
-            return ok;
-        };
-        // 一个字体库的 JSON：path 下应有 latin.json + medians/2~9.json。
-        auto libraryJson = [&fileOk](const String& id, const String& name, const String& path) {
-            String missing;
-            bool   firstMissing = true;
-            auto   check        = [&](const String& rel) {
-                if (!fileOk(path + "/" + rel)) {
-                    if (!firstMissing) {
-                        missing += ",";
-                    }
-                    firstMissing = false;
-                    missing += "\"" + rel + "\"";  // rel 是固定名，无需转义
-                }
-            };
-            check("latin.json");
-            for (char n = '2'; n <= '9'; n++) {
-                check(String("medians/") + n + ".json");
-            }
-            String out = "{\"id\":\"" + json_escape(id) + "\",\"name\":\"" + json_escape(name) + "\",\"path\":\"" +
-                         json_escape(path) + "\",\"complete\":";
-            out += firstMissing ? "true" : "false";
-            out += ",\"missing\":[" + missing + "]}";
-            return out;
-        };
         if (claimed) {
+            // 一次发现+扫描拿全部库（含嵌套/根目录/大小写变体，
+            // 见 discover_font_libs），latin/medians 顶层字段取
+            // fontdata 库的扫描结果，不再逐文件 open 重复查。
+            FontLibInfo* libs     = font_libs_buf;
+            int          libCount = discover_font_libs(libs, 17);
+            FontLibScan fontdataScan;
+            for (int i = 0; i < libCount; i++) {
+                if (libs[i].lib == "fontdata") {
+                    fontdataScan = libs[i].scan;
+                    break;
+                }
+            }
+            auto shardJson = [](const FontLibScan& scan, int idx) {
+                String out = "{\"exists\":";
+                out += scan.present[idx] ? "true" : "false";
+                out += ",\"size\":";
+                out += String(scan.present[idx] ? scan.size[idx] : 0);
+                out += "}";
+                return out;
+            };
             json += ",\"latin\":";
-            json += fileJson("/fontdata/latin.json");
+            json += shardJson(fontdataScan, 0);
             json += ",\"medians\":{";
-            for (char n = '2'; n <= '9'; n++) {
-                if (n > '2') {
+            for (int idx = 1; idx < 9; idx++) {
+                if (idx > 1) {
                     json += ",";
                 }
                 json += "\"";
-                json += n;
+                json += (char)('1' + idx);  // idx1 -> '2'
                 json += "\":";
-                json += fileJson(String("/fontdata/medians/") + n + ".json");
+                json += shardJson(fontdataScan, idx);
             }
             json += "},\"libraries\":[";
-            bool firstLib   = true;
-            auto addLibrary = [&](const String& id, const String& name, const String& path) {
-                if (!firstLib) {
+            for (int i = 0; i < libCount; i++) {
+                if (i) {
                     json += ",";
                 }
-                firstLib = false;
-                json += libraryJson(id, name, path);
-            };
-            // /fontdata 本身是一个库，不存在（或不是目录）就不列。
-            if (isDir("/fontdata")) {
-                addLibrary("sd:/fontdata", "SD·fontdata", "/fontdata");
-            }
-            // /fonts/<字体名>/ 每个子目录是一个库，上限 16 个。
-            // 先收集名字、关掉目录迭代再逐个查分片，免得迭代中
-            // 打开子目录里的文件干扰 openNextFile。
-            String fontNames[16];
-            int    fontCount = 0;
-            File   fontsDir  = SD.open("/fonts");
-            if (fontsDir && fontsDir.isDirectory()) {
-                File entry = fontsDir.openNextFile();
-                while (entry && fontCount < 16) {
-                    if (entry.isDirectory()) {
-                        String name = entry.name();
-                        while (name.length() > 1 && name.endsWith("/")) {
-                            name = name.substring(0, name.length() - 1);
+                String missing;
+                for (int idx = 0; idx < 9; idx++) {
+                    if (!libs[i].scan.present[idx]) {
+                        if (missing.length()) {
+                            missing += ",";
                         }
-                        int pos = name.lastIndexOf('/');
-                        if (pos >= 0) {
-                            name = name.substring(pos + 1);
-                        }
-                        // 跳过隐藏目录（. 开头，含 . 和 ..）。
-                        if (name.length() > 0 && name[0] != '.') {
-                            fontNames[fontCount++] = name;
-                        }
+                        missing += "\"";
+                        missing += font_rel_canonical(idx);
+                        missing += "\"";
                     }
-                    entry.close();
-                    entry = fontsDir.openNextFile();
-                    COMMANDS::wait(1);
                 }
-                if (entry) {
-                    entry.close();  // 满 16 个时多打开的那个
-                }
-            }
-            if (fontsDir) {
-                fontsDir.close();
-            }
-            for (int i = 0; i < fontCount; i++) {
-                addLibrary("sd:/fonts/" + fontNames[i], "SD·" + fontNames[i], "/fonts/" + fontNames[i]);
-                COMMANDS::wait(1);  // 每库查 9 个文件，让出 CPU 喂狗
+                // id/path 用实际路径（嵌套时是 /fontdata/fontdata
+                // 之类），网页按 path 拼分片 URL 才能真读到。
+                json += "{\"id\":\"sd:" + json_escape(libs[i].path) + "\",\"name\":\"SD·" +
+                        json_escape(libs[i].lib) + "\",\"path\":\"" +
+                        json_escape(libs[i].path) + "\",\"complete\":";
+                json += libs[i].scan.complete() ? "true" : "false";
+                json += ",\"missing\":[" + missing + "]}";
             }
             json += "]";
             set_sd_state(SDState::Idle);
@@ -1696,9 +1938,9 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        SDState state   = get_sd_state(true);
+        bool    claimed = false;
+        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
         bool    mounted = state != SDState::NotPresent;
-        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
         String  json;
         json.reserve(2048);
@@ -1738,7 +1980,7 @@ namespace WebUI {
                     }
                     entry.close();
                     entry = dir.openNextFile();
-                    COMMANDS::wait(1);
+                    COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
                 }
             }
             if (dir) {
@@ -1904,7 +2146,7 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                COMMANDS::wait(1);
+                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
             }
             dir.close();
         }
@@ -1937,9 +2179,9 @@ namespace WebUI {
             return;
         }
         String path = dirPath.length() > 1 ? dirPath.substring(0, dirPath.length() - 1) : dirPath;
-        SDState state   = get_sd_state(true);
+        bool    claimed = false;
+        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
         bool    mounted = state != SDState::NotPresent;
-        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
         // 容量数值字段（字节）：claimed 时实测并缓存，忙/未挂载
         // 回上次缓存（无缓存为 0），网页容量条靠这三个字段。
@@ -1999,7 +2241,7 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                COMMANDS::wait(1);
+                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
             }
             dir.close();
             set_sd_state(SDState::Idle);
@@ -2392,21 +2634,7 @@ namespace WebUI {
     // 走白名单校验，防路径穿越；单文件上限 8MB。
     static const size_t FONT_FILE_MAX = 8 * 1024 * 1024;
 
-    static bool valid_font_lib_name(const String& name) {
-        if (name.length() == 0 || name.length() > 48 || name[0] == '.') {
-            return false;
-        }
-        for (size_t i = 0; i < name.length(); i++) {
-            uint8_t c = (uint8_t)name[i];
-            if (c < 0x20 || c == '/' || c == '\\' || c == '"' || c == ':') {
-                return false;
-            }
-        }
-        return name.indexOf("..") < 0;
-    }
-    static String font_lib_path(const String& lib) {
-        return lib == "fontdata" ? String("/fontdata") : "/fonts/" + lib;
-    }
+    // valid_font_lib_name/font_lib_path 定义在文件前部字体库发现段。
     static bool valid_font_rel(const String& rel) {
         if (rel == "latin.json") {
             return true;
@@ -2417,20 +2645,26 @@ namespace WebUI {
     // 流式数字数：medians 分片里每个字形是 "字":[[[..]]]，数 ":[[ 出现
     // 次数（值里只有数字/逗号/括号，不会误报）；latin 是 "字":{"o":..}，
     // 数 ":{"o" 。分块读、跨块边界靠保留尾部字节拼接匹配。
-    // 直接在已打开的 File 上数（调用方 check 时已 open 查大小，
-    // 合并一次 open，不再关掉重开整文件扫一遍）。
-    static uint32_t count_glyphs_in_open_file(File& f, bool latin) {
+    // 8KB 块（static 不占栈）：旧代码 1KB 一读，VFS/FatFs 每读
+    // 一次都有固定开销，几 MB 分片在 1MHz 下要扫一分钟以上。
+    // 读满文件大小才算成功：中途读错（v<=0 但还没到 EOF）返回
+    // false，调用方不缓存这个半截计数——旧代码把半截数缓存
+    // 下来，之后每次列表都报错误字数且永不重扫。
+    static bool count_glyphs_in_open_file(File& f, bool latin, uint32_t& outCount) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
         uint32_t    count  = 0;
-        char        buf[1024 + 8];
-        size_t      carry = 0;
+        static char buf[8192 + 8];
+        size_t      carry  = 0;
+        uint32_t    totalRead = 0;
+        uint32_t    fileSize  = f.size();
         f.seek(0);
-        while (f.available()) {
-            int v = f.read((uint8_t*)buf + carry, 1024);
+        while (totalRead < fileSize) {
+            int v = f.read((uint8_t*)buf + carry, 8192);
             if (v <= 0) {
-                break;
+                return false;  // 没读完就出错/提前 EOF
             }
+            totalRead += (uint32_t)v;
             size_t total = carry + (size_t)v;
             for (size_t i = 0; i + patLen <= total; i++) {
                 if (memcmp(buf + i, pat, patLen) == 0) {
@@ -2440,14 +2674,19 @@ namespace WebUI {
             }
             carry = total > patLen - 1 ? patLen - 1 : total;
             memmove(buf, buf + total - carry, carry);
-            COMMANDS::wait(0);  // 大分片让出 CPU 喂狗
+            if ((totalRead & 0xFFFF) < 8192) {
+                vTaskDelay(1);  // 每约 64KB 让一次 CPU
+            }
         }
-        return count;
+        outCount = count;
+        return true;
     }
 
     // 字数缓存：按路径+大小缓存，大小没变不重扫整片（9 片最大
-    // 约几 MB，旧代码每次 /fonts/list 全量重读，网页要等很久）。
-    // 上传提交/删库时按路径失效（同大小换内容也不吃旧数）。
+    // 约几 MB）。旧缓存只在 RAM，每次重启后首次 /fonts/list
+    // 都要全量重扫几 MB；现在持久化到 SPIFFS /glyphcache.txt，
+    // 重启后直接命中。上传提交/删库时按路径失效并同步落盘
+    // （同大小换内容也不吃旧数）。
     struct GlyphCacheEntry {
         String   path;
         uint32_t size   = 0;
@@ -2455,9 +2694,62 @@ namespace WebUI {
         bool     valid  = false;
     };
     static GlyphCacheEntry glyph_cache[160];
-    static int             glyph_cache_next = 0;
+    static int             glyph_cache_next   = 0;
+    static bool            glyph_cache_loaded = false;
+    static bool            glyph_cache_dirty  = false;
+
+    static void glyph_cache_save() {
+        if (!glyph_cache_loaded || !glyph_cache_dirty) {
+            return;
+        }
+        File f = SPIFFS.open("/glyphcache.txt", FILE_WRITE);
+        if (!f) {
+            return;  // SPIFFS 满/未挂载：缓存降级为仅 RAM，不报错
+        }
+        for (auto& e : glyph_cache) {
+            if (e.valid) {
+                f.printf("%lu %lu %s\n", (unsigned long)e.size,
+                         (unsigned long)e.glyphs, e.path.c_str());
+            }
+        }
+        f.close();
+        glyph_cache_dirty = false;
+    }
+    static void glyph_cache_ensure_loaded() {
+        if (glyph_cache_loaded) {
+            return;
+        }
+        glyph_cache_loaded = true;  // 先置位，防 save 里重入
+        File f = SPIFFS.open("/glyphcache.txt", FILE_READ);
+        if (!f) {
+            return;
+        }
+        while (f.available()) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            int sp1 = line.indexOf(' ');
+            int sp2 = sp1 < 0 ? -1 : line.indexOf(' ', sp1 + 1);
+            if (sp1 <= 0 || sp2 <= sp1 || sp2 + 1 >= (int)line.length()) {
+                continue;  // 坏行跳过（断电写一半等）
+            }
+            uint32_t size   = (uint32_t)line.substring(0, sp1).toInt();
+            uint32_t glyphs = (uint32_t)line.substring(sp1 + 1, sp2).toInt();
+            String   path   = line.substring(sp2 + 1);
+            if (size == 0 || path[0] != '/') {
+                continue;
+            }
+            GlyphCacheEntry& e = glyph_cache[glyph_cache_next];
+            glyph_cache_next   = (glyph_cache_next + 1) % 160;
+            e.path             = path;
+            e.size             = size;
+            e.glyphs           = glyphs;
+            e.valid            = true;
+        }
+        f.close();
+    }
 
     static bool glyph_cache_get(const String& path, uint32_t size, uint32_t& glyphs) {
+        glyph_cache_ensure_loaded();
         for (auto& e : glyph_cache) {
             if (e.valid && e.size == size && e.path == path) {
                 glyphs = e.glyphs;
@@ -2467,10 +2759,14 @@ namespace WebUI {
         return false;
     }
     static void glyph_cache_put(const String& path, uint32_t size, uint32_t glyphs) {
+        glyph_cache_ensure_loaded();
         for (auto& e : glyph_cache) {
             if (e.valid && e.path == path) {
-                e.size   = size;
-                e.glyphs = glyphs;
+                if (e.size != size || e.glyphs != glyphs) {
+                    e.size             = size;
+                    e.glyphs           = glyphs;
+                    glyph_cache_dirty  = true;
+                }
                 return;
             }
         }
@@ -2480,13 +2776,17 @@ namespace WebUI {
         e.size             = size;
         e.glyphs           = glyphs;
         e.valid            = true;
+        glyph_cache_dirty  = true;
     }
     static void glyph_cache_invalidate(const String& pathPrefix) {
+        glyph_cache_ensure_loaded();
         for (auto& e : glyph_cache) {
             if (e.valid && e.path.startsWith(pathPrefix)) {
-                e.valid = false;
+                e.valid           = false;
+                glyph_cache_dirty = true;
             }
         }
+        glyph_cache_save();  // 立刻落盘，重启后不吃旧数
     }
 
     void Web_Server::handle_fonts_list() {
@@ -2509,9 +2809,9 @@ namespace WebUI {
                 f.close();
             }
         }
-        SDState state   = get_sd_state(true);
+        bool    claimed = false;
+        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
         bool    mounted = state != SDState::NotPresent;
-        bool    claimed = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
         bool    busy    = mounted && !claimed;
         String  json    = "{\"mounted\":";
         json += mounted ? "true" : "false";
@@ -2523,100 +2823,69 @@ namespace WebUI {
         json.reserve(4096);
         json += ",\"libraries\":[";
         if (claimed) {
-            // 先收集库名再逐库统计，免得目录迭代中开子文件干扰
-            String libs[17];
-            int    libCount = 0;
-            auto   isDir    = [](const String& p) {
-                File d  = SD.open(p);
-                bool ok = d && d.isDirectory();
-                if (d) {
-                    d.close();
-                }
-                return ok;
-            };
-            if (isDir("/fontdata")) {
-                libs[libCount++] = "fontdata";
-            }
-            File fontsDir = SD.open("/fonts");
-            if (fontsDir && fontsDir.isDirectory()) {
-                File entry = fontsDir.openNextFile();
-                while (entry && libCount < 17) {
-                    if (entry.isDirectory()) {
-                        String name = entry.name();
-                        while (name.length() > 1 && name.endsWith("/")) {
-                            name = name.substring(0, name.length() - 1);
-                        }
-                        int pos = name.lastIndexOf('/');
-                        if (pos >= 0) {
-                            name = name.substring(pos + 1);
-                        }
-                        if (valid_font_lib_name(name)) {
-                            libs[libCount++] = name;
-                        }
-                    }
-                    entry.close();
-                    entry = fontsDir.openNextFile();
-                    COMMANDS::wait(1);
-                }
-                if (entry) {
-                    entry.close();
-                }
-            }
-            if (fontsDir) {
-                fontsDir.close();
-            }
+            // 发现+目录扫描一次拿全库与分片大小（见
+            // discover_font_libs），只有字数缓存未命中的分片
+            // 才打开读内容；缓存持久化在 SPIFFS，重启后通常
+            // 全部命中，本接口不再扫几 MB 数据。
+            FontLibInfo* libs     = font_libs_buf;
+            int          libCount = discover_font_libs(libs, 17);
             for (int i = 0; i < libCount; i++) {
-                String   path  = font_lib_path(libs[i]);
                 String   missing;
                 String   filesJson;
-                uint64_t bytes = 0;
+                uint64_t bytes  = 0;
                 uint32_t glyphs = 0;
-                auto     check  = [&](const String& rel, bool latin) {
-                    String   full   = path + "/" + rel;
-                    File     f      = SD.open(full, FILE_READ);
-                    bool     exists = f && !f.isDirectory() && f.size() > 0;
-                    uint32_t fsize  = (f && !f.isDirectory()) ? f.size() : 0;
+                for (int idx = 0; idx < 9; idx++) {
+                    const FontLibScan& scan   = libs[i].scan;
+                    String             rel    = font_rel_canonical(idx);
+                    bool               exists = scan.present[idx];
                     if (filesJson.length()) {
                         filesJson += ",";
                     }
-                    filesJson += "{\"rel\":\"" + rel + "\",\"size\":" + String(fsize) +
+                    filesJson += "{\"rel\":\"" + rel + "\",\"size\":" +
+                                 String(exists ? scan.size[idx] : 0) +
                                  ",\"exists\":" + (exists ? "true" : "false") + "}";
                     if (!exists) {
                         if (missing.length()) {
                             missing += ",";
                         }
                         missing += "\"" + rel + "\"";
+                        continue;
+                    }
+                    bytes += scan.size[idx];
+                    String full = libs[i].path + "/" + scan.rel[idx];
+                    if (scan.rel[idx].endsWith(".gz")) {
+                        continue;  // gz 分片不数字数（解压计数不划算）
+                    }
+                    uint32_t cached = 0;
+                    if (glyph_cache_get(full, scan.size[idx], cached)) {
+                        glyphs += cached;
                     } else {
-                        bytes += f.size();
-                        uint32_t cached = 0;
-                        if (glyph_cache_get(full, f.size(), cached)) {
-                            glyphs += cached;
-                        } else {
-                            uint32_t n = count_glyphs_in_open_file(f, latin);
-                            glyph_cache_put(full, f.size(), n);
+                        File     f = SD.open(full, FILE_READ);
+                        uint32_t n = 0;
+                        if (f && !f.isDirectory() &&
+                            count_glyphs_in_open_file(f, idx == 0, n)) {
+                            glyph_cache_put(full, scan.size[idx], n);
                             glyphs += n;
                         }
+                        // 读错不缓存半截计数，下次列表重扫该片
+                        if (f) {
+                            f.close();
+                        }
                     }
-                    if (f) {
-                        f.close();
-                    }
-                };
-                check("latin.json", true);
-                for (char n = '2'; n <= '9'; n++) {
-                    check(String("medians/") + n + ".json", false);
                 }
                 if (i) {
                     json += ",";
                 }
-                json += "{\"id\":\"sd:" + json_escape(path) + "\",\"lib\":\"" + json_escape(libs[i]) +
-                        "\",\"name\":\"SD·" + json_escape(libs[i]) + "\",\"path\":\"" + json_escape(path) +
-                        "\",\"complete\":";
+                json += "{\"id\":\"sd:" + json_escape(libs[i].path) + "\",\"lib\":\"" +
+                        json_escape(libs[i].lib) + "\",\"name\":\"SD·" +
+                        json_escape(libs[i].lib) + "\",\"path\":\"" +
+                        json_escape(libs[i].path) + "\",\"complete\":";
                 json += missing.length() ? "false" : "true";
                 json += ",\"missing\":[" + missing + "],\"bytes\":" + String((uint32_t)bytes) +
                         ",\"glyphs\":" + String(glyphs) + ",\"files\":[" + filesJson + "]}";
-                COMMANDS::wait(1);
             }
             set_sd_state(SDState::Idle);
+            glyph_cache_save();  // 新数字数落盘，重启免重扫
         }
         json += "],\"flash\":{\"exists\":";
         json += flashSize > 0 ? "true" : "false";
@@ -2706,13 +2975,15 @@ namespace WebUI {
             }
             // 字体库只能传 SD 卡（不进 Flash）：未插卡明确报错，
             // 与 SD 忙区分开，网页据此提示「未插 SD 卡」。
-            SDState sdState = get_sd_state(true);
+            // 挂载/解析中则等它完成，不误报 busy。
+            bool    claimed = false;
+            SDState sdState = claim_sd_wait(SDState::BusyUploading, claimed);
             if (sdState == SDState::NotPresent) {
                 font_upload_no_sd = true;
                 font_upload_error = "未插 SD 卡：字体库只能上传到 SD 卡";
                 return;
             }
-            if (sdState != SDState::Idle || !sd_try_claim(SDState::BusyUploading)) {
+            if (!claimed) {
                 font_upload_error = "SD busy";
                 return;
             }
@@ -2817,7 +3088,10 @@ namespace WebUI {
             return;
         }
         String path = font_lib_path(lib);
-        bool   ok   = SD.exists(path) && deleteRecursive(path);
+        if (!SD.exists(path) && lib != "fontdata" && SD.exists("/" + lib)) {
+            path = "/" + lib;  // 根目录位置的库（discover 认的那种）
+        }
+        bool ok = SD.exists(path) && deleteRecursive(path);
         if (ok) {
             glyph_cache_invalidate(path + "/");
         }
@@ -2915,8 +3189,7 @@ namespace WebUI {
         if (dirPath != "/" && !SD.exists(dirPath)) {
             String resp = "{\"status\":\"" + json_escape(dirPath) + " does not exist on SD Card\"}";
             _webserver->send(200, "application/json", resp);
-            set_sd_state(SDState::Idle);  // 先释放占用再卸载，顺序反了 end() 会拒绝
-            SD.end();
+            set_sd_state(SDState::Idle);  // 保持挂载，不卸载（见 SDCard.h）
             return;
         }
         bool truncated = false;
@@ -2929,14 +3202,13 @@ namespace WebUI {
                 String resp = "{\"status\":\"" + json_escape(dirPath) + " is not a directory\"}";
                 _webserver->send(200, "application/json", resp);
                 set_sd_state(SDState::Idle);
-                SD.end();
                 return;
             }
             dir.rewindDirectory();
             File entry = dir.openNextFile();
             int  count = 0;
             while (entry) {
-                COMMANDS::wait(1);
+                COMMANDS::wait(0);  // 只喂狗；wait(1) 是忙等 1ms
                 if (count >= 512) {
                     truncated = true;
                     entry.close();
@@ -2980,8 +3252,7 @@ namespace WebUI {
         jsonfile += "\",\"mode\":\"direct\",\"status\":\"" + json_escape(sstatus) + "\"}";
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", jsonfile);
-        set_sd_state(SDState::Idle);
-        SD.end();
+        set_sd_state(SDState::Idle);  // 保持挂载，免下次重挂
     }
 
     //SD File upload with direct access to SD///////////////////////////////
@@ -3156,11 +3427,11 @@ namespace WebUI {
                     SD.remove(tmpPath);
                 }
             }
-            set_sd_state(SDState::Idle);  // 先释放状态，end() 才肯卸载
+            set_sd_state(SDState::Idle);
             uploadOwned = false;
-            if (aborted) {
-                SD.end();
-            }
+            // 中断也不卸载：文件已关、状态已释放，保持挂载；
+            // 若中断源于卡故障，下次 get_sd_state 探活会发现
+            // 并真卸载重挂。
         }
         COMMANDS::wait(0);
     }
@@ -3268,6 +3539,25 @@ namespace WebUI {
     static bool wifi_settings_writable() {
         return sys.state == State::Idle || sys.state == State::Alarm;
     }
+    // 根因修复：StringSetting/EnumSetting::setStringValue 只
+    // nvs_set_* 暂存、从不 nvs_commit（Settings.cpp 全文件无
+    // commit），ESP-IDF 明确未 commit 的写入重启后不保证落
+    // Flash。旧代码保存后直接 /wifi/apply 重启，热点名
+    // AP/SSID 就此丢失、开机 load() 读不到键回落默认
+    // GRBL_ESP（密码偶尔被 config.yaml 的 pen_z_set 等
+    // 无关 commit 顺带刷盘，才显得能存）。WiFi 保存后必须
+    // 显式 commit，并回读 NVS 校验，不再假报 Ok。
+    static bool wifi_nvs_commit() {
+        return nvs_commit(Setting::_handle) == ESP_OK;
+    }
+    // 回读 NVS 里的字符串键；键不存在（值等于默认值时
+    // setStringValue 是 erase 键）返回空串且 found=false。
+    static String wifi_nvs_read_str(const char* key, bool& found) {
+        char   buf[64];
+        size_t len = sizeof(buf);
+        found      = nvs_get_str(Setting::_handle, key, buf, &len) == ESP_OK;
+        return found ? String(buf) : String("");
+    }
 
     void Web_Server::handle_wifi_config() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
@@ -3320,6 +3610,10 @@ namespace WebUI {
             _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
             return;
         }
+        if (!wifi_nvs_commit()) {
+            _webserver->send(500, "application/json", "{\"status\":\"WiFi 设置写入 Flash 失败\"}");
+            return;
+        }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json",
                          "{\"status\":\"Ok\",\"mode\":\"" + mode + "\",\"restartRequired\":true}");
@@ -3330,6 +3624,7 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
+        wifi_nvs_commit();  // 兜底刷盘一切暂存的 Setting 写入再重启
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", "{\"status\":\"restarting\"}");
         _webserver->client().flush();
@@ -3400,10 +3695,23 @@ namespace WebUI {
             _webserver->send(500, "application/json", "{\"status\":\"radio mode save failed\"}");
             return;
         }
+        if (!wifi_nvs_commit()) {
+            _webserver->send(500, "application/json", "{\"status\":\"热点设置写入 Flash 失败\"}");
+            return;
+        }
+        // 回读校验：NVS 里存的必须就是刚设的名字。设成默认
+        // GRBL_ESP 时键被 erase、回读无键，按默认值算通过；
+        // 其余情况对不上就是没落盘，明确报错不假报 Ok。
+        bool   found  = false;
+        String stored = wifi_nvs_read_str("AP/SSID", found);
+        if ((!found && ssid != "GRBL_ESP") || (found && stored != ssid)) {
+            _webserver->send(500, "application/json", "{\"status\":\"热点名称保存校验失败，请重试\"}");
+            return;
+        }
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json",
-                         "{\"status\":\"Ok\",\"mode\":\"ap\",\"apSsid\":\"" + json_escape(ssid) +
-                             "\",\"restartRequired\":true}");
+                         "{\"status\":\"Ok\",\"mode\":\"ap\",\"apSsid\":\"" +
+                             json_escape(found ? stored : ssid) + "\",\"restartRequired\":true}");
     }
 
 

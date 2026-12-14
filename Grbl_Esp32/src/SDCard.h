@@ -28,9 +28,16 @@
 class SdMmcFS : public ::fs::FS {
 public:
     SdMmcFS();
-    bool     begin();   // sdmmc 挂载到 /sd，已挂载直接返回 true
-    void     end();     // 卸载；未挂载时无操作
+    bool     begin();                    // 按上次成功频率（或 GRBL_SPI_FREQ）挂载
+    bool     begin_at(uint32_t freq_khz);  // 指定最高频率挂载+读校验
+    // end() 默认不卸载：旧代码（打印结束、/upload 列表、$SD/List）
+    // 习惯用完就 end()，但本机挂载成功率不高，卸掉后下次访问又要
+    // 重新走一遍 CMD0/ACMD41，经常挂不回来。保持挂载、靠探活发现
+    // 拔卡（FluidNC 同样挂一次常驻）。只有确认卡已拔/无响应时
+    // 内部才 end(true) 真卸载，插回后才能重新初始化。
+    void     end(bool force = false);
     bool     isMounted();
+    uint32_t mountedFreqKhz();  // 当前挂载实际用的最高频率，未挂载为 0
     uint64_t cardSize();
     uint64_t totalBytes();
     uint64_t usedBytes();
@@ -62,6 +69,10 @@ SDState  get_sd_state(bool refresh);
 // 成功后由占用方负责 set_sd_state(SDState::Idle) 释放。
 bool     sd_try_claim(SDState busy);
 const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
+// 开机后台挂载：System 初始化（user_outputs 已置高）后调用，
+// 先把 CS 拉高防误选，延时等电源稳定再在低优先级任务里挂载，
+// 用户打开网页时卡通常已挂好，不用在请求里现挂现等。
+void     sd_start_boot_mount();
 SDState  set_sd_state(SDState state);
 void     listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client);
 boolean  openFile(fs::FS& fs, const char* path);

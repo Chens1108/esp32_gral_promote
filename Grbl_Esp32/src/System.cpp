@@ -125,6 +125,13 @@ void system_ini() {  // Renamed from system_init() due to conflict with esp32 fi
 #    endif
 #endif
 
+#ifdef ENABLE_SD_CARD
+    // SD 开机后台挂载：必须在 user_outputs 置高之后（其中可能
+    // 有 SD 模块的供电/使能）。任务内部延时等电源稳定再挂，
+    // 用户打开网页时卡通常已挂好，不用在请求里现挂现等。
+    sd_start_boot_mount();
+#endif
+
     // Setup M67 Pins
     myAnalogOutputs[0] = new UserOutput::AnalogOutput(0, USER_ANALOG_PIN_0, USER_ANALOG_PIN_0_FREQ);
     myAnalogOutputs[1] = new UserOutput::AnalogOutput(1, USER_ANALOG_PIN_1, USER_ANALOG_PIN_1_FREQ);

@@ -108,7 +108,8 @@ boolean closeFile() {
     sd_current_line_number = 0;
     myFile.close();  // 状态还是 BusyPrinting 时关，别人抢不进来
     set_sd_state(SDState::Idle);
-    SD.end();  // 若这时已被别人占用，end() 会自己放弃卸载，挂载保留
+    // 不卸载：保持挂载，下次访问免重挂（见 SDCard.h end() 说明）。
+    // 拔卡由 get_sd_state 探活发现后真卸载。
     return true;
 }
 
@@ -177,12 +178,68 @@ static bool          sd_mounted = false;
 // 的卡卸掉，而 sd_mounted 还是 true，从此永远挂不回来。
 // sd_mux 只保护这几个标志的查-改原子性，不在临界区里做挂载。
 static volatile bool sd_mounting = false;
-// 无卡/挂载失败负缓存：失败后 5 秒内 get_sd_state 直接报
-// NotPresent，不再每次状态查询都跑 3 次 sdmmc 挂载尝试
-// （网页 2 秒轮询时无卡会反复卡住几百毫秒）。插卡后最多等 5 秒。
+// 无卡/挂载失败负缓存：失败后短时间内 get_sd_state 直接报
+// NotPresent，避免无卡时每次查询都跑完整挂载阶梯。旧值 5 秒
+// 太长：用户手动重扫落在窗口内会拿到假的"无卡"且网页还会
+// 缓存这个结果，看起来就是"扫几次才识别"。1.5 秒足够防风暴
+// （无卡时 CMD0 无应答、阶梯本身失败很快），插卡后最多等 1.5 秒。
 static uint32_t sd_mount_fail_ms    = 0;
 static bool     sd_mount_fail_valid = false;
 static portMUX_TYPE  sd_mux      = portMUX_INITIALIZER_UNLOCKED;
+// 上次挂载成功用的频率（kHz），下次优先用它，免得每次都从
+// 高频试起、白白失败一轮。0 = 还没成功过。
+static uint32_t sd_last_good_freq_khz = 0;
+static uint32_t sd_mounted_freq_khz   = 0;
+// 最近一次探活/挂载成功时刻。get_sd_state 每次被调用都打开
+// 根目录探活的话，网页连发几个接口就要重复读目录；1.5 秒内
+// 刚确认过活着就跳过探活（拔卡最多晚 1.5 秒发现，可接受）。
+static uint32_t sd_last_ok_ms = 0;
+// 容量缓存：f_getfree 在 FSINFO 失效时要扫整张 FAT（老卡可达
+// 上百 KB、1MHz 下秒级），而 totalBytes/usedBytes 旧代码各扫
+// 一遍。合并成一次计算并缓存 3 秒，上传释放占用时失效。
+static uint64_t sd_space_total    = 0;
+static uint64_t sd_space_used     = 0;
+static uint32_t sd_space_ms       = 0;
+static bool     sd_space_valid    = false;
+
+// 挂载前引脚预备。IDF 3.2 的 sdspi 驱动不做 SD 规范要求的
+// 上电序列（CS/MOSI 拉高、发 >=74 个时钟再 CMD0），FluidNC
+// 用的新版 IDF 驱动做了，这就是同硬件 FluidNC 能认、本固件
+// 时认时不认的主要差别。卡座若没上拉电阻，MISO 浮空也会让
+// CMD0 应答不可靠，所以这里一并开内部上拉。
+// 每次挂载尝试前都做：上次失败可能把卡留在半截事务里，
+// CS 拉高 + 一串时钟能让卡回到空闲态再重新 CMD0。
+static void sd_prepare_pins() {
+    const gpio_num_t miso = (gpio_num_t)GRBL_SPI_MISO;
+    const gpio_num_t mosi = (gpio_num_t)GRBL_SPI_MOSI;
+    const gpio_num_t sck  = (gpio_num_t)GRBL_SPI_SCK;
+    const gpio_num_t cs   = (gpio_num_t)GRBL_SPI_SS;
+    // 先断开 GPIO 矩阵（上次挂载/卸载后引脚可能还连着 SPI
+    // 外设，不 reset 的话 gpio_set_level 驱动不到焊盘）。
+    gpio_reset_pin(miso);
+    gpio_reset_pin(mosi);
+    gpio_reset_pin(sck);
+    gpio_reset_pin(cs);
+    gpio_set_direction(miso, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(miso, GPIO_PULLUP_ONLY);
+    gpio_set_direction(mosi, GPIO_MODE_OUTPUT);
+    gpio_set_pull_mode(mosi, GPIO_PULLUP_ONLY);
+    gpio_set_direction(sck, GPIO_MODE_OUTPUT);
+    gpio_set_pull_mode(sck, GPIO_PULLDOWN_ONLY);  // SPI mode0 时钟空闲低
+    gpio_set_direction(cs, GPIO_MODE_OUTPUT);
+    gpio_set_pull_mode(cs, GPIO_PULLUP_ONLY);
+    gpio_set_level(cs, 1);    // 不选中
+    gpio_set_level(mosi, 1);  // 规范要求 dummy clocks 期间 MOSI 高
+    gpio_set_level(sck, 0);
+    // 96 个 dummy clocks（约 250kHz），覆盖规范的 >=74 个。
+    for (int i = 0; i < 96; i++) {
+        gpio_set_level(sck, 1);
+        delayMicroseconds(2);
+        gpio_set_level(sck, 0);
+        delayMicroseconds(2);
+    }
+    delay(1);  // 给卡一点稳定时间再进 CMD0
+}
 
 bool sd_try_claim(SDState busy) {
     bool ok = false;
@@ -201,7 +258,89 @@ bool SdMmcFS::isMounted() {
     return sd_mounted;
 }
 
+uint32_t SdMmcFS::mountedFreqKhz() {
+    return sd_mounted ? sd_mounted_freq_khz : 0;
+}
+
+// 挂载后读校验：mount 成功只说明 CMD0/ACMD41（400kHz 初始化
+// 阶段）通了，升到目标频率后数据传输可能因信号完整性出错，
+// 表现为"识别成功但文件/字体读不出"。这里在目标频率下把根
+// 目录列两遍比对条目数与名字哈希，再把根目录第一个文件读
+// 两遍比对内容，不一致就判该频率不可用、由调用方降频重试。
+// 空卡（根目录无条目）视为校验通过。
+static bool sd_verify_mounted() {
+    String   firstFile;
+    uint32_t firstSize = 0;
+    uint32_t prevCount = 0;
+    uint32_t prevHash  = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        File root = SD.open("/");
+        if (!root || !root.isDirectory()) {
+            if (root) {
+                root.close();
+            }
+            return false;
+        }
+        uint32_t count = 0;
+        uint32_t hash  = 5381;
+        File     entry = root.openNextFile();
+        while (entry && count < 64) {
+            const char* name = entry.name();
+            if (name) {
+                for (const char* p = name; *p; p++) {
+                    hash = hash * 33 + (uint8_t)*p;
+                }
+                if (pass == 0 && firstFile.length() == 0 && !entry.isDirectory() &&
+                    entry.size() > 0) {
+                    firstFile = name;  // VFSImpl 的 name() 是完整路径
+                    firstSize = entry.size();
+                }
+            }
+            count++;
+            entry.close();
+            entry = root.openNextFile();
+        }
+        if (entry) {
+            entry.close();
+        }
+        root.close();
+        if (pass == 0) {
+            prevCount = count;
+            prevHash  = hash;
+        } else if (count != prevCount || hash != prevHash) {
+            return false;
+        }
+    }
+    if (firstFile.length() == 0) {
+        return true;  // 根目录没有文件可读，目录两遍一致即通过
+    }
+    // 同一文件读两遍比对：单遍读成功不代表数据没错位。
+    static uint8_t bufA[512];
+    static uint8_t bufB[512];
+    size_t         want = firstSize > sizeof(bufA) ? sizeof(bufA) : firstSize;
+    for (int pass = 0; pass < 2; pass++) {
+        File f = SD.open(firstFile, FILE_READ);
+        if (!f || f.isDirectory()) {
+            if (f) {
+                f.close();
+            }
+            return false;
+        }
+        int v = f.read(pass == 0 ? bufA : bufB, want);
+        f.close();
+        if (v != (int)want) {
+            return false;
+        }
+    }
+    return memcmp(bufA, bufB, want) == 0;
+}
+
 bool SdMmcFS::begin() {
+    uint32_t freq = sd_last_good_freq_khz ? sd_last_good_freq_khz : (GRBL_SPI_FREQ / 1000);
+    return begin_at(freq);
+}
+
+bool SdMmcFS::begin_at(uint32_t freq_khz) {
     portENTER_CRITICAL(&sd_mux);
     if (sd_mounted) {
         portEXIT_CRITICAL(&sd_mux);
@@ -215,9 +354,10 @@ bool SdMmcFS::begin() {
     }
     sd_mounting = true;
     portEXIT_CRITICAL(&sd_mux);
+    sd_prepare_pins();  // 上电序列+上拉，见函数注释
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot         = HSPI_HOST;
-    host.max_freq_khz = GRBL_SPI_FREQ / 1000;  // 与 FluidNC 一致 1MHz
+    host.max_freq_khz = (int)freq_khz;
 
     sdspi_slot_config_t slot = SDSPI_SLOT_CONFIG_DEFAULT();
     slot.gpio_miso           = (gpio_num_t)GRBL_SPI_MISO;
@@ -246,19 +386,38 @@ bool SdMmcFS::begin() {
         esp_vfs_fat_sdmmc_unmount();
         sd_card = NULL;
         snprintf(sd_mount_error, sizeof(sd_mount_error),
-                 "sdmmc mount failed: %s (0x%x)", esp_err_to_name(err), (unsigned)err);
+                 "sdmmc mount failed: %s (0x%x) at %lu kHz", esp_err_to_name(err),
+                 (unsigned)err, (unsigned long)freq_khz);
         sd_mounting = false;
         return false;
     }
     _impl->mountpoint("/sd");
-    sd_mounted          = true;
-    sd_mount_fail_valid = false;
-    sd_mount_error[0] = '\0';
-    sd_mounting       = false;
+    if (!sd_verify_mounted()) {
+        // 挂上了但目标频率下读数据不可靠：卸掉让调用方降频重试，
+        // 不能把这种半通状态报成 Idle（文件/字体会时有时无）。
+        _impl->mountpoint(NULL);
+        esp_vfs_fat_sdmmc_unmount();
+        sd_card = NULL;
+        snprintf(sd_mount_error, sizeof(sd_mount_error),
+                 "SD read verify failed at %lu kHz", (unsigned long)freq_khz);
+        sd_mounting = false;
+        return false;
+    }
+    sd_mounted            = true;
+    sd_mounted_freq_khz   = freq_khz;
+    sd_last_good_freq_khz = freq_khz;
+    sd_last_ok_ms         = millis();
+    sd_space_valid        = false;
+    sd_mount_fail_valid   = false;
+    sd_mount_error[0]     = '\0';
+    sd_mounting           = false;
     return true;
 }
 
-void SdMmcFS::end() {
+void SdMmcFS::end(bool force) {
+    if (!force) {
+        return;  // 旧调用方习惯用完卸载；保持挂载，见 SDCard.h
+    }
     portENTER_CRITICAL(&sd_mux);
     if (!sd_mounted || sd_mounting ||
         (sd_state != SDState::Idle && sd_state != SDState::NotPresent)) {
@@ -274,9 +433,13 @@ void SdMmcFS::end() {
     portEXIT_CRITICAL(&sd_mux);
     _impl->mountpoint(NULL);
     esp_vfs_fat_sdmmc_unmount();
-    sd_card     = NULL;
-    sd_mounted  = false;
-    sd_mounting = false;
+    sd_card             = NULL;
+    sd_mounted          = false;
+    sd_mounted_freq_khz = 0;
+    sd_last_ok_ms       = 0;
+    sd_space_valid      = false;
+    sd_mounting         = false;
+    sd_prepare_pins();  // CS 拉高+上拉，插回的卡从干净状态开始
 }
 
 uint64_t SdMmcFS::cardSize() {
@@ -306,20 +469,35 @@ static bool sd_fatfs_space(uint64_t* total, uint64_t* used) {
     return false;
 }
 
+// total/used 共用一次 f_getfree 并缓存 3 秒（见 sd_space_* 注释）。
+// 调用方须已 claim SD（或挂载流程内），与旧接口约定一致。
+static bool sd_space_cached(uint64_t* total, uint64_t* used) {
+    if (!sd_mounted) {
+        return false;
+    }
+    if (sd_space_valid && (uint32_t)(millis() - sd_space_ms) < 3000) {
+        *total = sd_space_total;
+        *used  = sd_space_used;
+        return true;
+    }
+    if (!sd_fatfs_space(total, used)) {
+        return false;
+    }
+    sd_space_total = *total;
+    sd_space_used  = *used;
+    sd_space_ms    = millis();
+    sd_space_valid = true;
+    return true;
+}
+
 uint64_t SdMmcFS::totalBytes() {
     uint64_t total = 0, used = 0;
-    if (!sd_mounted || !sd_fatfs_space(&total, &used)) {
-        return 0;
-    }
-    return total;
+    return sd_space_cached(&total, &used) ? total : 0;
 }
 
 uint64_t SdMmcFS::usedBytes() {
     uint64_t total = 0, used = 0;
-    if (!sd_mounted || !sd_fatfs_space(&total, &used)) {
-        return 0;
-    }
-    return used;
+    return sd_space_cached(&total, &used) ? used : 0;
 }
 
 SdMmcFS SD;
@@ -333,7 +511,7 @@ SDState get_sd_state(bool refresh) {
     if (SDCARD_DET_PIN != UNDEFINED_PIN) {
         if (digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL && !sd_mounting) {
             if (SD.isMounted()) {
-                SD.end();  // 卡已拔：卸掉旧挂载，插回后才能真重挂
+                SD.end(true);  // 卡已拔：卸掉旧挂载，插回后才能真重挂
             }
             sd_state = SDState::NotPresent;
             return sd_state;
@@ -349,10 +527,17 @@ SDState get_sd_state(bool refresh) {
     // 已挂载：先探活再报 Idle。没有 CD 引脚时拔卡不会有任何
     // 信号，旧代码 sd_mounted 永远 true、所有操作对着已拔的卡
     // 失败还报 mounted。探活 = 打开根目录，失败即失效挂载
-    // （SD.end 卸载 VFS），并记负缓存，5 秒后才允许重挂。
+    // （end(true) 真卸载 VFS），并记负缓存，1.5 秒后允许重挂。
     // 探活期间把状态占为 BusyParsing，防另一任务同时 claim
     // 后与探活并发碰卡；探活成功恢复 Idle。
+    // 1.5 秒内刚探活/挂载成功过则跳过探活，网页连发接口时
+    // 不重复读根目录。
     portENTER_CRITICAL(&sd_mux);
+    if (sd_state == SDState::Idle && sd_mounted && !sd_mounting &&
+        sd_last_ok_ms != 0 && (uint32_t)(millis() - sd_last_ok_ms) < 1500) {
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::Idle;
+    }
     if (sd_state == SDState::Idle && sd_mounted && !sd_mounting) {
         sd_state = SDState::BusyParsing;
         portEXIT_CRITICAL(&sd_mux);
@@ -362,13 +547,14 @@ SDState get_sd_state(bool refresh) {
             root.close();
         }
         if (alive) {
-            sd_state = SDState::Idle;
+            sd_last_ok_ms = millis();
+            sd_state      = SDState::Idle;
             return SDState::Idle;  // 已挂载且活着，绝不卸载重挂
         }
-        // 卡已拔/无响应：先置 NotPresent（SD.end 只允许 Idle/
+        // 卡已拔/无响应：先置 NotPresent（end(true) 只允许 Idle/
         // NotPresent 时卸载），再卸载失效挂载。
         sd_state = SDState::NotPresent;
-        SD.end();
+        SD.end(true);
         snprintf(sd_mount_error, sizeof(sd_mount_error), "SD card not responding (removed?)");
         sd_mount_fail_ms    = millis();
         sd_mount_fail_valid = true;
@@ -384,8 +570,8 @@ SDState get_sd_state(bool refresh) {
         portEXIT_CRITICAL(&sd_mux);
         return SDState::BusyParsing;
     }
-    // 负缓存：上次挂载失败 5 秒内直接报无卡，不重试挂载
-    if (sd_mount_fail_valid && (uint32_t)(millis() - sd_mount_fail_ms) < 5000) {
+    // 负缓存：上次挂载失败 1.5 秒内直接报无卡，不重试挂载
+    if (sd_mount_fail_valid && (uint32_t)(millis() - sd_mount_fail_ms) < 1500) {
         portEXIT_CRITICAL(&sd_mux);
         sd_state = SDState::NotPresent;
         return SDState::NotPresent;
@@ -393,21 +579,35 @@ SDState get_sd_state(bool refresh) {
     sd_state = SDState::BusyParsing;
     portEXIT_CRITICAL(&sd_mux);
 
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (attempt > 0) {
-            delay(100);
+    // 频率阶梯：先上次成功频率（或最高频 GRBL_SPI_FREQ），
+    // 同频再试一次（初始化偶发失败时第二次常能过），然后
+    // 降到 1MHz、400kHz（初始化速度，信号完整性最宽容）。
+    // 每档 begin_at 内部都做上电序列+挂后读校验，校验不过
+    // 也算失败降频。间隔递增给卡恢复时间。旧代码固定 1MHz
+    // 连试 3 次间隔 100ms：初始化时序不对时 3 次全灭、频率
+    // 不对时也全灭，且 1MHz 让字体扫描慢到分钟级。
+    const uint32_t maxKhz = GRBL_SPI_FREQ / 1000;
+    uint32_t       plan[4];
+    plan[0] = sd_last_good_freq_khz ? sd_last_good_freq_khz : maxKhz;
+    plan[1] = maxKhz;
+    plan[2] = maxKhz < 1000 ? maxKhz : 1000;
+    plan[3] = 400;
+    const uint32_t backoffMs[4] = { 0, 150, 300, 600 };
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (backoffMs[attempt]) {
+            delay(backoffMs[attempt]);
         }
-        if (SD.begin()) {
+        if (SD.begin_at(plan[attempt])) {
             sd_state = SDState::Idle;
             grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
-                           "SD card mounted: %llu MB (sdmmc, attempt %d, %lu Hz)",
+                           "SD card mounted: %llu MB (sdmmc, attempt %d, %lu kHz)",
                            SD.cardSize() / (1024ULL * 1024ULL), attempt + 1,
-                           (unsigned long)GRBL_SPI_FREQ);
+                           (unsigned long)SD.mountedFreqKhz());
             return sd_state;
         }
     }
     sd_state            = SDState::NotPresent;
-    sd_mount_fail_ms    = millis();  // 负缓存 5 秒，见上
+    sd_mount_fail_ms    = millis();  // 负缓存 1.5 秒，见上
     sd_mount_fail_valid = true;
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
                    sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
@@ -415,8 +615,40 @@ SDState get_sd_state(bool refresh) {
 }
 
 SDState set_sd_state(SDState state) {
+    if (state == SDState::Idle) {
+        // 刚完成一次 SD 操作且卡还活着：刷新探活时刻，紧接着
+        // 的状态查询不用再打开根目录探活。上传后容量变了，
+        // 让容量缓存失效，下次列表重新算 used。
+        if (sd_mounted) {
+            sd_last_ok_ms = millis();
+        }
+        if (sd_state == SDState::BusyUploading) {
+            sd_space_valid = false;
+        }
+    }
     sd_state = state;
     return sd_state;
+}
+
+// 开机后台挂载任务：等电源/user_outputs 稳定后挂一次。
+// 挂载失败也没关系，负缓存 1.5 秒后网页请求会再触发阶梯重试，
+// 不会像旧代码那样等用户打开页面才在请求里现挂（还要跟网页
+// 的 10 秒超时赛跑）。
+static void sd_boot_mount_task(void* arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    get_sd_state(true);
+    vTaskDelete(NULL);
+}
+
+void sd_start_boot_mount() {
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    started = true;
+    sd_prepare_pins();  // 立刻 CS 拉高+上拉，防开机期间误选卡
+    xTaskCreatePinnedToCore(sd_boot_mount_task, "sd_mount", 8192, NULL, 1, NULL, 0);
 }
 
 void sd_get_current_filename(char* name) {
