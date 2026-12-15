@@ -8575,7 +8575,11 @@
             || (typeof fileListLoading !== "undefined" && fileListLoading)) {
           return "busy";
         }
-        const info = await checkFontLibrary(true).catch(() => null);
+        // 不 force：字体库只上电扫一次，探测只读固件缓冲
+        // （忙/拔卡状态固件实时回），不触发全量重扫
+        fontStatusInfo = null;
+        fontStatusFailAt = 0;
+        const info = await checkFontLibrary(false).catch(() => null);
         if (info && typeof info.mounted === "boolean") {
           if (!info.mounted) return "absent";
           return info.busy ? "busy" : "ready";
@@ -9428,8 +9432,9 @@
       let fontLibsPolls = 0;  // 字数无进展轮询次数（防无限轮询）
       let fontLibsLastGlyphs = -1;
       // 首次刷新成功且字数统计完成的结果缓存下来：切页签
-      // 直接用缓存秒显；手动刷新、上传或删库后 force 强制
-      // 固件重扫，60 秒静默刷新非 force 读快照更新缓存。
+      // 直接用缓存秒显；上传/删库后固件只扫那一个库更新
+      // 缓冲，网页清本地缓存读新缓冲；只有手动刷新才 force
+      // 全量重扫。60 秒静默刷新非 force 读快照，不触发扫描。
       // 统计未完成（glyphsPending）不进缓存，轮询续数到
       // 完成为止；快照字数已完整（无 pending）不轮询
       let fontLibsCache = null;
@@ -9606,9 +9611,13 @@
               log("ok", "已删除字体库 " + lib.name);
               clearFontCaches(true);
               fontStatusInfo = null;
-              checkFontLibrary(true).then(() => refreshFontOptions())
+              fontStatusFailAt = 0;
+              // 固件只扫被删的那个库更新缓冲，这里读缓冲即可，
+              // 不 force 全量重扫
+              checkFontLibrary(false).then(() => refreshFontOptions())
                 .catch(() => {});
-              refreshFontLibs(true);
+              fontLibsCache = null;
+              refreshFontLibs(false);
               refreshStrokes().catch(() => {});
             } else {
               del.disabled = false;
@@ -9745,19 +9754,24 @@
         if (done > 0) clearFontCaches(true);
         if (failed && done > 0) {
           fontStatusInfo = null;
-          checkFontLibrary(true).then(() => refreshFontOptions())
+          fontStatusFailAt = 0;
+          checkFontLibrary(false).then(() => refreshFontOptions())
             .catch(() => {});
           refreshStrokes().catch(() => {});
         }
         if (!failed) {
           log("ok", "字体库 " + lib + " 上传完成（" + entries.length + " 个文件）");
           fontStatusInfo = null;
-          await checkFontLibrary(true);
+          fontStatusFailAt = 0;
+          // 固件只扫刚上传的这个库更新缓冲，读缓冲不 force
+          await checkFontLibrary(false);
           refreshFontOptions();
           refreshStrokes().catch(() => {});
         }
-        refreshFontLibs(true);
+        fontLibsCache = null;
+        refreshFontLibs(false);
       }
+      // 手动刷新是明确要求，才 force 固件全量重扫字体库
       $("btnFontLibRefresh").addEventListener("click",
         () => refreshFontLibs(true));
       const fontUploadClick = (inputId) => () => {

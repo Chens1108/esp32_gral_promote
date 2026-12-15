@@ -967,32 +967,40 @@ namespace WebUI {
     // 任务栈总共 8KB，所以 static。只在网页任务、且 claim SD
     // 期间使用，不存在并发重入。
     static FontLibInfo font_libs_buf[17];
-    // 发现结果 30 秒缓存：扫根目录+每库两级目录在慢卡上要
-    // 秒级，而固件 HTTP 单线程，扫一次堵全部请求。网页启动
-    // 连发 /fontdata/status 与 /fonts/list 只扫一次；字体
-    // 上传/删库时经 glyph_cache_invalidate 失效；用户点
-    // 重新检测带 ?force=1 绕过缓存（换卡后立刻能认）。
+    // 发现结果按卡常驻缓存（老老鼠定版策略）：字体库只在
+    // 上电（或换卡）时全扫一次，之后不周期重扫——扫根目录
+    // +每库两级目录在慢卡上要秒级、字数统计更久。上传/删除
+    // 一个库只重扫那一个库并更新本缓冲（见 font_request_
+    // rescan）；手动重新检测带 ?force=1 才全量重扫。
     // 不完整结果（deadline 到期/扫描上限截断，可能漏库漏片）
-    // 不进缓存：旧代码一律缓存 30 秒，慢卡首次扫描超时回的
-    // 空/半截库表被网页当真 30 秒，表现为字体识别不出。
-    // 本次仍回已扫到的部分，下次请求重新发现。
+    // 不进缓存：本次回已扫到的部分，下轮预扫描重试到完整。
     static uint32_t font_libs_cache_ms    = 0;
     static int      font_libs_cache_count = 0;
     static bool     font_libs_cache_valid = false;
     static uint32_t font_libs_cache_gen   = 0;  // 生成时的挂载代次
+    static uint32_t font_libs_cache_card  = 0;  // 生成时的卡身份，同一张卡重挂仍命中
     // 定义在字体库管理段；前面的删文件/上传接口也要失效缓存
     static void glyph_cache_invalidate(const String& pathPrefix);
+    // 缓冲是否对应当前卡：卡身份对得上（同一张卡拔插/重挂
+    // 不重扫）；卡身份读不出（0）时退回挂载代次比对。
+    static bool font_libs_cache_current() {
+        if (!font_libs_cache_valid) {
+            return false;
+        }
+        uint32_t card = sd_card_id();
+        if (card && font_libs_cache_card) {
+            return card == font_libs_cache_card;
+        }
+        return font_libs_cache_gen == sd_card_generation();
+    }
     static int      discover_font_libs_cached(bool force = false) {
-        // 换卡/重挂后代次变了，30 秒内的旧发现结果作废重扫，
-        // 不用等缓存过期或用户点重新检测。
-        if (!force && font_libs_cache_valid &&
-            font_libs_cache_gen == sd_card_generation() &&
-            (uint32_t)(millis() - font_libs_cache_ms) < 30000) {
+        if (!force && font_libs_cache_current()) {
             return font_libs_cache_count;
         }
         font_libs_cache_count = discover_font_libs(font_libs_buf, 17);
         font_libs_cache_ms    = millis();
         font_libs_cache_gen   = sd_card_generation();
+        font_libs_cache_card  = sd_card_id();
         font_libs_cache_valid = !font_discover_incomplete;
         return font_libs_cache_count;
     }
@@ -1000,11 +1008,15 @@ namespace WebUI {
     // ---- 上电预扫描快照缓存 ----
     // 四个列表接口（/fontdata/status、/fonts/list、/sd/list 整
     // 棵目录树、/flash/list）的 JSON 快照：后台在 handle() 空闲时预
-    // 扫（开机约 1.5s 首扫、之后每 10 分钟，见 prescan_tick），
-    // 网页打开直接回快照，不再每次现扫堵单线程 HTTP。TTL
-    // 11 分钟（比预扫描间隔略长，免得网页请求撞上刚过期快照
-    // 触发 handler 现扫）；未挂载结果只缓存 5s，插卡后尽快
-    // 认；busy 结果不缓存；发现扫描不完整（deadline 到期/截
+    // 扫，网页打开直接回快照，不再每次现扫堵单线程 HTTP。
+    // 扫描策略（老老鼠定版）：字体库只上电（或换卡）全扫一
+    // 次、字数全数完进缓冲，之后不周期扫字体库，上传/删除
+    // 一个库只扫那一个库更新缓冲；SD 整树/Flash 上电扫一次、
+    // 之后每 10 分钟重扫（见 prescan_tick）。字体快照无 TTL
+    // （按卡身份认，换卡失效）；SD/Flash 快照 TTL 11 分钟
+    // （比预扫描间隔略长，免得撞上刚过期快照现扫）；未挂载
+    // 结果只缓存 5s，插卡后尽快认；busy 结果不缓存；发现
+    // 扫描不完整（deadline 到期/截
     // 断）不缓存，免得半截库表被当真；fonts 的
     // glyphsPending=true 时 handler 不回缓存（须
     // 重扫续数，否则网页轮询永远推进不了字数），后台则继续数
@@ -1018,6 +1030,7 @@ namespace WebUI {
         String   json;
         uint32_t ms            = 0;  // 生成时刻
         uint32_t gen           = 0;  // 生成时挂载代次，换卡/重挂失效
+        uint32_t card          = 0;  // 生成时卡身份，字体快照按它认（同卡重挂不失效）
         bool     valid         = false;
         bool     mounted       = true;   // false=未挂载结果，TTL 缩短
         bool     glyphsPending = false;  // 仅 fonts 快照用
@@ -1031,6 +1044,22 @@ namespace WebUI {
         return snap.valid && snap.gen == sd_card_generation() &&
                (uint32_t)(millis() - snap.ms) <
                    (snap.mounted ? SNAP_TTL_MS : SNAP_TTL_NOCARD_MS);
+    }
+    // 字体快照无 TTL：上电扫完一直用，上传/删库时单库更新
+    // 缓冲；只有换卡（卡身份变）/拔卡才失效，未挂载结果
+    // 仍只缓存 5s 以便插卡后尽快认。
+    static bool snap_fresh_font(const PrescanSnap& snap) {
+        if (!snap.valid) {
+            return false;
+        }
+        if (!snap.mounted) {
+            return (uint32_t)(millis() - snap.ms) < SNAP_TTL_NOCARD_MS;
+        }
+        uint32_t card = sd_card_id();
+        if (card && snap.card) {
+            return card == snap.card;
+        }
+        return snap.gen == sd_card_generation();
     }
     // builder 结果：busy=true 表示 SD 真忙/解析中（不进快照，
     // 后台本阶段稍后重试）；cacheable=false 且非 busy 表示结果
@@ -1048,6 +1077,7 @@ namespace WebUI {
         snap.json          = json;
         snap.ms            = millis();
         snap.gen           = sd_card_generation();
+        snap.card          = sd_card_id();
         snap.mounted       = b.mounted;
         snap.glyphsPending = b.glyphsPending;
         snap.valid         = true;
@@ -1086,18 +1116,55 @@ namespace WebUI {
         return nullptr;
     }
     static void snap_sd_invalidate_all() { snap_sd_dir_count = 0; }
-    // 失效入口（各 mutation handler 调用）：SD 内容变了整树列表
-    // 与字体两表都可能变；Flash 增删只动 flash 表。
-    static void snap_invalidate_sd() {
-        snap_sd_invalidate_all();
-        snap_fonts.valid    = false;
-        snap_fontdata.valid = false;
-    }
+    // 失效入口：SD 内容变了只失效整树列表，字体表走单库
+    // 待扫更新缓冲（不全量失效）；Flash 增删只动 flash 表。
     static void snap_invalidate_fonts() {
         snap_fonts.valid    = false;
         snap_fontdata.valid = false;
     }
     static void snap_invalidate_flash() { snap_flash.valid = false; }
+    // 字体库上电全扫是否已完成（发现完整+字数全数完），按卡
+    // 身份记：同一张卡重挂不重扫，换卡自动重扫一次。完成
+    // 后预扫描周期轮只扫 SD 整树/Flash，不再碰字体库。
+    static bool     font_boot_done = false;
+    static uint32_t font_boot_card = 0;
+    static bool font_boot_current() {
+        return font_boot_done && font_boot_card != 0 &&
+               font_boot_card == sd_card_id();
+    }
+    // 单库待扫队列：上传/删除一个字体库只登记那一个库，
+    // 由预扫描或下一个字体接口只扫它并更新缓冲+快照，其余
+    // 库不扫。登记时调用方还占着 SD（上传/删除 handler 内），
+    // 这里只记名不碰卡。队列满（极少）退回全量失效重扫。
+    struct FontRescanReq {
+        String lib;
+        String path;
+        bool   scanned = false;  // 目录已扫、只剩字数续数时不重扫目录
+    };
+    static FontRescanReq font_rescan_queue[8];
+    static int           font_rescan_count = 0;
+    static void font_request_rescan(const String& lib, const String& path) {
+        for (int i = 0; i < font_rescan_count; i++) {
+            if (font_rescan_queue[i].lib == lib) {
+                font_rescan_queue[i].path    = path;  // 同库多次分片上传只扫一次
+                font_rescan_queue[i].scanned = false;  // 又有新分片，目录要重扫
+                return;
+            }
+        }
+        if (font_rescan_count >= 8) {
+            font_libs_cache_valid = false;
+            font_boot_done        = false;
+            snap_invalidate_fonts();
+            return;
+        }
+        font_rescan_queue[font_rescan_count].lib     = lib;
+        font_rescan_queue[font_rescan_count].path    = path;
+        font_rescan_queue[font_rescan_count].scanned = false;
+        font_rescan_count++;
+    }
+    // 执行单库待扫（定义在 build_fonts_json 之后）；返回
+    // true=队列已清（含字数数完），false=忙/字数未完下轮续。
+    static bool font_apply_pending_rescan(bool waitClaim, uint32_t countBudgetMs);
     // builder 共用 claim：waitClaim=true 走等待式 claim（handler
     // 用，撞上挂载/解析等它完成，不回 busy+空表）；false 只试
     // 一次（后台用，忙就跳过本阶段下轮再来，绝不堵网页任务等
@@ -2544,7 +2611,21 @@ namespace WebUI {
             return;
         }
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
-        if (!force && snap_fresh(snap_fontdata)) {
+        if (!force && font_rescan_count > 0) {
+            font_apply_pending_rescan(true, 2500);  // 只扫待扫的那个库
+        }
+        // 快照无 TTL，但忙/拔卡状态要实时：书写/上传中回 busy
+        // （网页保留已知库列表），不拿旧快照冒充空闲。
+        SDState live = get_sd_state(false);
+        if (!force && (live == SDState::BusyPrinting ||
+                       live == SDState::BusyUploading)) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              "{\"mounted\":true,\"busy\":true,\"libraries\":[]}");
+            return;
+        }
+        if (!force && live != SDState::NotPresent &&
+            snap_fresh_font(snap_fontdata)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
                               snap_cached_json(snap_fontdata));
@@ -2644,6 +2725,13 @@ namespace WebUI {
         // busy 不缓存；发现不完整（可能漏库漏片）也不缓存，
         // 下次请求/预扫描重扫，不把半截库表当真。
         build.cacheable = !busy && (!claimed || !font_discover_incomplete);
+        if (force && claimed && build.cacheable) {
+            // 刚全量发现过，待扫队列的目录扫描已被覆盖，
+            // 只剩字数续数（若有）不用重扫目录
+            for (int i = 0; i < font_rescan_count; i++) {
+                font_rescan_queue[i].scanned = true;
+            }
+        }
         return build;
     }
 
@@ -3918,15 +4006,55 @@ namespace WebUI {
         }
         // SD 文件增删后整树列表/容量已变，快照恒失效。
         snap_sd_invalidate_all();
-        // 只有真动了字体（命中字数条目，或路径像字体文件/目录）
-        // 才失效发现缓存与字体快照：脱机每传一次 writing.gcode
-        // 都清的话，下次查字体状态要全量重扫目录。
+        // 动了字体只登记那一个库待扫（扫它一个更新缓冲），
+        // 不全量失效：脱机每传一次 writing.gcode 都清的话，
+        // 下次查字体状态要全量重扫目录。路径解析不出库名
+        // 又确实像字体时才退回全量失效+上电式重扫一次。
         String lower = pathPrefix;
         lower.toLowerCase();
-        if (hit || lower.indexOf("font") >= 0 ||
-            lower.endsWith(".json") || lower.endsWith(".json.gz")) {
-            font_libs_cache_valid = false;
-            snap_invalidate_fonts();
+        bool fontish = hit || lower.indexOf("font") >= 0 ||
+                       lower.endsWith(".json") ||
+                       lower.endsWith(".json.gz");
+        if (fontish) {
+            String path = pathPrefix;
+            if (!path.startsWith("/")) {
+                path = "/" + path;
+            }
+            int    s1    = path.indexOf('/', 1);
+            String first = s1 > 0 ? path.substring(1, s1)
+                                  : path.substring(1);
+            String rest  = s1 > 0 ? path.substring(s1 + 1) : String("");
+            String firstLower = first;
+            firstLower.toLowerCase();
+            if (firstLower == "fontdata") {
+                font_request_rescan("fontdata", "/fontdata");
+            } else if (firstLower == "fonts" && !rest.length()) {
+                // 整个 /fonts 目录被删/建，单库更新覆盖不了
+                font_libs_cache_valid = false;
+                font_boot_done        = false;
+                snap_invalidate_fonts();
+            } else if (firstLower == "fonts" && rest.length()) {
+                int    s2  = rest.indexOf('/');
+                String lib = s2 > 0 ? rest.substring(0, s2) : rest;
+                if (valid_font_lib_name(lib)) {
+                    font_request_rescan(lib, "/fonts/" + lib);
+                } else {
+                    font_libs_cache_valid = false;
+                    font_boot_done        = false;
+                    snap_invalidate_fonts();
+                }
+            } else if (hit || rest.startsWith("medians/") ||
+                       rest == "latin.json" || rest == "latin.json.gz") {
+                // 根目录位置的库（/<库名>/...）
+                if (valid_font_lib_name(first)) {
+                    font_request_rescan(first, "/" + first);
+                }
+            } else if (lower.indexOf("font") >= 0) {
+                font_libs_cache_valid = false;
+                font_boot_done        = false;
+                snap_invalidate_fonts();
+            }
+            // 其余 .json（如配置）与字体无关，不动字体缓冲
         }
         glyph_cache_save();  // 立刻落盘，重启后不吃旧数
     }
@@ -3937,9 +4065,24 @@ namespace WebUI {
             return;
         }
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        if (!force && font_rescan_count > 0) {
+            font_apply_pending_rescan(true, 2500);  // 只扫待扫的那个库
+        }
+        SDState live = get_sd_state(false);
+        if (!force && (live == SDState::BusyPrinting ||
+                       live == SDState::BusyUploading)) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              "{\"mounted\":true,\"busy\":true,\"libraries\":[],"
+                              "\"glyphsPending\":false,\"flash\":{\"exists\":false,"
+                              "\"size\":0,\"name\":\"\"}}");
+            return;
+        }
         // glyphsPending 的快照绝不回：网页靠轮询本接口续数，
-        // 回缓存字数永远不推进。须重扫续数并更新快照。
-        if (!force && snap_fresh(snap_fonts) && !snap_fonts.glyphsPending) {
+        // 回缓存字数永远不推进。须续数（发现走常驻缓冲、只
+        // 数未缓存分片）并更新快照。字体快照无 TTL，按卡认。
+        if (!force && live != SDState::NotPresent &&
+            snap_fresh_font(snap_fonts) && !snap_fonts.glyphsPending) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
                               snap_cached_json(snap_fonts));
@@ -4160,7 +4303,144 @@ namespace WebUI {
         // 快照（带标记），handler 不回它、重扫续数，后台也
         // 继续数到完——快照里最终是完整字数，打开网页直接选。
         build.cacheable = !busy && (!claimed || !font_discover_incomplete);
+        // 发现完整+字数全数完 = 上电全扫完成，之后预扫描不
+        // 再周期扫字体库（单库上传/删除走待扫队列）。
+        if (claimed && build.cacheable && !glyphsPending &&
+            sd_card_id() != 0) {
+            font_boot_done = true;
+            font_boot_card = sd_card_id();
+        }
+        if (force && claimed && build.cacheable) {
+            if (!glyphsPending) {
+                font_rescan_count = 0;  // 全量扫完，待扫队列作废
+            } else {
+                for (int i = 0; i < font_rescan_count; i++) {
+                    font_rescan_queue[i].scanned = true;
+                }
+            }
+        }
         return build;
+    }
+
+    // 执行单库待扫：只扫队列里那几个库的目录、更新发现
+    // 缓冲，再用缓冲重拼两份字体快照（字数只数未缓存分片，
+    // 即刚上传的那个库；其余库字数吃持久缓存）。发现缓冲
+    // 还没建立（上电全扫未完）时不做单库更新，builder 会
+    // 全量发现，本来就在上电扫描里。忙（书写/上传）不执行、
+    // 队列保留；未挂载清队列（插卡后上电全扫会覆盖）。
+    static bool font_apply_pending_rescan(bool waitClaim, uint32_t countBudgetMs) {
+        if (font_rescan_count == 0) {
+            return true;
+        }
+        if (font_libs_cache_current()) {
+            bool    claimed = false;
+            SDState state   = claim_sd_for_build(waitClaim, claimed);
+            if (state == SDState::NotPresent) {
+                font_rescan_count = 0;
+                return true;
+            }
+            if (!claimed) {
+                return false;  // 忙，队列保留下轮再扫
+            }
+            font_discover_incomplete = false;
+            const uint32_t deadline  = millis() + 4000;
+            for (int q = 0; q < font_rescan_count; q++) {
+                if (font_rescan_queue[q].scanned) {
+                    continue;  // 只剩字数续数，目录不重扫
+                }
+                const String& lib  = font_rescan_queue[q].lib;
+                const String& path = font_rescan_queue[q].path;
+                // 与发现流程 pickBest 同口径：规范位置不完整时
+                // 看嵌套一层（解压多套一层），取更完整的。
+                FontLibScan scan     = scan_font_lib(path, deadline);
+                String      bestPath = path;
+                if (!scan.complete()) {
+                    String      nestedPath = path + "/" + lib;
+                    FontLibScan nested     = scan_font_lib(nestedPath, deadline);
+                    if (nested.presentCount > scan.presentCount) {
+                        scan     = nested;
+                        bestPath = nestedPath;
+                    }
+                }
+                // 是否算库与发现口径一致：fontdata/fonts 下的
+                // 目录存在即算，根目录库须有 latin 或 >=4 分片；
+                // 目录已删（删库）则从缓冲移除。
+                bool canonical = lib == "fontdata" ||
+                                 path.startsWith("/fonts/");
+                bool isLib = scan.dirExists &&
+                             (canonical || scan.present[0] ||
+                              scan.presentCount >= 4);
+                int found = -1;
+                for (int i = 0; i < font_libs_cache_count; i++) {
+                    if (font_libs_buf[i].lib == lib) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (!isLib) {
+                    if (found >= 0) {
+                        for (int i = found; i + 1 < font_libs_cache_count; i++) {
+                            font_libs_buf[i] = font_libs_buf[i + 1];
+                        }
+                        font_libs_cache_count--;
+                    }
+                } else if (found >= 0) {
+                    font_libs_buf[found].path = bestPath;
+                    font_libs_buf[found].scan = scan;
+                } else if (font_libs_cache_count < 17) {
+                    FontLibInfo& e = font_libs_buf[font_libs_cache_count++];
+                    e.lib          = lib;
+                    e.path         = bestPath;
+                    e.scan         = scan;
+                } else {
+                    // 缓冲满装不下新库：退回全量发现（极少）
+                    font_libs_cache_valid = false;
+                    font_boot_done        = false;
+                }
+                font_rescan_queue[q].scanned = true;
+            }
+            bool incomplete = font_discover_incomplete;
+            set_sd_state(SDState::Idle);
+            if (incomplete) {
+                // 单库扫描被 deadline 截断，结果可能漏片：
+                // 不更新快照假装完整，队列保留下轮重扫该库。
+                for (int q = 0; q < font_rescan_count; q++) {
+                    font_rescan_queue[q].scanned = false;
+                }
+                return false;
+            }
+            font_libs_cache_ms   = millis();
+            font_libs_cache_gen  = sd_card_generation();
+            font_libs_cache_card = sd_card_id();
+        }
+        // 用更新后的缓冲重拼快照；字数未数完时队列保留，
+        // 下轮只续数（目录已扫过、缓冲已更新，不重扫目录
+        // ——builder 发现走常驻缓冲，只数未缓存分片）。
+        String    json;
+        SnapBuild build = build_fontdata_json(json, false, waitClaim);
+        if (build.busy) {
+            return false;
+        }
+        snap_store(snap_fontdata, json, build);
+        build = build_fonts_json(json, false, waitClaim, countBudgetMs);
+        if (build.busy) {
+            return false;
+        }
+        snap_store(snap_fonts, json, build);
+        if (build.cacheable) {
+            for (int i = 0; i < font_rescan_count; i++) {
+                font_rescan_queue[i].scanned = true;
+            }
+        }
+        if (!build.mounted) {
+            font_rescan_count = 0;
+            return true;
+        }
+        if (build.glyphsPending || !build.cacheable) {
+            return false;  // 字数续数/发现未完整，下轮继续
+        }
+        font_rescan_count = 0;
+        return true;
     }
 
     // POST /fonts/glyphs?path=/fontdata  body=要查的汉字串（UTF-8）
@@ -4536,7 +4816,7 @@ namespace WebUI {
                         SD.remove(tmpPath);
                     }
                 }
-                snap_invalidate_sd();  // 提交分片/新建库目录后列表已变
+                snap_sd_invalidate_all();  // 整树列表已变；字体只扫上传的那个库（已登记待扫）
                 set_sd_state(SDState::Idle);
                 owned = false;
             } else if (aborted && !font_upload_error.length()) {
@@ -4576,10 +4856,14 @@ namespace WebUI {
                 }
             }
         }
-        bool ok = SD.exists(path) && deleteRecursive(path);
-        if (ok) {
+        bool existed = SD.exists(path);
+        bool ok      = existed && deleteRecursive(path);
+        if (existed) {
+            // 只登记被删的这一个库待扫（扫到目录没了就从
+            // 缓冲移除），其余库不扫；部分删除失败也更新。
             glyph_cache_invalidate(path + "/");
-            snap_invalidate_sd();  // 根目录库名不含 font 时上面可能漏失效字体表
+            font_request_rescan(lib, path);
+            snap_sd_invalidate_all();
             sd_space_invalidate();
         }
         set_sd_state(SDState::Idle);
@@ -4671,7 +4955,8 @@ namespace WebUI {
                     } else {
                         sstatus = SD.mkdir(full) ? "Ok" : "Cannot create " + filename;
                         if (sstatus == "Ok") {
-                            snap_invalidate_sd();
+                            // 新目录可能是新字体库：只登记它待扫
+                            glyph_cache_invalidate(full + "/");
                         }
                     }
                 }
@@ -5332,13 +5617,13 @@ namespace WebUI {
 
 
 #    ifdef ENABLE_SD_CARD
-    // 后台预扫描调度（handle() 每轮调用）：开机约 1.5s 首扫、
-    // 之后每 10 分钟一轮（完整扫描本身在慢卡上要一分钟量级，
-    // 60s 一轮等于常驻占用网页任务；10 分钟足够保鲜，手动
-    // 刷新/增删文件仍即时失效重扫），四阶段 fontdata ->
-    // fonts -> SD 根目录
-    // -> Flash（字体优先，数完字数进快照，打开网页就能选字体
-    // 运行）。一次 tick 只跑一个阶段，阶段间回 handle() 正常
+    // 后台预扫描调度（handle() 每轮调用，老老鼠定版策略）：
+    // 字体库只上电（或换卡）全扫一次——fontdata -> fonts
+    // 两阶段发现全部库并把字数全数完进缓冲，完成后周期轮
+    // 不再扫字体库；上传/删除一个库只扫那一个库（待扫队列，
+    // 见 font_apply_pending_rescan，登记后尽快执行不 等周期）。
+    // SD 整树/Flash 上电扫一次、之后每 10 分钟一轮。一次
+    // tick 只跑一个阶段，阶段间回 handle() 正常
     // 循环服务 WS/HTTP，所以有 HTTP 客户端连着也不暂停——旧
     // 写法一连上网页就停扫，字数只剩网页轮询每轮 2.5s 慢慢
     // 数，永远显示统计中；现在阶段粒度即新请求最长等待
@@ -5361,11 +5646,35 @@ namespace WebUI {
         static bool     roundActive       = false;
         static bool     fontsOnly         = false;  // 字数续数轮
         static bool     roundFontsPending = false;
+        static bool     roundFontsIncomplete = false;
         static bool     roundMounted      = true;
+        static uint32_t nextFontRescanMs  = 0;  // 单库待扫重试退避
         if (!_setupdone || !_webserver) {
             return;
         }
         uint32_t now = millis();
+        // 单库待扫优先于周期轮：上传/删库后尽快只扫那一个
+        // 库更新缓冲，不等 10 分钟周期。字数未完 100ms 续数，
+        // 忙/发现不完整退避重试，不空转占网页任务。
+        if (!roundActive && font_rescan_count > 0 &&
+            (int32_t)(now - nextFontRescanMs) >= 0) {
+            SDState state = get_sd_state(false);
+            if (state == SDState::BusyPrinting ||
+                state == SDState::BusyUploading) {
+                nextFontRescanMs = now + 500;
+                return;
+            }
+            bool done = font_apply_pending_rescan(
+                false, _webserver->client().connected() ? 2500 : 10000);
+            if (done) {
+                grbl_sendf(CLIENT_SERIAL,
+                           "[MSG:Font lib rescan done]\r\n");
+            } else {
+                nextFontRescanMs =
+                    millis() + (snap_fonts.glyphsPending ? 100 : 2000);
+            }
+            return;
+        }
         if (!roundActive) {
             if ((int32_t)(now - nextRoundMs) < 0) {
                 return;
@@ -5375,9 +5684,12 @@ namespace WebUI {
                 return;
             }
             roundActive       = true;
-            stage             = fontsOnly ? 1 : 0;
+            // 字体上电全扫已完成（同卡）时周期轮只扫 SD
+            // 整树/Flash 两阶段，不再碰字体库。
+            stage             = fontsOnly ? 1 : font_boot_current() ? 2 : 0;
             roundStartMs      = now;
             roundFontsPending = false;
+            roundFontsIncomplete = false;
             roundMounted      = true;
         }
         if ((int32_t)(now - nextStageMs) < 0) {
@@ -5406,6 +5718,8 @@ namespace WebUI {
                 if (!build.busy) {
                     snap_store(snap_fonts, json, build);
                     roundFontsPending = build.glyphsPending;
+                    roundFontsIncomplete =
+                        build.mounted && !build.cacheable;
                 }
                 break;
             case 2:
@@ -5424,9 +5738,12 @@ namespace WebUI {
         if (stage < 3) {  // Flash 阶段 mounted 恒 true，不算 SD 挂载状态
             roundMounted = roundMounted && build.mounted;
         }
-        // 字数未数完优先续数：跳过整树/Flash 阶段本轮结束，
-        // 下一轮 fontsOnly 只跑 fonts（见轮末 nextRoundMs）
-        stage = (fontsOnly || roundFontsPending) ? 4 : stage + 1;
+        // 字数未数完/发现不完整优先续：跳过整树/Flash 阶段
+        // 本轮结束，下一轮 fontsOnly 只跑 fonts（见轮末）
+        stage = (fontsOnly || roundFontsPending ||
+                 roundFontsIncomplete)
+                    ? 4
+                    : stage + 1;
         if (stage < 4) {
             // 阶段间歇 200ms：回 handle() 正常循环服务
             // HTTP/WS 并让出 CPU，阶段不背靠背连跑
@@ -5436,18 +5753,24 @@ namespace WebUI {
         roundActive = false;
         // 每轮一行串口日志便于实测确认（续数轮只在数完那轮打，
         // 免得大库数十轮刷屏）。
-        if (!fontsOnly || !roundFontsPending) {
+        bool wasFontsOnly = fontsOnly;
+        if (!fontsOnly || (!roundFontsPending && !roundFontsIncomplete)) {
             grbl_sendf(CLIENT_SERIAL,
-                       "[MSG:Prescan done %lums mounted=%d glyphsPending=%d]\r\n",
+                       "[MSG:Prescan done %lums mounted=%d glyphsPending=%d fontBoot=%d]\r\n",
                        (unsigned long)(millis() - roundStartMs),
-                       roundMounted ? 1 : 0, roundFontsPending ? 1 : 0);
+                       roundMounted ? 1 : 0, roundFontsPending ? 1 : 0,
+                       font_boot_current() ? 1 : 0);
         }
-        fontsOnly   = roundFontsPending;
-        // 字数未完 100ms 后快速续数；数完完整轮次隔
-        // 10 分钟；未挂载 60s 后重试认卡（只试挂载，便宜）
-        nextRoundMs = millis() + (roundFontsPending ? 100
-                                  : roundMounted    ? 600000
-                                                    : 60000);
+        fontsOnly = roundFontsPending || roundFontsIncomplete;
+        // 字数未完 100ms 快速续数；发现不完整 2s 后重试；
+        // 续数轮刚数完立刻补一轮 SD 整树/Flash（上电那轮
+        // 被续数跳过了）；完整周期轮隔 10 分钟且只扫 SD
+        // 整树/Flash；未挂载 60s 后重试认卡（只试挂载）。
+        nextRoundMs = millis() + (roundFontsPending    ? 100
+                                  : roundFontsIncomplete ? 2000
+                                  : wasFontsOnly && roundMounted ? 100
+                                  : roundMounted       ? 600000
+                                                       : 60000);
     }
 #    endif
 
