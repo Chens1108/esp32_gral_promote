@@ -612,12 +612,8 @@ namespace WebUI {
         }
         IPAddress mask;
         mask.fromString(DEFAULT_AP_MK);
-        //Set static IP
-        if (!WiFi.softAPConfig(ip, ip, mask)) {
-            grbl_send(CLIENT_ALL, "[MSG:AP IP config failed, using default]\r\n");
-            ip.fromString(DEFAULT_AP_IP);
-            WiFi.softAPConfig(ip, ip, mask);
-        }
+        // softAPConfig 须在 softAP 启动后调，启动前调会被默认
+        // DHCP 配置 192.168.4.1 覆盖（实测 IP 变 4.1）。
         if (password.length() > 0 && password.length() < 8) {
             // WPA 密码至少 8 位，1-7 位 softAP 直接失败、热点
             // 起不来且无兜底（旧数据/直写 NVS 可能造成）。降级
@@ -630,6 +626,9 @@ namespace WebUI {
             // 不在 softAP 启动后改 authmode/DHCP：3668c2f 后
             // 热点可见但 Windows 无法连接，回退到原始启动方式。
             esp_wifi_set_ps(WIFI_PS_NONE);
+            if (!WiFi.softAPConfig(ip, ip, mask)) {
+                grbl_sendf(CLIENT_ALL, "[MSG:AP IP config failed, ip %s]\r\n", WiFi.softAPIP().toString().c_str());
+            }
             grbl_sendf(CLIENT_ALL,
                        "\n[MSG:Local access point %s started, %s, channel %d]\r\n",
                        SSID.c_str(),

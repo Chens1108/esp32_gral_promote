@@ -19,6 +19,7 @@
 */
 
 #include "../Grbl.h"
+#include <new>  // nothrow：堆不足降级不 abort
 
 #if defined(ENABLE_WIFI) && defined(ENABLE_HTTP)
 
@@ -516,8 +517,8 @@ namespace WebUI {
     static size_t   scan_buf_size = 0;
     static bool scan_io_buf_init() {
         if (scan_buf_ptr) return true;
-        scan_buf_ptr = (uint8_t*)malloc(16384);
-        scan_buf_size = scan_buf_ptr ? 16384 : 0;
+        scan_buf_ptr = (uint8_t*)malloc(4096);
+        scan_buf_size = scan_buf_ptr ? 4096 : 0;
         if (!scan_buf_ptr) {
             scan_buf_ptr = (uint8_t*)malloc(4096);
             scan_buf_size = scan_buf_ptr ? 4096 : 0;
@@ -1188,7 +1189,7 @@ namespace WebUI {
         // 对比基线：旧清单先拷出，发现结果写回同一缓冲
         static FontLibInfo* oldLibs = nullptr;  // 堆分配，静态放 BSS 溢出
         if (!oldLibs) {
-            oldLibs = new FontLibInfo[17];
+            oldLibs = new (std::nothrow) FontLibInfo[17];
         }
         int oldCount = 0;
         if (oldLibs && font_insert_compare && font_libs_cache_valid) {
@@ -1393,7 +1394,7 @@ namespace WebUI {
     static bool snap_sd_ensure() {
         SdDirSnap* fresh = nullptr;
         { MuxLock lock(snap_mux); if (snap_sd_dirs) return true; }
-        fresh = new SdDirSnap[SD_SNAP_DIR_MAX];
+        fresh = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
         MuxLock lock(snap_mux);
         if (!snap_sd_dirs) snap_sd_dirs = fresh; else delete[] fresh;
         return snap_sd_dirs != nullptr;
@@ -3589,8 +3590,8 @@ namespace WebUI {
         }
         // 队首放 wantPath（手动刷新/进子目录时保证它先有快照），
         // 其次根目录，再 BFS 向下；入队去重防重复扫。
-        String queue[SD_SNAP_DIR_MAX];
-        int    depths[SD_SNAP_DIR_MAX];
+        static String queue[SD_SNAP_DIR_MAX];
+        static int    depths[SD_SNAP_DIR_MAX];
         int    qHead = 0, qTail = 0;
         auto   enqueue = [&](const String& path, int depth) {
             if (qTail >= SD_SNAP_DIR_MAX) {
@@ -3619,12 +3620,12 @@ namespace WebUI {
         // 时刻，变化/新增/删除目录才更新对应项。
         static SdDirSnap* oldDirs = nullptr;
         if (!oldDirs) {
-            oldDirs = new SdDirSnap[SD_SNAP_DIR_MAX];
+            oldDirs = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
         }
         int oldDirCount = 0;
         uint32_t sdEpoch = snap_epoch_sd;
         static SdDirSnap* stageDirs = nullptr;
-        if (!stageDirs) stageDirs = new SdDirSnap[SD_SNAP_DIR_MAX];
+        if (!stageDirs) stageDirs = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
         int stageCount = 0;
         {
             MuxLock snapLock(snap_mux);
@@ -4654,7 +4655,9 @@ namespace WebUI {
     };
     // reqs 不能 static：core 1 抽字 handler 与 core 0 预览
     // 预抽会并发用同一数组。每次堆分配，调用不频繁。
-    GlyphReq* reqs = new GlyphReq[256];
+    int reqCap = (int)body.length() + 1;
+    if (reqCap > 256) reqCap = 256;
+    GlyphReq* reqs = new (std::nothrow) GlyphReq[reqCap];
     if (!reqs) {
         glyphsJson = "{}";
         fallback   = true;
@@ -4663,7 +4666,7 @@ namespace WebUI {
     }
     int reqCount = 0;
     // 解 UTF-8、按分片号 (cp>>12) 分组、去重
-    for (size_t i = 0; i < body.length() && reqCount < 256;) {
+    for (size_t i = 0; i < body.length() && reqCount < reqCap;) {
         uint8_t  c  = (uint8_t)body[i];
         uint32_t cp = 0;
         size_t   len = 0;
@@ -4728,6 +4731,7 @@ namespace WebUI {
         bool   started    = false;
         while (pending > 0) {
             Web_Server::ws_pump();
+            if (xPortGetCoreID() == 0) vTaskDelay(1);  // 让 idle/WiFi，防看门狗
             uint8_t* iobuf = io_buf_for_core();
             size_t   iosz  = io_buf_size_for_core();
             if (!iobuf || iosz < 2) { fallback = true; readError = true; break; }
@@ -4830,7 +4834,7 @@ namespace WebUI {
     static int               font_preview_count = 0;
     static bool font_preview_ensure_buf() {
         if (!font_preview_cache) {
-            font_preview_cache = new FontPreviewEntry[17];
+            font_preview_cache = new (std::nothrow) FontPreviewEntry[17];
         }
         return font_preview_cache != nullptr;
     }
@@ -6622,7 +6626,7 @@ namespace WebUI {
             return;
         }
         scan_io_buf_init();
-        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 12288,
+        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 16384,
                                     NULL, 1, NULL, 0) == pdPASS) {
             started = true;
             grbl_send(CLIENT_ALL,
@@ -6789,6 +6793,7 @@ namespace WebUI {
         String    json;
         SnapBuild build;
         bool      notDir = false;
+        grbl_sendf(CLIENT_SERIAL, "[MSG:Prescan stage %d heap %u min %u stack %u]\r\n", stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
         prescan_set(true, stage, stage == 0 ? 10 : stage == 1 ? 30
                         : stage == 2 ? 80 : 95);
         switch (stage) {
