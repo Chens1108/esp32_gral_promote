@@ -112,6 +112,7 @@ namespace WebUI {
         // 写字机：字体库管理（列表含字数 / 上传 / 删除）
         static void handle_fonts_list();
         static void handle_fonts_glyphs();
+        static void handle_fonts_preview();
         static void handle_fonts_upload();
         static void handle_fonts_upload_file();
         static void handle_fonts_delete();

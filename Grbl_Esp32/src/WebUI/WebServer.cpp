@@ -183,6 +183,7 @@ namespace WebUI {
         // 写字机：字体库管理（上传到 SD / 列表 / 删除整库）
         _webserver->on("/fonts/list", HTTP_GET, handle_fonts_list);
         _webserver->on("/fonts/glyphs", HTTP_POST, handle_fonts_glyphs);
+        _webserver->on("/fonts/preview", HTTP_GET, handle_fonts_preview);
         _webserver->on("/fonts/upload", HTTP_POST, handle_fonts_upload, handle_fonts_upload_file);
         _webserver->on("/fonts/delete", HTTP_POST, handle_fonts_delete);
         //_webserver->on("/SD", HTTP_ANY, handle_SDCARD);
@@ -2693,9 +2694,12 @@ namespace WebUI {
                 if (i) {
                     json += ",";
                 }
-                String missing;
+                String   missing;
+                uint64_t libBytes = 0;
                 for (int idx = 0; idx < 9; idx++) {
-                    if (!libs[i].scan.present[idx]) {
+                    if (libs[i].scan.present[idx]) {
+                        libBytes += libs[i].scan.size[idx];
+                    } else {
                         if (missing.length()) {
                             missing += ",";
                         }
@@ -2710,7 +2714,9 @@ namespace WebUI {
                         json_escape(libs[i].lib) + "\",\"path\":\"" +
                         json_escape(libs[i].path) + "\",\"complete\":";
                 json += libs[i].scan.complete() ? "true" : "false";
-                json += ",\"missing\":[" + missing + "]}";
+                // bytes 供网页认库表变化（预览缓冲/分片缓存签名）
+                json += ",\"bytes\":" + String((uint32_t)libBytes) +
+                        ",\"missing\":[" + missing + "]}";
             }
             json += "]";
             set_sd_state(SDState::Idle);
@@ -4059,6 +4065,287 @@ namespace WebUI {
         glyph_cache_save();  // 立刻落盘，重启后不吃旧数
     }
 
+    // 流式抽字核心（/fonts/glyphs 与字体预览缓冲共用）：
+    // 调用方须已 claim SD。glyphsJson 回 {"字":[[...]]|null,...}，
+    // 分片只有 .gz 无法流式扫时 fallback=true、该字回 null。
+    static void extract_glyphs(const String& path, const String& body,
+                               String& glyphsJson, bool& fallback) {
+    struct GlyphReq {
+        String ch;
+        String pat;    // "\"字\":"
+        String value;  // 截取的 [[...]] 原文
+        int    shard = 0;
+        bool   found = false;
+    };
+    static GlyphReq reqs[256];
+    int             reqCount = 0;
+    // 解 UTF-8、按分片号 (cp>>12) 分组、去重
+    for (size_t i = 0; i < body.length() && reqCount < 256;) {
+        uint8_t  c  = (uint8_t)body[i];
+        uint32_t cp = 0;
+        size_t   len = 0;
+        if (c < 0x80) { cp = c; len = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+        else { i++; continue; }
+        if (i + len > body.length()) break;
+        bool ok = true;
+        for (size_t k = 1; k < len; k++) {
+            uint8_t cc = (uint8_t)body[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { i++; continue; }
+        String ch = body.substring(i, i + len);
+        i += len;
+        int shard = (int)(cp >> 12);
+        if (shard < 2 || shard > 9) continue;
+        bool dup = false;
+        for (int k = 0; k < reqCount; k++) {
+            if (reqs[k].ch == ch) { dup = true; break; }
+        }
+        if (dup) continue;
+        reqs[reqCount]       = GlyphReq();
+        reqs[reqCount].ch    = ch;
+        reqs[reqCount].pat   = "\"" + ch + "\":";
+        reqs[reqCount].shard = shard;
+        reqCount++;
+    }
+    fallback = false;
+    for (int shard = 2; shard <= 9; shard++) {
+        int pending = 0;
+        size_t maxPat = 0;
+        for (int k = 0; k < reqCount; k++) {
+            if (reqs[k].shard == shard && !reqs[k].found) {
+                pending++;
+                if (reqs[k].pat.length() > maxPat) maxPat = reqs[k].pat.length();
+            }
+        }
+        if (!pending) continue;
+        String filePath = path + "/medians/" + String(shard) + ".json";
+        File   f        = SD.open(filePath, FILE_READ);
+        if (!f || f.isDirectory() || f.size() == 0) {
+            if (f) f.close();
+            File gz = SD.open(filePath + ".gz", FILE_READ);
+            if (gz && !gz.isDirectory() && gz.size() > 0) fallback = true;
+            if (gz) gz.close();
+            continue;
+        }
+        String carry;
+        int    captureIdx = -1;
+        int    depth      = 0;
+        bool   started    = false;
+        while (pending > 0) {
+            Web_Server::ws_pump();
+            int v = f.read(web_io_buf, sizeof(web_io_buf) - 1);
+            if (v <= 0) break;
+            web_io_buf[v] = 0;
+            String data = carry + String((const char*)web_io_buf);
+            carry      = "";
+            size_t pos = 0;
+            while (pos < data.length() && pending > 0) {
+                if (captureIdx >= 0) {
+                    size_t i = pos;
+                    for (; i < data.length(); i++) {
+                        char c = data[i];
+                        reqs[captureIdx].value += c;
+                        if (c == '[') { depth++; started = true; }
+                        else if (c == ']') depth--;
+                        if (started && depth == 0) { i++; break; }
+                        if (reqs[captureIdx].value.length() > 65536) break;
+                    }
+                    pos = i;
+                    if (started && depth == 0) {
+                        reqs[captureIdx].found = true;
+                        pending--;
+                        captureIdx = -1;
+                    } else if (reqs[captureIdx].value.length() > 65536) {
+                        reqs[captureIdx].value = "";
+                        captureIdx              = -1;
+                        pending--;  // 异常字形放弃，不死等
+                    }
+                    continue;
+                }
+                // 找最早命中的待查字
+                int    hitIdx = -1;
+                size_t hitPos = data.length();
+                for (int k = 0; k < reqCount; k++) {
+                    if (reqs[k].shard != shard || reqs[k].found) continue;
+                    int at = data.indexOf(reqs[k].pat, (int)pos);
+                    if (at >= 0 && (size_t)at < hitPos) {
+                        hitPos = (size_t)at;
+                        hitIdx = k;
+                    }
+                }
+                if (hitIdx < 0) {
+                    // 保留尾部防模式跨块被切断
+                    size_t keep = maxPat > 0 ? maxPat - 1 : 0;
+                    if (data.length() - pos > keep) {
+                        carry = data.substring(data.length() - keep);
+                    } else {
+                        carry = data.substring(pos);
+                    }
+                    pos = data.length();
+                    break;
+                }
+                captureIdx              = hitIdx;
+                reqs[captureIdx].value  = "";
+                depth                   = 0;
+                started                 = false;
+                pos                     = hitPos + reqs[hitIdx].pat.length();
+            }
+        }
+        f.close();
+    }
+    glyphsJson = "{";
+    for (int k = 0; k < reqCount; k++) {
+        if (k) glyphsJson += ",";
+        glyphsJson += "\"" + json_escape(reqs[k].ch) + "\":";
+        glyphsJson += reqs[k].found ? reqs[k].value : "null";
+    }
+    glyphsJson += "}";
+}
+
+    // ---- 字体样式预览字笔画缓冲区 ----
+    // 预览字固定 6 个（田英章行书永）。旧网页预览走 noFetch
+    // 只用已缓存分片，SD 库分片没加载过就永远显示「未加载」。
+    // 现在上电预扫描字体阶段（build_fonts_json）顺带把每个
+    // 库的 6 个预览字笔画抽进 RAM 缓冲，网页打开读
+    // /fonts/preview 直接渲染，不拉整片。按库路径+卡身份+
+    // 分片大小签名认缓存：上传/删库后签名变/库消失，只重抽
+    // 那一个库；手动 force 全量重抽。分片只有 .gz 的库抽不
+    // 了（fallback），预览回 null，网页维持未加载标注。
+    static const char* FONT_PREVIEW_CHARS = "田英章行书永";
+    struct FontPreviewEntry {
+        String   path;
+        String   glyphs;  // {"田":[[...]]|null,...}
+        uint32_t sig      = 0;
+        uint32_t card     = 0;
+        bool     valid    = false;
+        bool     fallback = false;
+    };
+    // 堆分配不用静态数组：17 份带 String 的条目放 BSS 会溢出 dram
+    static FontPreviewEntry* font_preview_cache = nullptr;
+    static int               font_preview_count = 0;
+    static bool font_preview_ensure_buf() {
+        if (!font_preview_cache) {
+            font_preview_cache = new FontPreviewEntry[17];
+        }
+        return font_preview_cache != nullptr;
+    }
+    static uint32_t font_preview_sig(const FontLibScan& scan) {
+        uint32_t sig = 2166136261u;
+        for (int idx = 0; idx < 9; idx++) {
+            sig = (sig ^ (scan.size[idx] + (scan.present[idx] ? 1 : 0))) *
+                  16777619u;
+        }
+        return sig;
+    }
+    // 调用方须已 claim SD，libs 为当前发现结果。
+    static void ensure_font_preview(FontLibInfo* libs, int libCount,
+                                    bool force) {
+        if (!font_preview_ensure_buf()) {
+            return;
+        }
+        uint32_t card = sd_card_id();
+        for (int i = 0; i < libCount; i++) {
+            uint32_t sig = font_preview_sig(libs[i].scan);
+            int      at  = -1;
+            for (int k = 0; k < font_preview_count; k++) {
+                if (font_preview_cache[k].path == libs[i].path) {
+                    at = k;
+                    break;
+                }
+            }
+            if (at >= 0 && !force && font_preview_cache[at].valid &&
+                font_preview_cache[at].card == card &&
+                font_preview_cache[at].sig == sig) {
+                continue;  // 缓冲命中，不重扫分片
+            }
+            if (at < 0) {
+                if (font_preview_count >= 17) {
+                    continue;
+                }
+                at = font_preview_count++;
+            }
+            FontPreviewEntry& e = font_preview_cache[at];
+            e.path              = libs[i].path;
+            e.sig               = sig;
+            e.card              = card;
+            extract_glyphs(libs[i].path, FONT_PREVIEW_CHARS, e.glyphs,
+                           e.fallback);
+            e.valid = true;
+        }
+        // 剪掉已删除/换卡后不存在的库条目
+        int w = 0;
+        for (int k = 0; k < font_preview_count; k++) {
+            bool alive = false;
+            for (int i = 0; i < libCount; i++) {
+                if (font_preview_cache[k].path == libs[i].path &&
+                    font_preview_cache[k].card == card) {
+                    alive = true;
+                    break;
+                }
+            }
+            if (alive) {
+                if (w != k) {
+                    font_preview_cache[w] = font_preview_cache[k];
+                }
+                w++;
+            }
+        }
+        font_preview_count = w;
+    }
+    static String font_preview_json(bool mounted, bool busy) {
+        uint32_t card = sd_card_id();
+        String   json = "{\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        json += ",\"chars\":\"" + String(FONT_PREVIEW_CHARS) +
+                "\",\"libraries\":[";
+        bool first = true;
+        for (int k = 0; k < font_preview_count; k++) {
+            const FontPreviewEntry& e = font_preview_cache[k];
+            if (!e.valid || (card && e.card != card)) {
+                continue;
+            }
+            if (!first) {
+                json += ",";
+            }
+            first = false;
+            json += "{\"path\":\"" + json_escape(e.path) +
+                    "\",\"fallback\":" + (e.fallback ? "true" : "false") +
+                    ",\"glyphs\":" + e.glyphs + "}";
+        }
+        json += "]}";
+        return json;
+    }
+    // GET /fonts/preview：回上电预扫描好的预览字笔画缓冲；
+    // 缓冲未建（刚开机/刚上传）时本请求内补抽，之后读缓冲。
+    void Web_Server::handle_fonts_preview() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        if (font_rescan_count > 0) {
+            font_apply_pending_rescan(true, 2500);  // 单库更新含预览重抽
+        }
+        bool    claimed = false;
+        SDState state   = claim_sd_for_build(true, claimed);
+        bool    mounted = state != SDState::NotPresent;
+        bool    busy    = mounted && !claimed;
+        if (claimed) {
+            int libCount = discover_font_libs_cached(false);
+            ensure_font_preview(font_libs_buf, libCount, false);
+            set_sd_state(SDState::Idle);
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, 200, "application/json",
+                          font_preview_json(mounted, busy));
+    }
+
     void Web_Server::handle_fonts_list() {
         if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
@@ -4134,6 +4421,10 @@ namespace WebUI {
             // 全部命中，本接口不再扫几 MB 数据。
             FontLibInfo* libs     = font_libs_buf;
             int          libCount = discover_font_libs_cached(force);
+            // 预览字笔画缓冲：上电字体阶段先抽好 6 个预览字，
+            // 网页打开直接渲染；已缓存的库签名命中跳过，
+            // 上传/删库只重抽签名变的那个库。
+            ensure_font_preview(libs, libCount, force);
             glyph_job_load_persist();  // 重启后先续上次未数完的大分片
             // job 路径失效自愈：正在数的文件被删/改名、库不再
             // 被发现、换卡、大小变了或已有缓存时，旧 job 永远
@@ -4462,151 +4753,18 @@ namespace WebUI {
             _webserver->send(400, "application/json", "{\"status\":\"bad path or body\"}");
             return;
         }
-        struct GlyphReq {
-            String ch;
-            String pat;    // "\"字\":"
-            String value;  // 截取的 [[...]] 原文
-            int    shard = 0;
-            bool   found = false;
-        };
-        static GlyphReq reqs[256];
-        int             reqCount = 0;
-        // 解 UTF-8、按分片号 (cp>>12) 分组、去重
-        for (size_t i = 0; i < body.length() && reqCount < 256;) {
-            uint8_t  c  = (uint8_t)body[i];
-            uint32_t cp = 0;
-            size_t   len = 0;
-            if (c < 0x80) { cp = c; len = 1; }
-            else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
-            else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
-            else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
-            else { i++; continue; }
-            if (i + len > body.length()) break;
-            bool ok = true;
-            for (size_t k = 1; k < len; k++) {
-                uint8_t cc = (uint8_t)body[i + k];
-                if ((cc & 0xC0) != 0x80) { ok = false; break; }
-                cp = (cp << 6) | (cc & 0x3F);
-            }
-            if (!ok) { i++; continue; }
-            String ch = body.substring(i, i + len);
-            i += len;
-            int shard = (int)(cp >> 12);
-            if (shard < 2 || shard > 9) continue;
-            bool dup = false;
-            for (int k = 0; k < reqCount; k++) {
-                if (reqs[k].ch == ch) { dup = true; break; }
-            }
-            if (dup) continue;
-            reqs[reqCount]       = GlyphReq();
-            reqs[reqCount].ch    = ch;
-            reqs[reqCount].pat   = "\"" + ch + "\":";
-            reqs[reqCount].shard = shard;
-            reqCount++;
-        }
         bool claimed = false;
         claim_sd_wait(SDState::BusyReading, claimed, 3000);
         if (!claimed) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
-        bool fallback = false;
-        for (int shard = 2; shard <= 9; shard++) {
-            int pending = 0;
-            size_t maxPat = 0;
-            for (int k = 0; k < reqCount; k++) {
-                if (reqs[k].shard == shard && !reqs[k].found) {
-                    pending++;
-                    if (reqs[k].pat.length() > maxPat) maxPat = reqs[k].pat.length();
-                }
-            }
-            if (!pending) continue;
-            String filePath = path + "/medians/" + String(shard) + ".json";
-            File   f        = SD.open(filePath, FILE_READ);
-            if (!f || f.isDirectory() || f.size() == 0) {
-                if (f) f.close();
-                File gz = SD.open(filePath + ".gz", FILE_READ);
-                if (gz && !gz.isDirectory() && gz.size() > 0) fallback = true;
-                if (gz) gz.close();
-                continue;
-            }
-            String carry;
-            int    captureIdx = -1;
-            int    depth      = 0;
-            bool   started    = false;
-            while (pending > 0) {
-                ws_pump();
-                int v = f.read(web_io_buf, sizeof(web_io_buf) - 1);
-                if (v <= 0) break;
-                web_io_buf[v] = 0;
-                String data = carry + String((const char*)web_io_buf);
-                carry      = "";
-                size_t pos = 0;
-                while (pos < data.length() && pending > 0) {
-                    if (captureIdx >= 0) {
-                        size_t i = pos;
-                        for (; i < data.length(); i++) {
-                            char c = data[i];
-                            reqs[captureIdx].value += c;
-                            if (c == '[') { depth++; started = true; }
-                            else if (c == ']') depth--;
-                            if (started && depth == 0) { i++; break; }
-                            if (reqs[captureIdx].value.length() > 65536) break;
-                        }
-                        pos = i;
-                        if (started && depth == 0) {
-                            reqs[captureIdx].found = true;
-                            pending--;
-                            captureIdx = -1;
-                        } else if (reqs[captureIdx].value.length() > 65536) {
-                            reqs[captureIdx].value = "";
-                            captureIdx              = -1;
-                            pending--;  // 异常字形放弃，不死等
-                        }
-                        continue;
-                    }
-                    // 找最早命中的待查字
-                    int    hitIdx = -1;
-                    size_t hitPos = data.length();
-                    for (int k = 0; k < reqCount; k++) {
-                        if (reqs[k].shard != shard || reqs[k].found) continue;
-                        int at = data.indexOf(reqs[k].pat, (int)pos);
-                        if (at >= 0 && (size_t)at < hitPos) {
-                            hitPos = (size_t)at;
-                            hitIdx = k;
-                        }
-                    }
-                    if (hitIdx < 0) {
-                        // 保留尾部防模式跨块被切断
-                        size_t keep = maxPat > 0 ? maxPat - 1 : 0;
-                        if (data.length() - pos > keep) {
-                            carry = data.substring(data.length() - keep);
-                        } else {
-                            carry = data.substring(pos);
-                        }
-                        pos = data.length();
-                        break;
-                    }
-                    captureIdx              = hitIdx;
-                    reqs[captureIdx].value  = "";
-                    depth                   = 0;
-                    started                 = false;
-                    pos                     = hitPos + reqs[hitIdx].pat.length();
-                }
-            }
-            f.close();
-        }
-        String json;
-        json.reserve(4096);
-        json = "{\"fallback\":";
+        String glyphsJson;
+        bool   fallback = false;
+        extract_glyphs(path, body, glyphsJson, fallback);
+        String json = "{\"fallback\":";
         json += fallback ? "true" : "false";
-        json += ",\"glyphs\":{";
-        for (int k = 0; k < reqCount; k++) {
-            if (k) json += ",";
-            json += "\"" + json_escape(reqs[k].ch) + "\":";
-            json += reqs[k].found ? reqs[k].value : "null";
-        }
-        json += "}}";
+        json += ",\"glyphs\":" + glyphsJson + "}";
         set_sd_state(SDState::Idle);
         _webserver->sendHeader("Cache-Control", "no-store");
         web_send_reliable(_webserver, 200, "application/json", json);

@@ -10347,6 +10347,57 @@
       // 这样能看清每个库自己的字形与缺字。缺字留空标注「缺」，
       // 库未加载/SD 未挂载标注「未加载」。
       let fontPreviewToken = 0;
+      // 预览字笔画缓冲（固件上电预扫描 /fonts/preview）：
+      // SD 库分片没加载时预览靠它渲染，不再一直「未加载」。
+      // 按库表签名（路径+字节）认缓存，上传/删库后自动重拉；
+      // 拉失败 30 秒内不重试，免得每次刷新都堵固件。
+      let fontPreviewBuf = null;   // 库路径 -> {字: medians|null}
+      let fontPreviewBufSig = "";
+      let fontPreviewBufAt = 0;
+      let fontPreviewBufPromise = null;
+      function fontPreviewSig() {
+        return ((fontStatusInfo && fontStatusInfo.libraries) || [])
+          .map((l) => l.path + ":" + (l.bytes || 0)).join("|");
+      }
+      async function loadFontPreviewBuf() {
+        const sig = fontPreviewSig();
+        if (fontPreviewBuf && sig === fontPreviewBufSig) {
+          return fontPreviewBuf;
+        }
+        if (fontPreviewBufPromise) return fontPreviewBufPromise;
+        if (sig === fontPreviewBufSig
+            && Date.now() - fontPreviewBufAt < 30000) {
+          return fontPreviewBuf;
+        }
+        fontPreviewBufPromise = (async () => {
+          try {
+            const res = await fetchWithTimeout("/fonts/preview", 30000,
+              { prio: 1 });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const info = await res.json();
+            const buf = {};
+            for (const lib of info.libraries || []) {
+              buf[lib.path] = lib.glyphs || {};
+              // 顺手种进抽字缓存，纸面查这 6 个字也直接命中；
+              // fallback（.gz 库）的 null 不种，免得误报缺字
+              for (const [ch, medians] of Object.entries(buf[lib.path])) {
+                if (Array.isArray(medians) || !lib.fallback) {
+                  glyphCacheSet(lib.path, ch,
+                    Array.isArray(medians) ? medians : null);
+                }
+              }
+            }
+            fontPreviewBuf = buf;
+          } catch (e) {
+            fontPreviewBuf = fontPreviewBuf || {};
+          }
+          fontPreviewBufSig = sig;
+          fontPreviewBufAt = Date.now();
+          fontPreviewBufPromise = null;
+          return fontPreviewBuf;
+        })();
+        return fontPreviewBufPromise;
+      }
       async function refreshFontPreview() {
         const canvas = $("fontPreview");
         if (!canvas) return;
@@ -10356,12 +10407,25 @@
           rows.push({ label: "次要", src: fontSecondary });
         }
         const chars = Array.from("田英章行书永");
+        let previewBuf = null;
         if (rows.some((r) => fontLibPath(r.src))) {
           await checkFontLibrary().catch(() => null);
+          if (fontStatusInfo && fontStatusInfo.mounted
+              && !fontStatusInfo.busy) {
+            previewBuf = await loadFontPreviewBuf().catch(() => null);
+          }
         }
         const data = await Promise.all(rows.map(async (row) => ({
           row,
           glyphs: await Promise.all(chars.map(async (ch) => {
+            // 先读固件预览缓冲（上电预扫描），命中直接渲染；
+            // 缓冲里没有该库才退回只用已缓存分片的旧路径
+            const libPath = fontLibPath(row.src);
+            if (libPath && previewBuf && previewBuf[libPath]
+                && ch in previewBuf[libPath]) {
+              const medians = previewBuf[libPath][ch];
+              return Array.isArray(medians) ? medians : null;
+            }
             if (fontLibPath(row.src) && fontStatusInfo
                 && !fontStatusInfo.mounted) return false;
             try {
