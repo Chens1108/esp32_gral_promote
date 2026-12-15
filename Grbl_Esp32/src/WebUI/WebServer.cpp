@@ -5165,6 +5165,7 @@ namespace WebUI {
         uint32_t gen      = 0;
         bool     valid    = false;
         bool     fallback = false;
+        uint32_t failMs   = 0;  // 上次抽字失败时刻，60s 内不重试
     };
     // 堆分配不用静态数组：17 份带 String 的条目放 BSS 会溢出 dram
     static FontPreviewEntry* font_preview_cache = nullptr;
@@ -5280,6 +5281,18 @@ namespace WebUI {
                     font_preview_cache[at].sig == sig) {
                     continue;  // 缓冲命中，不重扫分片
                 }
+                // 抽字失败退避：低频卡（400kHz）预览分片 1.2MB+
+                // 扫不到字必超时，旧写法每轮计数前先吃满 3s
+                // 预览预算再数 6s，字数占空比只剩六成且永远
+                // 数不完进缓存。失败后 60s 内跳过，计数优先。
+                if (at >= 0 && !force && !font_preview_cache[at].valid &&
+                    font_preview_cache[at].failMs &&
+                    font_preview_cache[at].card == card &&
+                    font_preview_cache[at].gen == gen &&
+                    font_preview_cache[at].sig == sig &&
+                    (uint32_t)(millis() - font_preview_cache[at].failMs) < 60000) {
+                    continue;
+                }
                 if (at < 0) {
                     if (font_preview_count >= 17) {
                         // 满时先剪 stale 再分配：旧写法直接
@@ -5312,6 +5325,7 @@ namespace WebUI {
             // 抽字读错不置 valid：null 是读错不是缺字，置了
             // valid 预览会一直显示缺字且永不重试
             font_preview_cache[at].valid    = !readError;
+            font_preview_cache[at].failMs   = readError ? millis() : 0;
         }
         // 剪掉已删除/换卡后不存在的库条目；发现不完整时
         // 名单不可信，只剪身份对不上的（见 pruneStale）
@@ -5569,7 +5583,7 @@ namespace WebUI {
             // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
             // 后面显示 0），数完一片预算还有余就接着数下一片。
             uint32_t effBudget = countBudgetMs;
-            if (!force && heap_largest() < 12288 && effBudget > 500) {
+            if (!force && heap_largest() < 8192 && effBudget > 500) {
                 effBudget = 500;  // 低堆短切片，尽快放 scan 锁给网页
             }
             uint32_t countDeadline = millis() + effBudget;
@@ -5652,6 +5666,16 @@ namespace WebUI {
                 break;  // 未数完（r==0，预算用完）：本轮到此
             }
             glyph_job_persist();  // 未数完的进度落盘，重启续数
+            if (glyph_job.active) {
+                // 诊断：字数慢先看挂载频率（400kHz 原始上限
+                // 50KB/s，6MB 分片要 2 分钟+；10MHz 应十几秒）
+                grbl_sendf(CLIENT_SERIAL,
+                           "[MSG:Glyph count %lu/%lu %s at %lu kHz]\r\n",
+                           (unsigned long)glyph_job.offset,
+                           (unsigned long)glyph_job.size,
+                           glyph_job.path.c_str(),
+                           (unsigned long)SD.mountedFreqKhz());
+            }
             bool anyPending = false;
             for (int i = 0; i < libCount; i++) {
                 static String missing;   missing = "";
@@ -7164,7 +7188,10 @@ namespace WebUI {
                 prescan_pause_clear();
                 return;
             }
-            if (heap_largest() < 16384 || web_client_active()) {
+            // 计数几乎不分配（scan_buf 预分配），16KB 堆门槛
+            // 会让网页开着时字数无限推迟；降到 8KB，网页在场
+            // 靠计数中途 scan_yield 让行，不整轮停扫。
+            if (heap_largest() < 8192) {
                 nextFontRescanMs = now + 2000;
                 prescan_pause_clear();
                 return;
@@ -7224,7 +7251,11 @@ namespace WebUI {
         // largest 15KB 时网页连接仍 abort，旧 6/12KB 阈值
         // 太低。快照旧数据照常服务网页，堆恢复后自动续扫；
         // 无客户端时 largest 通常 30KB+，不影响上电预扫描。
-        if (heap_largest() < 16384) {
+        // 字体计数阶段（stage3/fontsOnly）堆门槛降到 8KB：
+        // 计数不分配大块，16KB 门槛下网页开着 largest 常
+        // 在 15KB 上下，字数被无限推迟、缓存永远建不完。
+        // 整树/发现阶段仍 16KB，防碎片堆 abort。
+        if (heap_largest() < ((stage == 3 || fontsOnly) ? 8192u : 16384u)) {
             prescan_pause_clear();
             nextStageMs = now + 2000;
             return;
