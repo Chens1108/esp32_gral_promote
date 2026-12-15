@@ -96,6 +96,7 @@ namespace WebUI {
         static bool send_sd_file(const String& path, bool noEtag = false);
         // 写字机：SD 卡字体库状态 / G-code 文件管理接口
         static void handle_fontdata_status();
+        static void handle_sd_dir();
         static void handle_sd_gcode_list();
         static void handle_sd_gcode_view();
         static void handle_sd_gcode_delete();

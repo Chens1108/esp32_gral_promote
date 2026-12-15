@@ -985,7 +985,7 @@
                 aria-label="字体样式预览：主要与次要字体示例字"></canvas>
               <div class="hint" id="fontPreviewHint">上行主要、下行次要，缺字标注。</div>
             </div>
-            <div class="hint" id="fontSrcHint">SD 库放 fontdata/ 或 fonts/字体名/。</div>
+            <div class="hint" id="fontSrcHint">SD 库放 fonts/字体名/。</div>
             <button type="button" class="btn block" id="btnFontRefresh">重新检测 SD 字体库</button>
           </div>
         </section>
@@ -1229,7 +1229,7 @@
             <div class="hint" id="fontLibHint">未刷新。</div>
             <div class="sd-file-list" id="fontLibList"></div>
             <div>
-              <label class="field-label" for="fontLibName">新库名（填 fontdata 为根目录库）</label>
+              <label class="field-label" for="fontLibName">新库名（存 fonts/库名）</label>
               <input type="text" id="fontLibName" maxlength="48" placeholder="如 楷体" autocomplete="off" />
             </div>
             <div class="pen-row">
@@ -1243,7 +1243,7 @@
               <div class="cap-track"><div class="cap-fill" id="fontUpFill"></div></div>
               <div class="cap-text" id="fontUpText"></div>
             </div>
-            <div class="hint" id="fontLibSdHint">只能传 SD 卡：选字体库文件夹，或多选 9 个 json。</div>
+            <div class="hint" id="fontLibSdHint">只能传 SD 卡 fonts/：选字体库文件夹，或多选 9 个 json。</div>
             <div>
               <label class="field-label">全部字体库</label>
               <div class="font-files-box" id="fontFilesBox">
@@ -1575,11 +1575,38 @@
         // 根目录。path 同时放查询串与表单字段（且排在文件字段之前，
         // 方便固件流式接收时先拿到目标目录）；融合时按固件 WebUI
         // 的实际解析方式保留其一即可。
+        // 约定目录（fonts/gcode）上传前检查：缺失弹窗确认创建，
+        // 取消则不上传。检查失败（旧固件/忙）不拦，固件上传时
+        // 会自动建目录兜底。
+        async ensureSdDir(name) {
+          try {
+            const res = await fetchWithTimeout("/sd/dir?name=" + name, 15000);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.mounted === false || data.busy
+                || data.exists) return { ok: true };
+          } catch (e) { return { ok: true }; }
+          if (!await confirmInPage("SD 卡没有 " + name
+              + "/ 文件夹，创建后上传到这里？", "创建")) {
+            return { ok: false, cancelled: true };
+          }
+          try {
+            const res = await fetchWithTimeout("/sd/dir?name=" + name,
+              15000, { method: "POST" });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== "Ok") {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
+            log("ok", "已创建 SD 文件夹 " + name + "/");
+            return { ok: true };
+          } catch (err) {
+            return { ok: false, reason: "创建 " + name + "/ 失败：" + err.message };
+          }
+        },
         async uploadGcode(gcode, filename) {
           filename = filename || "writing.gcode";
           const blob = new Blob([gcode], { type: "text/plain;charset=utf-8" });
           const form = new FormData();
-          form.append("path", "/");
+          form.append("path", "/gcode/");
           // 大小字段排在文件前：固件 START 时据此预检空间/空文件
           form.append(filename + "S", String(blob.size));
           form.append("myfile", blob, filename);
@@ -1588,7 +1615,7 @@
             // 上传后还要校验大小，列表纯浪费 SD 读写。
             // 走串行队列、超时随大小缩放（慢卡约 20KB/s 兜底）
             const res = await fetchWithTimeout(
-              "/upload?path=" + encodeURIComponent("/") + "&dontlist=yes",
+              "/upload?path=" + encodeURIComponent("/gcode/") + "&dontlist=yes",
               Math.min(300000, 30000 + blob.size / 20),
               { method: "POST", body: form, prio: 1 });
             const text = await res.text().catch(() => "");
@@ -1623,7 +1650,12 @@
           // 网页/断 WiFi 都不影响书写，网页只做状态监控。
           const lines = gcode ? gcode.split("\n").length - 1 : 0;
           const bytes = new Blob([gcode]).size;
-          log("info", "上传 SD（" + lines + " 行）…");
+          const dir = await this.ensureSdDir("gcode");
+          if (!dir.ok) {
+            return { ok: false, stage: dir.cancelled ? "cancelled" : "upload",
+              reason: dir.reason || "已取消" };
+          }
+          log("info", "上传 SD gcode/（" + lines + " 行）…");
           let up = await this.uploadGcode(gcode, filename);
           if (!up.ok && /busy/i.test(up.reason || "")) {
             // 撞上字体分片/列表等短暂 SD 占用：等一下重试一次，
@@ -1639,10 +1671,10 @@
           log("info", "校验文件大小…");
           // 只读 1 字节拿 X-File-Size 校验：旧法列根目录全部
           // G-code 再找文件，文件多时慢、超 512 个还会被截断误报
-          let view = await this.viewSdGcode(filename, 1);
+          let view = await this.viewSdGcode("gcode/" + filename, 1);
           if (!view.ok) {
             await new Promise((r) => setTimeout(r, 800));
-            view = await this.viewSdGcode(filename, 1);
+            view = await this.viewSdGcode("gcode/" + filename, 1);
           }
           if (!view.ok || view.size !== bytes) {
             log("err", "SD 校验失败：期望 " + bytes + " 字节，卡上 "
@@ -1655,8 +1687,8 @@
           // 回 error，HTTP 响应看不到：先挂 ack 等待再下发，
           // 收到 error 才算启动失败，不误报「已启动」
           const ack = this._beginAck();
-          const run = await this.sendCommand("$SD/Run=/" + filename,
-            { label: "启动书写 $SD/Run=/" + filename, quiet: true });
+          const run = await this.sendCommand("$SD/Run=/gcode/" + filename,
+            { label: "启动书写 $SD/Run=/gcode/" + filename, quiet: true });
           if (!run.ok) {
             this._cancelAck(ack);
             log("err", "启动失败：" + run.reason + "（文件已在 SD）");
@@ -8660,10 +8692,13 @@
           // 切到机器页能看到新文件，不用手动刷新
           if (typeof fileListCache !== "undefined") {
             fileListCache.delete("sd|/");
+            fileListCache.delete("sd|/gcode/");
           }
           if (result.ok) {
             setMachineStatus("书写中");
             setProgress(0, "书写中：" + filename);
+          } else if (result.stage === "cancelled") {
+            log("warn", "已取消，未开始书写");
           } else if (result.stage === "upload" || result.stage === "verify") {
             // 预检说有卡但上传/校验失败（拔卡、挂载失效、检测后
             // 拔卡等）：机器尚未开始，弹窗改直连，不自动下载
@@ -9721,6 +9756,12 @@
         if (missing.length && !await confirmInPage("缺 " + missing.join("、")
             + "，库将不完整。仍上传已选的 " + picked.size + " 个文件？",
           "仍上传")) return;
+        const dir = await Backend.ensureSdDir("fonts");
+        if (!dir.ok) {
+          log(dir.cancelled ? "warn" : "err",
+            dir.cancelled ? "已取消上传" : dir.reason);
+          return;
+        }
         fontLibUploading = true;
         const wrap = $("fontUpWrap"), fill = $("fontUpFill"), text = $("fontUpText");
         wrap.hidden = false;
@@ -10552,7 +10593,7 @@
             : fontStatusInfo.busy ? "SD 忙，稍后重新检测。"
             : libs.length ? "SD 字体库 " + libs.length
                 + " 个，更多库放 fonts/字体名/。"
-              : "SD 无字体库，把 fontdata/ 拷到根目录。";
+              : "SD 无字体库，把字体库拷到 fonts/。";
         }
         const sf = $("statFont");
         if (sf) sf.textContent = fontLibName(fontPrimary)

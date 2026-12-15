@@ -171,6 +171,7 @@ namespace WebUI {
         _webserver->on("/upload", HTTP_ANY, handle_direct_SDFileList, SDFile_direct_upload);
         // 写字机：字体库检测与 SD 卡 G-code 文件管理
         _webserver->on("/fontdata/status", HTTP_GET, handle_fontdata_status);
+        _webserver->on("/sd/dir", HTTP_ANY, handle_sd_dir);
         _webserver->on("/sd/gcode/list", HTTP_GET, handle_sd_gcode_list);
         _webserver->on("/sd/gcode/view", HTTP_GET, handle_sd_gcode_view);
         _webserver->on("/sd/gcode/delete", HTTP_POST, handle_sd_gcode_delete);
@@ -613,7 +614,7 @@ namespace WebUI {
         return name.indexOf("..") < 0;
     }
     static String font_lib_path(const String& lib) {
-        return lib == "fontdata" ? String("/fontdata") : "/fonts/" + lib;
+        return "/fonts/" + lib;  // 约定：字体库全存 fonts/（含 fontdata）
     }
 
     // 一个库 9 个分片的扫描结果：[0]=latin，[1..8]=medians/2..9。
@@ -2761,6 +2762,55 @@ namespace WebUI {
         return lower.endsWith(".gcode") || lower.endsWith(".nc");
     }
 
+    // 写字机：约定目录检查/创建。GET /sd/dir?name=fonts|gcode
+    // 回 {mounted,busy,exists}；POST 同址创建（已存在也 Ok）。
+    // 网页上传前先查，缺失弹窗确认后 POST 创建再上传。
+    void Web_Server::handle_sd_dir() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String name = _webserver->arg("name");
+        name.toLowerCase();
+        if (name != "fonts" && name != "gcode") {
+            _webserver->send(400, "application/json", "{\"status\":\"bad dir name\"}");
+            return;
+        }
+        bool    claimed = false;
+        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
+        bool    mounted = state != SDState::NotPresent;
+        bool    busy    = mounted && !claimed;
+        bool    exists  = false;
+        bool    ok      = true;
+        if (claimed) {
+            String path = "/" + name;
+            File   f    = SD.open(path);
+            exists      = f && f.isDirectory();
+            if (f) {
+                f.close();
+            }
+            if (_webserver->method() == HTTP_POST && !exists) {
+                ok     = SD.mkdir(path);
+                exists = ok;
+                if (ok) {
+                    snap_sd_invalidate_all();
+                    sd_space_invalidate();
+                }
+            }
+            set_sd_state(SDState::Idle);
+        }
+        String json = "{\"status\":\"";
+        json += ok ? "Ok" : "mkdir failed";
+        json += "\",\"mounted\":";
+        json += mounted ? "true" : "false";
+        json += ",\"busy\":";
+        json += busy ? "true" : "false";
+        json += ",\"exists\":";
+        json += exists ? "true}" : "false}";
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, ok ? 200 : 500, "application/json", json);
+    }
+
     // 写字机：列 SD 卡根目录 .gcode/.nc 文件（原始字节数）。
     // {"mounted":true,"busy":false,"files":[{"name":"a.gcode","size":123}]}
     void Web_Server::handle_sd_gcode_list() {
@@ -2781,7 +2831,9 @@ namespace WebUI {
         json += ",\"files\":[";
         bool truncated = false;
         if (claimed) {
-            File dir = SD.open("/");
+          for (int pass = 0; pass < 2 && !truncated; pass++) {
+            // 约定目录 gcode/ 优先，其次根目录旧文件兼容
+            File dir = SD.open(pass == 0 ? "/gcode" : "/");
             if (dir && dir.isDirectory()) {
                 bool first   = true;
                 int  count   = 0;
@@ -2803,6 +2855,9 @@ namespace WebUI {
                             name = name.substring(pos + 1);
                         }
                         if (valid_gcode_name(name)) {
+                            if (pass == 0) {
+                                name = "gcode/" + name;
+                            }
                             if (count >= 512) {
                                 truncated = true;
                                 entry.close();
@@ -2824,6 +2879,7 @@ namespace WebUI {
             if (dir) {
                 dir.close();
             }
+          }
             set_sd_state(SDState::Idle);
         }
         json += "],\"truncated\":";
@@ -2841,6 +2897,11 @@ namespace WebUI {
             return;
         }
         String name = _webserver->arg("file");
+        String dirPrefix;
+        if (name.startsWith("gcode/")) {  // 约定目录 gcode/
+            dirPrefix = "/gcode";
+            name = name.substring(6);
+        }
         if (!valid_gcode_name(name)) {
             _webserver->send(400, "text/plain", "bad file name");
             return;
@@ -2851,7 +2912,7 @@ namespace WebUI {
             _webserver->send(503, "text/plain", "SD busy or not present");
             return;
         }
-        String path = "/" + name;
+        String path = dirPrefix + "/" + name;
         long maxBytes = _webserver->hasArg("max") ? _webserver->arg("max").toInt() : 65536;
         if (maxBytes <= 0) {
             maxBytes = 65536;
@@ -5000,7 +5061,9 @@ namespace WebUI {
             return;
         }
         String path = font_lib_path(lib);
-        if (!SD.exists(path) && lib != "fontdata") {
+        if (!SD.exists(path) && lib == "fontdata" && SD.exists("/fontdata")) {
+            path = "/fontdata";  // 旧约定根目录库兼容删除
+        } else if (!SD.exists(path) && lib != "fontdata") {
             // 根目录位置的库（discover 认的那种）才回落到 /<lib>，
             // 且必须真的是字体库：旧写法 lib=fonts 时 /fonts/fonts
             // 不存在就回落 /fonts，把全部字体库递归删光；lib=webui
