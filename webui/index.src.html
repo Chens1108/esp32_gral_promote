@@ -371,9 +371,6 @@
         background: var(--panel-2); padding: 8px 10px; max-height: 260px;
         overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
         font-family: var(--mono); font-size: 12px; }
-      .font-files-box .ff-head { font-weight: 700; font-family: var(--sans);
-        margin-top: 6px; }
-      .font-files-box .ff-head:first-child { margin-top: 0; }
       .font-files-box .ff-row { display: flex; justify-content: space-between;
         gap: 8px; color: var(--ink-2); }
       .font-files-box .ff-miss { color: var(--danger); }
@@ -1248,7 +1245,7 @@
             </div>
             <div class="hint" id="fontLibSdHint">只能传 SD 卡：选字体库文件夹，或多选 9 个 json。</div>
             <div>
-              <label class="field-label">全部字体文件</label>
+              <label class="field-label">全部字体库</label>
               <div class="font-files-box" id="fontFilesBox">
                 <div class="sd-empty">刷新后显示。</div>
               </div>
@@ -5395,10 +5392,12 @@
           }
           return fontStatusForceChain;
         }
-        // 正常结果缓存 30 秒；忙/未挂载只缓存 3 秒（书写结束/
-        // 插卡后尽快恢复，别把 busy+空库钉死半分钟）
+        // 首次检测成功（已挂载、不忙）就一直用这份结果，
+        // 不再定时重查；手动重新检测/上传/删库/开始书写探测
+        // 走 force 才真查。忙/未挂载只缓存 3 秒（书写结束/
+        // 插卡后尽快恢复，别把 busy+空库钉死）
         const ttl = fontStatusInfo && fontStatusInfo.mounted
-          && !fontStatusInfo.busy ? 30000 : 3000;
+          && !fontStatusInfo.busy ? Infinity : 3000;
         if (fontStatusInfo && !force
             && Date.now() - fontStatusAt < ttl) {
           return Promise.resolve(fontStatusInfo);
@@ -8358,6 +8357,11 @@
       let fileOpToken = 0;
       let fileListToken = 0;
       let fileListLoading = false, fileListQueued = false;
+      let fileListQueuedForce = false;
+      // 首次刷新成功的结果按来源+目录缓存：切 SD/Flash、进出
+      // 目录、切页签都直接用缓存，不再自动重拉；只有点
+      // 「刷新列表」或删文件后才强制重新拉并更新缓存
+      const fileListCache = new Map();
       const FILE_TEXT_EXT = /\.(gcode|nc|txt|json|ya?ml|md|log|cfg|ini|html?|css|js)$/i;
       const encPath = (p) => String(p).replace(/^\//, "")
         .split("/").map(encodeURIComponent).join("/");
@@ -8405,28 +8409,53 @@
         log("ok", "已触发下载 " + filename);
       }
 
-      async function refreshFileList() {
-        if (fileListLoading) { fileListQueued = true; return; }
+      async function refreshFileList(force) {
+        if (fileListLoading) {
+          fileListQueued = true;
+          if (force) fileListQueuedForce = true;
+          return;
+        }
         fileListLoading = true;
         try {
-          await refreshFileListInner();
+          await refreshFileListInner(force);
         } finally {
           fileListLoading = false;
           if (fileListQueued) {
+            const f = fileListQueuedForce;
             fileListQueued = false;
-            refreshFileList();
+            fileListQueuedForce = false;
+            refreshFileList(f);
           }
         }
       }
-      async function refreshFileListInner() {
+      async function refreshFileListInner(force) {
         const token = ++fileListToken;
         const src = fileSrc;
         const dir = fileDir;
+        const key = src + "|" + (src === "sd" ? dir : "/");
+        if (!force && fileListCache.has(key)) {
+          renderFileList(src, dir, fileListCache.get(key), true);
+          return;
+        }
         const listEl = $("fileList");
-        const hint = $("fileHint");
-        listEl.innerHTML = '<div class="sd-empty">正在读取…</div>';
+        if (!fileListCache.has(key)) {
+          listEl.innerHTML = '<div class="sd-empty">正在读取…</div>';
+        }
         const r = await Backend.listFiles(src, dir);
         if (token !== fileListToken || src !== fileSrc || dir !== fileDir) return;
+        const data0 = r.data || {};
+        if (r.ok && !(src === "sd" && data0.mounted === false)
+            && !data0.busy) {
+          fileListCache.set(key, r);
+        } else if (force) {
+          // 手动刷新失败/忙/未挂载：旧缓存作废，下次切回来重试
+          fileListCache.delete(key);
+        }
+        renderFileList(src, dir, r, false);
+      }
+      function renderFileList(src, dir, r, fromCache) {
+        const listEl = $("fileList");
+        const hint = $("fileHint");
         $("capWrap").hidden = true;
         if (!r.ok) {
           listEl.textContent = "";
@@ -8637,7 +8666,7 @@
                 : await Backend.deleteFlashFile(path);
               if (d.ok) {
                 log("ok", "已删除 " + path);
-                refreshFileList();
+                refreshFileList(true);
               } else {
                 log("err", "删除 " + path + " 失败：" + d.reason);
               }
@@ -8647,7 +8676,9 @@
           frag.appendChild(row);
         }
         listEl.appendChild(frag);
-        log("ok", (src === "sd" ? "SD" : "Flash") + " 文件 " + files.length + " 项");
+        if (!fromCache) {
+          log("ok", (src === "sd" ? "SD" : "Flash") + " 文件 " + files.length + " 项");
+        }
       }
       bindSeg("fileSrcSeg", "src", (v) => {
         fileSrc = v;
@@ -8655,7 +8686,8 @@
         $("fileViewer").hidden = true;
         refreshFileList();
       });
-      $("btnFileRefresh").addEventListener("click", refreshFileList);
+      $("btnFileRefresh").addEventListener("click",
+        () => refreshFileList(true));
       $("btnFileViewerClose").addEventListener("click", () => {
         $("fileViewer").hidden = true;
       });
@@ -8911,78 +8943,105 @@
         const box = $("fontFilesBox");
         if (!box) return;
         box.innerHTML = "";
-        const head = (t) => {
-          const d = document.createElement("div");
-          d.className = "ff-head"; d.textContent = t; box.appendChild(d);
-        };
-        const row = (name, size, miss) => {
+        // 一库一行：库名、字数、大小、完整/缺失，不列库内文件
+        const row = (name, meta, miss) => {
           const d = document.createElement("div");
           d.className = "ff-row" + (miss ? " ff-miss" : "");
           const a = document.createElement("span"); a.textContent = name;
-          const b = document.createElement("span");
-          b.textContent = miss ? "缺失" : formatFileSize(size || 0);
+          const b = document.createElement("span"); b.textContent = meta;
           d.append(a, b); box.appendChild(d);
         };
-        head("Flash 内置");
         const fl = (data && data.flash) || null;
-        if (fl) row("font.bin.gz（9574 汉字+英文）", fl.size, !fl.exists);
-        else row("font.bin.gz（9574 汉字+英文）", 0, true);  // 接口未回=未知，按缺失标红别显示 0 B 误导
+        if (fl && fl.exists) {
+          row("Flash 内置", "9574 字 · " + formatFileSize(fl.size || 0) + " · 完整", false);
+        } else {
+          // 接口未回=未知，按缺失标红别显示 0 B 误导
+          row("Flash 内置", "9574 字 · 缺失", true);
+        }
         const libs = (data && data.libraries) || [];
         if (!libs.length) {
-          head("SD 字体库");
           const d = document.createElement("div");
           d.className = "sd-empty";
-          d.textContent = data && data.mounted === false
-            ? "未插 SD 卡" : "暂无";
+          d.textContent = data && data.mounted === false ? "SD 未插卡"
+            : data && data.busy ? "SD 忙，稍后刷新" : "SD 暂无字体库";
           box.appendChild(d);
         }
         for (const lib of libs) {
-          head("SD · " + lib.name + "（" + lib.path + "）");
-          const rels = ["latin.json",
-            ..."23456789".split("").map((n) => "medians/" + n + ".json")];
-          const byRel = {};
-          for (const f of lib.files || []) byRel[f.rel] = f;
-          for (const rel of rels) {
-            const f = byRel[rel];
-            if (f) row(rel, f.size, f.exists === false);
-            else row(rel, 0, (lib.missing || []).includes(rel));
-          }
+          const glyphs = lib.glyphs != null
+            ? lib.glyphs + " 字" + (data.glyphsPending ? "（统计中）" : "")
+            : "字数统计中";
+          row("SD · " + lib.name,
+            glyphs + " · " + formatFileSize(lib.bytes || 0)
+              + " · " + (lib.complete ? "完整" : "缺失"),
+            !lib.complete);
         }
       }
       let fontLibsToken = 0;
       let fontLibsLoading = false, fontLibsQueued = false;
+      let fontLibsQueuedForce = false;
       let fontLibsPolls = 0;  // 字数统计续数轮询次数（防无限轮询）
-      async function refreshFontLibs() {
-        if (fontLibsLoading) { fontLibsQueued = true; return; }
+      // 首次刷新成功且字数统计完成的结果缓存下来：切页签
+      // 不再自动重拉/重扫，只有手动刷新、上传或删库后才
+      // 强制重新拉；统计未完成（glyphsPending）不进缓存，
+      // 轮询续数到完成为止，完成后只用缓存
+      let fontLibsCache = null;
+      let fontLibsRendered = false;
+      async function refreshFontLibs(force) {
+        if (fontLibsLoading) {
+          fontLibsQueued = true;
+          if (force) fontLibsQueuedForce = true;
+          return;
+        }
         fontLibsLoading = true;
         try {
-          await refreshFontLibsInner();
+          await refreshFontLibsInner(force);
         } finally {
           fontLibsLoading = false;
           if (fontLibsQueued) {
+            const f = fontLibsQueuedForce;
             fontLibsQueued = false;
-            refreshFontLibs();
+            fontLibsQueuedForce = false;
+            refreshFontLibs(f);
           }
         }
       }
-      async function refreshFontLibsInner() {
+      async function refreshFontLibsInner(force) {
         const token = ++fontLibsToken;
         const listEl = $("fontLibList"), hint = $("fontLibHint");
-        listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
+        if (!force && fontLibsCache) {
+          renderFontLibs(fontLibsCache, token);
+          return;
+        }
+        // 已有列表时刷新/轮询不清空，避免闪烁成「正在读取」
+        if (!fontLibsRendered) {
+          listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
+        }
         const r = await Backend.listFontLibs();
         if (token !== fontLibsToken) return;
         if (!r.ok) {
+          if (force) fontLibsCache = null;
           listEl.textContent = "";
           const empty = document.createElement("div");
           empty.className = "sd-empty";
           empty.textContent = "读取失败：" + r.reason + "，确认已连机器后刷新";
           listEl.appendChild(empty);
           hint.textContent = "接口不可用。";
+          fontLibsRendered = true;
           renderFontFilesBox(null);
           log("warn", "字体库列表失败：" + r.reason);
           return;
         }
         const data = r.data || {};
+        if (data.mounted !== false && !data.busy && !data.glyphsPending) {
+          fontLibsCache = data;  // 统计完成才缓存，之后不再重扫
+        } else if (force && !data.glyphsPending) {
+          fontLibsCache = null;  // 未挂载/忙：旧缓存作废，下次重试
+        }
+        renderFontLibs(data, token);
+      }
+      function renderFontLibs(data, token) {
+        const listEl = $("fontLibList"), hint = $("fontLibHint");
+        fontLibsRendered = true;
         fontLibSdMounted = data.mounted !== false;
         syncFontUploadState();
         if (data.mounted === false) {
@@ -9004,8 +9063,9 @@
         if (data.glyphsPending && fontLibsPolls < 90) {
           // 固件每请求只数一小片（不堵服务器），隔一会儿再问
           fontLibsPolls++;
-          setTimeout(() => { if (token === fontLibsToken) refreshFontLibs(); },
-            1000);
+          setTimeout(() => {
+            if (token === fontLibsToken) refreshFontLibs(true);
+          }, 1000);
         } else {
           fontLibsPolls = 0;
         }
@@ -9046,7 +9106,7 @@
               clearFontCaches(true);
               fontStatusInfo = null;
               checkFontLibrary(true).then(() => refreshFontOptions());
-              refreshFontLibs();
+              refreshFontLibs(true);
               refreshStrokes().catch(() => {});
             } else {
               del.disabled = false;
@@ -9164,9 +9224,10 @@
           refreshFontOptions();
           refreshStrokes().catch(() => {});
         }
-        refreshFontLibs();
+        refreshFontLibs(true);
       }
-      $("btnFontLibRefresh").addEventListener("click", refreshFontLibs);
+      $("btnFontLibRefresh").addEventListener("click",
+        () => refreshFontLibs(true));
       const fontUploadClick = (inputId) => () => {
         if (fontLibSdMounted === false) {
           log("err", "未插 SD 卡，插卡刷新后再传字体库");
@@ -9697,15 +9758,17 @@
           syncSoloInputs(); drawSolo();
         } else if (page === "machine") {
           if (logPinned) logBody.scrollTop = logBody.scrollHeight;
-          if (!machinePageLoaded) {
-            machinePageLoaded = true;
-            // 串行加载，ESP32 并发有限，三请求齐发易互相拖慢
-            (async () => {
-              await refreshFileList().catch(() => {});
-              await loadConfig().catch(() => {});
-              await refreshFontLibs().catch(() => {});
-            })();
-          }
+          // 串行加载，ESP32 并发有限，三请求齐发易互相拖慢。
+          // 文件/字体列表首次成功后走缓存，切回来不发请求；
+          // 首次失败没缓存的切回来自动重试。配置只读一次，
+          // 之后手动「重新读取」
+          const firstMachine = !machinePageLoaded;
+          machinePageLoaded = true;
+          (async () => {
+            await refreshFileList().catch(() => {});
+            if (firstMachine) await loadConfig().catch(() => {});
+            await refreshFontLibs().catch(() => {});
+          })();
         } else if (page === "wifi" && !wifiPageLoaded) {
           wifiPageLoaded = true;
           refreshWifi();
