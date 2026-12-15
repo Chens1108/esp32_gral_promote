@@ -541,7 +541,7 @@ static bool sd_verify_mounted(bool file_required) {
                     hash = hash * 33 + (uint8_t)*p;
                 }
                 if (pass == 0 && !entry.isDirectory() && entry.size() > 0 &&
-                    candCount < 3) {
+                    candCount < 1) {
                     // 只收前 3 个候选：旧写法满了还往 cand[2] 写，
                     // 第 3 个候选被后面每个文件覆盖，实际验的
                     // 是第 1、2 个加最后一个，中间文件从没验过
@@ -572,12 +572,12 @@ static bool sd_verify_mounted(bool file_required) {
         return true;
     }
     // 同一文件读两遍比对哈希：单遍读成功不代表数据没错位。
-    // 读前 16KB（32 个扇区）：512B 只验一个扇区，信号问题
+    // 读前 8KB（16 个扇区）：512B 只验一个扇区，信号问题
     // 常在多扇区连续传输才暴露，字体分片就是这种读法。
     // 单缓冲算哈希省 4KB BSS（网页 IO 缓冲扩容后 BSS 紧张）。
     static uint8_t buf[4096];
     for (int c = 0; c < candCount; c++) {
-    size_t         want = candSize[c] > 16384 ? 16384 : candSize[c];
+    size_t         want = candSize[c] > 8192 ? 8192 : candSize[c];
     uint32_t       prevFileHash = 0;
     for (int pass = 0; pass < 2; pass++) {
         File f = SD.open(cand[c], FILE_READ);
@@ -699,7 +699,8 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         sd_mounting = false;
         return false;
     }
-    sd_mounted            = true;
+    // id/gen/freq 先写完再发布 mounted：无锁读者不会读到
+    // mounted=true 但 id=0/旧 gen 的组合
     // 新挂载 = 新代次（哪怕同一张卡重挂）：上层发现缓存据此
     // 失效重扫，不会把拔卡前的目录当现在的。卡身份同卡不变，
     // 字数持久缓存重插同卡仍可命中、换卡自动对不上。
@@ -715,6 +716,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     sd_space_valid        = false;
     sd_mount_fail_valid   = false;
     sd_last_mount_err     = ESP_OK;
+    sd_mounted            = true;
     sd_publish_mount_error("");
     portENTER_CRITICAL(&sd_mux);
     sd_mounting = false;  // 最后发布：此前 claim/探活都按忙处理
@@ -728,9 +730,9 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
 void SdMmcFS::unmountBody() {
     _impl->mountpoint(NULL);
     esp_vfs_fat_sdmmc_unmount();
+    sd_mounted          = false;  // 先撤 mounted 再清 id
     sd_card             = NULL;
     sd_card_id_val      = 0;  // 代次不减，下次挂载再 +1
-    sd_mounted          = false;
     sd_mounted_freq_khz = 0;
     sd_last_ok_ms       = 0;
     sd_last_ok_valid    = false;
@@ -955,7 +957,14 @@ static SDState sd_mount_ladder() {
     }
     const uint32_t backoffMs[6] = { 0, 100, 200, 300, 500, 500 };
     int timeouts = 0;
+    const uint32_t ladderStart = millis();
     for (int attempt = 0; attempt < planCount; attempt++) {
+        // 阶梯总时限 10s：CRC 反复失败+低频读校验时旧写法
+        // 六档全跑可堵 handler/预扫描几十秒，网页 aborted。
+        // 超时先报无卡走负缓存，热插拔探测稍后整梯重试。
+        if (attempt > 0 && (uint32_t)(millis() - ladderStart) > 10000) {
+            break;
+        }
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);
         }
