@@ -23,6 +23,7 @@
 #    include "SDCard.h"
 #    include <driver/gpio.h>
 #    include <driver/sdspi_host.h>  // IDF sdmmc SPI host（FluidNC 同款）
+#    include <sdmmc_cmd.h>          // sdmmc_read_sectors 探活直读扇区
 #    include <esp_vfs_fat.h>
 #    include <esp_err.h>
 #    include <vfs_api.h>            // Arduino FS 的 VFSImpl，文件层复用
@@ -325,6 +326,11 @@ static portMUX_TYPE  sd_mux      = portMUX_INITIALIZER_UNLOCKED;
 // 高频试起、白白失败一轮。0 = 还没成功过。
 static uint32_t sd_last_good_freq_khz = 0;
 static uint32_t sd_mounted_freq_khz   = 0;
+// 探活失败时正在用的频率：该频率下数据通路已实际断过一次，
+// 立即重挂时从低一档起步，不要又在同一频率挂上、过一会儿
+// 再断，循环"经常断开"。挂载成功后清零；重启后 last_good
+// 本来就清零，会重新从最高频试。
+static uint32_t sd_suspect_freq_khz = 0;
 // 最近一次探活/挂载成功时刻。get_sd_state 每次被调用都打开
 // 根目录探活的话，网页连发几个接口就要重复读目录；1.5 秒内
 // 刚确认过活着就跳过探活（拔卡最多晚 1.5 秒发现，可接受）。
@@ -407,7 +413,7 @@ uint32_t SdMmcFS::mountedFreqKhz() {
 // 目录列两遍比对条目数与名字哈希，再把根目录第一个文件读
 // 两遍比对内容，不一致就判该频率不可用、由调用方降频重试。
 // 空卡（根目录无条目）视为校验通过。
-static bool sd_verify_mounted() {
+static bool sd_verify_mounted(bool file_required) {
     String   firstFile;
     uint32_t firstSize = 0;
     uint32_t prevCount = 0;
@@ -450,8 +456,11 @@ static bool sd_verify_mounted() {
             return false;
         }
     }
-    if (firstFile.length() == 0) {
-        return true;  // 根目录没有文件可读，目录两遍一致即通过
+    if (firstFile.length() == 0 || !file_required) {
+        // 根目录没有文件可读，或已是阶梯最后一档：目录两遍一致
+        // 即通过。最后一档还因首文件读不通整卡报无卡的话，
+        // 单个文件/FAT 局部损坏就会让整张卡永远"断开"。
+        return true;
     }
     // 同一文件读两遍比对：单遍读成功不代表数据没错位。
     // 4KB 两遍比对（8 个扇区）：512B 只验一个扇区，信号问题
@@ -481,15 +490,19 @@ bool SdMmcFS::begin() {
     return begin_at(freq);
 }
 
-bool SdMmcFS::begin_at(uint32_t freq_khz) {
+bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     portENTER_CRITICAL(&sd_mux);
     if (sd_mounted) {
+        sd_last_mount_err = ESP_OK;
         portEXIT_CRITICAL(&sd_mux);
         return true;
     }
     if (sd_mounting) {
         // 另一任务正在挂载/卸载：直接失败，调用方的重试会在它
         // 完成后拿到已挂载结果，绝不能并发进 esp_vfs_fat_sdmmc_mount。
+        // 错误码必须刷新：旧值若是上次的 TIMEOUT，阶梯会误以为
+        // 本档也是无应答而提前结束、报无卡。
+        sd_last_mount_err = ESP_ERR_INVALID_STATE;
         portEXIT_CRITICAL(&sd_mux);
         return false;
     }
@@ -538,7 +551,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
         return false;
     }
     _impl->mountpoint("/sd");
-    if (!sd_verify_mounted()) {
+    if (!sd_verify_mounted(!last_resort)) {
         // 挂上了但目标频率下读数据不可靠：卸掉让调用方降频重试，
         // 不能把这种半通状态报成 Idle（文件/字体会时有时无）。
         _impl->mountpoint(NULL);
@@ -553,14 +566,49 @@ bool SdMmcFS::begin_at(uint32_t freq_khz) {
     sd_mounted            = true;
     sd_mounted_freq_khz   = freq_khz;
     sd_last_good_freq_khz = freq_khz;
+    sd_suspect_freq_khz   = 0;
     sd_last_ok_ms         = millis();
     sd_last_ok_valid      = true;
     sd_space_valid        = false;
     sd_mount_fail_valid   = false;
     sd_last_mount_err     = ESP_OK;
     sd_mount_error[0]     = '\0';
-    sd_mounting           = false;
+    portENTER_CRITICAL(&sd_mux);
+    sd_mounting = false;  // 最后发布：此前 claim/探活都按忙处理
+    portEXIT_CRITICAL(&sd_mux);
     return true;
+}
+
+// 真卸载主体。调用前须已在 sd_mux 内把 sd_mounting 置 true
+// （end/forceUnmount 负责），卸载全程别的任务 claim 不了、
+// 也进不了 begin_at，不会出现卸到一半有人开始用卡。
+void SdMmcFS::unmountBody() {
+    _impl->mountpoint(NULL);
+    esp_vfs_fat_sdmmc_unmount();
+    sd_card             = NULL;
+    sd_mounted          = false;
+    sd_mounted_freq_khz = 0;
+    sd_last_ok_ms       = 0;
+    sd_last_ok_valid    = false;
+    sd_space_valid      = false;
+    // 引脚预备在清 sd_mounting 之前做完：清掉之后阶梯立刻能
+    // begin_at 并同样动引脚，两边 dummy clocks 交错会把卡
+    // 打进半截事务。
+    sd_prepare_pins();  // CS 拉高+上拉，插回的卡从干净状态开始
+    portENTER_CRITICAL(&sd_mux);
+    sd_mounting = false;
+    portEXIT_CRITICAL(&sd_mux);
+}
+
+void SdMmcFS::forceUnmount() {
+    portENTER_CRITICAL(&sd_mux);
+    if (!sd_mounted || sd_mounting) {
+        portEXIT_CRITICAL(&sd_mux);
+        return;
+    }
+    sd_mounting = true;
+    portEXIT_CRITICAL(&sd_mux);
+    unmountBody();
 }
 
 void SdMmcFS::end(bool force) {
@@ -580,16 +628,7 @@ void SdMmcFS::end(bool force) {
     }
     sd_mounting = true;
     portEXIT_CRITICAL(&sd_mux);
-    _impl->mountpoint(NULL);
-    esp_vfs_fat_sdmmc_unmount();
-    sd_card             = NULL;
-    sd_mounted          = false;
-    sd_mounted_freq_khz = 0;
-    sd_last_ok_ms       = 0;
-    sd_last_ok_valid    = false;
-    sd_space_valid      = false;
-    sd_mounting         = false;
-    sd_prepare_pins();  // CS 拉高+上拉，插回的卡从干净状态开始
+    unmountBody();
 }
 
 uint64_t SdMmcFS::cardSize() {
@@ -652,128 +691,76 @@ uint64_t SdMmcFS::usedBytes() {
 
 SdMmcFS SD;
 
-SDState get_sd_state(bool refresh) {
-    // 正被占用（书写/上传/解析/挂载中）时原样返回，CD 引脚也不
-    // 能把 Busy 状态改成 NotPresent，否则占用方释放时状态全乱。
-    if (sd_state != SDState::NotPresent && sd_state != SDState::Idle) {
-        return sd_state;
+// 探活：直读 0 号扇区，不走 FatFs。旧探活是 SD.open("/")，
+// FatFs 目录扇区有窗口缓存，拔卡后可能命中缓存假报活着；
+// 反过来一次 SPI 毛刺 open 失败就真卸载整张卡，之后重挂
+// 又不一定一次成功，表现为"经常断开"。直读扇区绕开缓存
+// 真碰卡，连试 3 次（间隔 50ms，覆盖卡刚写完的忙等待），
+// 3 次全失败才判丢失。调用方须已用 BusyParsing 占住状态。
+static bool sd_probe_alive() {
+    if (!sd_mounted || sd_card == NULL) {
+        return false;
     }
-    if (SDCARD_DET_PIN != UNDEFINED_PIN) {
-        if (digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL) {
-            // 原子确认仍是 Idle/NotPresent 再置 NotPresent：旧写法
-            // 裸查裸改，查完到改之间另一任务 claim 成功（开始
-            // 书写/上传），这里会把 Busy 踩成 NotPresent 且试图
-            // 卸载正在用的卡。置 NotPresent 后 claim 必然失败，
-            // end(true) 再在锁内复核状态后才真卸载。
-            portENTER_CRITICAL(&sd_mux);
-            if (sd_state != SDState::Idle && sd_state != SDState::NotPresent) {
-                SDState cur = sd_state;
-                portEXIT_CRITICAL(&sd_mux);
-                return cur;
-            }
-            if (sd_mounting) {
-                portEXIT_CRITICAL(&sd_mux);
-                return SDState::BusyParsing;
-            }
-            sd_state = SDState::NotPresent;
-            portEXIT_CRITICAL(&sd_mux);
-            if (SD.isMounted()) {
-                SD.end(true);  // 卡已拔：卸掉旧挂载，插回后才能真重挂
-            }
-            return SDState::NotPresent;
-        }
-    }
-    if (!refresh) {
-        return sd_state;
-    }
-    // 原子决定谁来挂载：挂载期间状态占为 BusyParsing，另一任务
-    // 进来直接看到 Busy 返回，不会并发 begin()，也不会把挂载方
-    // 的结果状态（Idle/NotPresent）踩掉。旧写法只查 sd_mounting
-    // 布尔量，查-改之间有窗口，两个核能同时穿过去。
-    // 已挂载：先探活再报 Idle。没有 CD 引脚时拔卡不会有任何
-    // 信号，旧代码 sd_mounted 永远 true、所有操作对着已拔的卡
-    // 失败还报 mounted。探活 = 打开根目录，失败即失效挂载
-    // （end(true) 真卸载 VFS），并记负缓存，1.5 秒后允许重挂。
-    // 探活期间把状态占为 BusyParsing，防另一任务同时 claim
-    // 后与探活并发碰卡；探活成功恢复 Idle。
-    // 1.5 秒内刚探活/挂载成功过则跳过探活，网页连发接口时
-    // 不重复读根目录。
-    portENTER_CRITICAL(&sd_mux);
-    if (sd_state == SDState::Idle && sd_mounted && !sd_mounting &&
-        sd_last_ok_valid && (uint32_t)(millis() - sd_last_ok_ms) < 1500) {
-        portEXIT_CRITICAL(&sd_mux);
-        return SDState::Idle;
-    }
-    if (sd_state == SDState::Idle && sd_mounted && !sd_mounting) {
-        sd_state = SDState::BusyParsing;
-        portEXIT_CRITICAL(&sd_mux);
+    static uint8_t sector[4096];  // >= csd.sector_size（通常 512）
+    if (sd_card->csd.sector_size > sizeof(sector)) {
         File root = SD.open("/");
         bool alive = root && root.isDirectory();
         if (root) {
             root.close();
         }
-        if (alive) {
-            sd_last_ok_ms    = millis();
-            sd_last_ok_valid = true;
-            sd_state      = SDState::Idle;
-            return SDState::Idle;  // 已挂载且活着，绝不卸载重挂
+        return alive;
+    }
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt) {
+            delay(50);
         }
-        // 卡已拔/无响应：先置 NotPresent（end(true) 只允许 Idle/
-        // NotPresent 时卸载），再卸载失效挂载。
-        sd_state = SDState::NotPresent;
-        SD.end(true);
-        snprintf(sd_mount_error, sizeof(sd_mount_error), "SD card not responding (removed?)");
-        sd_mount_fail_ms    = millis();
-        sd_mount_fail_valid = true;
-        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD card lost: %s", sd_mount_error);
-        return SDState::NotPresent;
+        if (sdmmc_read_sectors(sd_card, sector, 0, 1) == ESP_OK) {
+            return true;
+        }
     }
-    if (sd_mounting) {
-        portEXIT_CRITICAL(&sd_mux);
-        return SDState::BusyParsing;  // 正在挂载/卸载，按忙处理
-    }
-    if (sd_state == SDState::Idle && sd_mounted) {
-        // 挂载/卸载进行中但状态还是 Idle：按忙处理，不并发碰卡
-        portEXIT_CRITICAL(&sd_mux);
-        return SDState::BusyParsing;
-    }
-    // 负缓存：上次挂载失败 1.5 秒内直接报无卡，不重试挂载
-    if (sd_mount_fail_valid && (uint32_t)(millis() - sd_mount_fail_ms) < 1500) {
-        portEXIT_CRITICAL(&sd_mux);
-        sd_state = SDState::NotPresent;
-        return SDState::NotPresent;
-    }
-    sd_state = SDState::BusyParsing;
-    portEXIT_CRITICAL(&sd_mux);
+    return false;
+}
 
-    // 频率阶梯：先上次成功频率（或最高频 GRBL_SPI_FREQ），
-    // 同频再试一次（初始化偶发失败时第二次常能过），然后
-    // 降到 1MHz、400kHz（初始化速度，信号完整性最宽容）。
-    // 每档 begin_at 内部都做上电序列+挂后读校验，校验不过
-    // 也算失败降频。间隔递增给卡恢复时间。旧代码固定 1MHz
-    // 连试 3 次间隔 100ms：初始化时序不对时 3 次全灭、频率
-    // 不对时也全灭，且 1MHz 让字体扫描慢到分钟级。
+// 挂载阶梯。调用方须已用 BusyParsing 占住状态（挂载期间
+// 别的任务看到 Busy 直接返回/等待，不会并发 begin，也不会
+// 踩结果状态）；本函数负责最后发布 Idle/NotPresent。
+static SDState sd_mount_ladder() {
+    // 起步频率：探活刚在某频率断过就从低一档起（同频重挂
+    // 只会再断）；否则上次成功频率；从未成功过用最高频。
+    // 起步同频试两次（初始化偶发失败第二次常能过），之后
+    // 只向下逐档降。旧阶梯第二档固定最高频：上次已降频
+    // 成功说明信号在高频不稳，每次重挂还先去高频失败一轮，
+    // 既拖慢恢复，偶尔挂上又埋下再次断开的种子。换了更
+    // 好的卡想升速，重启后 last_good 清零自然从最高频试。
     const uint32_t maxKhz = GRBL_SPI_FREQ / 1000;
-    // plan[0] 上次成功频率先行（或最高频）；plan[1] 最高频
-    // （上次降频成功可能是旧卡，换卡后给升速机会；plan[0]
-    // 本就是最高频时即同频重试，初始化偶发失败常第二次过）；
-    // 之后 2MHz/1MHz/400kHz 逐档降。旧阶梯 4MHz 直接跳 1MHz，
-    // 信号在 4MHz 不稳、2MHz 本可稳跑的板被压到 1/4 速度。
-    uint32_t       cand[5]      = { sd_last_good_freq_khz ? sd_last_good_freq_khz : maxKhz,
-                                    maxKhz,
-                                    maxKhz < 2000 ? maxKhz : 2000,
-                                    maxKhz < 1000 ? maxKhz : 1000,
-                                    400 };
-    uint32_t       plan[5];
-    int            planCount    = 0;
+    uint32_t       start  = maxKhz;
+    if (sd_suspect_freq_khz) {
+        const uint32_t steps[4] = { 4000, 2000, 1000, 400 };
+        start                   = 400;
+        for (int i = 0; i < 4; i++) {
+            if (steps[i] < sd_suspect_freq_khz) {
+                start = steps[i];
+                break;
+            }
+        }
+        if (start > maxKhz) {
+            start = maxKhz;
+        }
+    } else if (sd_last_good_freq_khz) {
+        start = sd_last_good_freq_khz;
+    }
+    uint32_t cand[5] = { start, start, 2000, 1000, 400 };
+    uint32_t plan[5];
+    int      planCount = 0;
     for (int i = 0; i < 5; i++) {
+        if (cand[i] > start) {
+            continue;  // 只降不升，见上
+        }
         bool dup = false;
         for (int j = 0; j < planCount; j++) {
             dup = dup || plan[j] == cand[i];
         }
-        // 首档与次档同频是故意重试（初始化偶发失败），保留；
-        // 其余重复档（如上次成功 2MHz 时阶梯里再出现 2MHz）
-        // 纯属空等，跳过。
+        // 首两档同频是故意重试；其余重复档纯属空等，跳过。
         if (!dup || i == 1) {
             plan[planCount++] = cand[i];
         }
@@ -783,13 +770,15 @@ SDState get_sd_state(bool refresh) {
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);
         }
-        if (SD.begin_at(plan[attempt])) {
-            sd_state = SDState::Idle;
+        if (SD.begin_at(plan[attempt], attempt == planCount - 1)) {
             grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
                            "SD card mounted: %llu MB (sdmmc, attempt %d, %lu kHz)",
                            SD.cardSize() / (1024ULL * 1024ULL), attempt + 1,
                            (unsigned long)SD.mountedFreqKhz());
-            return sd_state;
+            portENTER_CRITICAL(&sd_mux);
+            sd_state = SDState::Idle;
+            portEXIT_CRITICAL(&sd_mux);
+            return SDState::Idle;
         }
         // 初始化阶段驱动固定压到 400kHz 走 CMD0/ACMD41，与目标
         // 频率无关：连续两次超时 = 卡无应答（未插/没电），再
@@ -799,12 +788,119 @@ SDState get_sd_state(bool refresh) {
             break;
         }
     }
-    sd_state            = SDState::NotPresent;
-    sd_mount_fail_ms    = millis();  // 负缓存 1.5 秒，见上
+    // 负缓存时间戳先写、状态最后发布：旧写法先发布
+    // NotPresent 再写时间戳，中间另一任务进来看到负缓存
+    // 已过期就并发启动第二套阶梯，两边互相踩状态。
+    sd_mount_fail_ms    = millis();  // 负缓存 1.5 秒
     sd_mount_fail_valid = true;
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
                    sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
-    return sd_state;
+    portENTER_CRITICAL(&sd_mux);
+    sd_state = SDState::NotPresent;
+    portEXIT_CRITICAL(&sd_mux);
+    return SDState::NotPresent;
+}
+
+SDState get_sd_state(bool refresh) {
+    // 正被占用（书写/上传/解析/挂载中）时原样返回，CD 引脚也
+    // 不能把 Busy 状态改成 NotPresent，否则占用方释放时状态全乱。
+    if (sd_state != SDState::NotPresent && sd_state != SDState::Idle) {
+        return sd_state;
+    }
+    if (SDCARD_DET_PIN != UNDEFINED_PIN &&
+        digitalRead(SDCARD_DET_PIN) != SDCARD_DET_VAL) {
+        // CD 确认拔卡。先原子占为 BusyParsing 再卸载：旧写法先
+        // 发布 NotPresent 再 end(true)，中间另一任务进来看到
+        // "未挂载+负缓存过期"就启动挂载阶梯，begin_at 见
+        // sd_mounted 还为 true 直接报成功发布 Idle，随后这边
+        // 把卡卸掉，对方以为挂着实际已断（并发拆台）。
+        portENTER_CRITICAL(&sd_mux);
+        if (sd_state != SDState::Idle && sd_state != SDState::NotPresent) {
+            SDState cur = sd_state;
+            portEXIT_CRITICAL(&sd_mux);
+            return cur;
+        }
+        if (sd_mounting) {
+            portEXIT_CRITICAL(&sd_mux);
+            return SDState::BusyParsing;
+        }
+        bool wasMounted = sd_mounted;
+        sd_state        = SDState::BusyParsing;
+        portEXIT_CRITICAL(&sd_mux);
+        if (wasMounted) {
+            SD.forceUnmount();  // 卸掉旧挂载，插回后才能真重挂
+        }
+        sd_suspect_freq_khz = 0;  // 真拔卡与频率无关，插回按上次成功频率
+        portENTER_CRITICAL(&sd_mux);
+        sd_state = SDState::NotPresent;
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::NotPresent;
+    }
+    if (!refresh) {
+        return sd_state;
+    }
+    // 原子决定本任务做什么：探活、挂载、还是直接返回。探活/
+    // 挂载期间状态占为 BusyParsing，另一任务进来直接看到
+    // Busy，不会并发碰卡，也不会踩结果状态。
+    // 已挂载先探活再报 Idle（无 CD 引脚时拔卡没有任何信号，
+    // 不探活 sd_mounted 永远 true、所有操作对着已拔的卡
+    // 失败还报 mounted）；1.5 秒内刚确认过活着就跳过探活，
+    // 网页连发接口时不重复碰卡（拔卡最多晚 1.5 秒发现）。
+    bool doProbe = false;
+    portENTER_CRITICAL(&sd_mux);
+    if (sd_state != SDState::Idle && sd_state != SDState::NotPresent) {
+        SDState cur = sd_state;  // 锁外查完到这里之间被别人占了
+        portEXIT_CRITICAL(&sd_mux);
+        return cur;
+    }
+    if (sd_state == SDState::Idle && sd_mounted && !sd_mounting &&
+        sd_last_ok_valid && (uint32_t)(millis() - sd_last_ok_ms) < 1500) {
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::Idle;
+    }
+    if (sd_mounting) {
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::BusyParsing;  // 正在挂载/卸载，按忙处理
+    }
+    if (sd_state == SDState::Idle && sd_mounted) {
+        sd_state = SDState::BusyParsing;
+        doProbe  = true;
+        portEXIT_CRITICAL(&sd_mux);
+    } else {
+        // 未挂载：负缓存期内直接报无卡，不重试挂载。无卡时
+        // 阶梯本身失败很快，1.5 秒足够防请求风暴；再长会让
+        // 插卡后手动重扫拿到假的"无卡"。
+        if (sd_mount_fail_valid && (uint32_t)(millis() - sd_mount_fail_ms) < 1500) {
+            sd_state = SDState::NotPresent;
+            portEXIT_CRITICAL(&sd_mux);
+            return SDState::NotPresent;
+        }
+        sd_state = SDState::BusyParsing;
+        portEXIT_CRITICAL(&sd_mux);
+    }
+    if (!doProbe) {
+        return sd_mount_ladder();
+    }
+    if (sd_probe_alive()) {
+        sd_last_ok_ms    = millis();
+        sd_last_ok_valid = true;
+        portENTER_CRITICAL(&sd_mux);
+        sd_state = SDState::Idle;
+        portEXIT_CRITICAL(&sd_mux);
+        return SDState::Idle;  // 已挂载且活着，绝不卸载重挂
+    }
+    // 探活 3 次全失败：卡已拔或数据通路断了。保持 BusyParsing
+    // 占住状态完成卸载（防并发拆台，见 CD 路径注释），然后
+    // 立刻在同一请求里走挂载阶梯恢复——旧写法直接报
+    // NotPresent 并记负缓存，一次毛刺就变成至少 1.5 秒的
+    // "断开"，网页还可能把无卡结果缓存下来。重挂从低一档
+    // 频率起（sd_suspect_freq_khz），真拔卡时阶梯两次超时
+    // 提前结束并记负缓存，不会无限阻塞。
+    sd_suspect_freq_khz = SD.mountedFreqKhz();
+    grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error,
+                   "SD card lost at %lu kHz, remounting", (unsigned long)sd_suspect_freq_khz);
+    SD.forceUnmount();
+    return sd_mount_ladder();
 }
 
 void sd_space_invalidate() {
@@ -821,21 +917,25 @@ SDState set_sd_state(SDState state) {
     // 踩回 Idle，两边同时碰卡。
     portENTER_CRITICAL(&sd_mux);
     SDState prev = sd_state;
-    sd_state     = state;
-    portEXIT_CRITICAL(&sd_mux);
-    if (state == SDState::Idle && prev != SDState::Idle) {
-        // 真从占用释放到 Idle 才刷新探活时刻：重复释放（prev
-        // 已 Idle）也刷新的话，卡拔掉后探活窗口被反复续命，
-        // 失效挂载迟迟发现不了。上传后容量变了，让容量缓存
-        // 失效，下次列表重新算 used。
-        if (sd_mounted) {
-            sd_last_ok_ms    = millis();
-            sd_last_ok_valid = true;
-        }
-        if (prev == SDState::BusyUploading) {
-            sd_space_valid = false;
-        }
+    if (state == SDState::Idle &&
+        (prev == SDState::Idle || prev == SDState::NotPresent)) {
+        // 没占着还释放（重复释放/失败路径多释放一次）：不能把
+        // NotPresent 踩成 Idle 假装有卡，也不能刷新任何缓存。
+        portEXIT_CRITICAL(&sd_mux);
+        return prev;
     }
+    sd_state = state;
+    portEXIT_CRITICAL(&sd_mux);
+    if (state == SDState::Idle && prev == SDState::BusyUploading) {
+        // 上传后容量变了，让容量缓存失效，下次列表重新算 used。
+        sd_space_valid = false;
+    }
+    // 释放时故意不刷新探活时刻：这里不知道刚才的操作是成功
+    // 还是因卡断开失败。旧写法无条件刷新，卡断后网页每次
+    // 请求 claim 成功、操作失败、释放又续命探活窗口，探活
+    // 永远轮不到跑，失效挂载一直不卸载重挂。探活时刻只由
+    // 真探活/挂载成功刷新；代价是长操作后下一次请求多一次
+    // 直读扇区探活（毫秒级）。
     return state;
 }
 

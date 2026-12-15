@@ -29,13 +29,21 @@ class SdMmcFS : public ::fs::FS {
 public:
     SdMmcFS();
     bool     begin();                    // 按上次成功频率（或 GRBL_SPI_FREQ）挂载
-    bool     begin_at(uint32_t freq_khz);  // 指定最高频率挂载+读校验
+    // 指定最高频率挂载+读校验。last_resort=true 表示阶梯最后一档：
+    // 目录两遍一致但首文件读不通时也接受挂载（文件/FAT 局部损坏
+    // 不等于卡断开，不能因此整卡报 NotPresent）。
+    bool     begin_at(uint32_t freq_khz, bool last_resort = false);
     // end() 默认不卸载：旧代码（打印结束、/upload 列表、$SD/List）
     // 习惯用完就 end()，但本机挂载成功率不高，卸掉后下次访问又要
     // 重新走一遍 CMD0/ACMD41，经常挂不回来。保持挂载、靠探活发现
     // 拔卡（FluidNC 同样挂一次常驻）。只有确认卡已拔/无响应时
     // 内部才 end(true) 真卸载，插回后才能重新初始化。
     void     end(bool force = false);
+    // 内部真卸载：调用方须已用 BusyParsing 占住 SD 状态（探活失败/
+    // CD 拔卡路径），保证卸载全程没有别的任务能 claim 或并发挂载。
+    // 外部代码不要直接调，用 end(true)。
+    void     forceUnmount();
+    void     unmountBody();  // 内部：sd_mounting 已置位时执行真卸载
     bool     isMounted();
     uint32_t mountedFreqKhz();  // 当前挂载实际用的最高频率，未挂载为 0
     uint64_t cardSize();

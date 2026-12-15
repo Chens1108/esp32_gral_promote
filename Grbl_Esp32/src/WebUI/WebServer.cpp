@@ -196,10 +196,15 @@ namespace WebUI {
             // provided IP to all DNS request
             dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
             grbl_send(CLIENT_ALL, "[MSG:Captive Portal Started]\r\n");
-            _webserver->on("/generate_204", HTTP_ANY, handle_root);
-            _webserver->on("/gconnectivitycheck.gstatic.com", HTTP_ANY, handle_root);
+            // 系统连通性探针只回小重定向，不发整页（见
+            // handle_captive_probe）。覆盖 Android/iOS/Windows。
+            _webserver->on("/generate_204", HTTP_ANY, handle_captive_probe);
+            _webserver->on("/gen_204", HTTP_ANY, handle_captive_probe);
+            _webserver->on("/hotspot-detect.html", HTTP_ANY, handle_captive_probe);
+            _webserver->on("/ncsi.txt", HTTP_ANY, handle_captive_probe);
+            _webserver->on("/connecttest.txt", HTTP_ANY, handle_captive_probe);
             //do not forget the / at the end
-            _webserver->on("/fwlink/", HTTP_ANY, handle_root);
+            _webserver->on("/fwlink/", HTTP_ANY, handle_captive_probe);
         }
 #    endif
 
@@ -885,7 +890,7 @@ namespace WebUI {
     // 文件不存在或 SD 真忙（正在书写/上传）时返回 false，由调用方
     // 决定回退或报错；只是挂载/解析中则等它完成再发，免得开机
     // 首次加载分片撞上挂载就 404。
-    bool Web_Server::send_sd_file(const String& path) {
+    bool Web_Server::send_sd_file(const String& path, bool noEtag) {
         bool claimed = false;
         claim_sd_wait(SDState::BusyReading, claimed, 3000);  // 只读发送，见 SDState::BusyReading
         if (!claimed) {
@@ -925,7 +930,10 @@ namespace WebUI {
         String etag = "\"" + String(file.size()) + "-"
                       + String((uint32_t)file.getLastWrite())
                       + (gzipped ? "-gz" : "") + "\"";
-        if (_webserver->header("If-None-Match") == etag) {
+        // noEtag（首页 SD 回退）：ETag 只由大小+修改时间组成，
+        // 换了同大小页面或时间没变时会 304 让浏览器继续用
+        // 旧页，表现为烧了新版还是旧界面。首页不走复验。
+        if (!noEtag && _webserver->header("If-None-Match") == etag) {
             file.close();
             _webserver->sendHeader("ETag", etag);
             _webserver->sendHeader("Cache-Control", "no-cache");
@@ -933,12 +941,14 @@ namespace WebUI {
             set_sd_state(SDState::Idle);
             return true;
         }
-        _webserver->sendHeader("ETag", etag);
+        if (!noEtag) {
+            _webserver->sendHeader("ETag", etag);
+        }
         _webserver->setContentLength(file.size());
         if (gzipped) {
             _webserver->sendHeader("Content-Encoding", "gzip");
         }
-        _webserver->sendHeader("Cache-Control", "no-cache");
+        _webserver->sendHeader("Cache-Control", noEtag ? "no-store" : "no-cache");
         _webserver->send(200, getContentType(path), "");
         // 8KB 块（共用 web_io_buf）。按剩余大小读以区分 EOF
         // 与读错误；client.write 返回值必须查：旧代码不查，
@@ -984,27 +994,37 @@ namespace WebUI {
         String pathWithGz  = path + ".gz";
         bool   forceFallback = _webserver->hasArg("forcefallback") &&
                              _webserver->arg("forcefallback") == "yes";
-        // 写字机：瘦身后的页面本体放 ESP32 Flash（SPIFFS /index.html，
-        // uploadfs 烧入），优先从 SPIFFS 提供；原始文件优先于 .gz，
-        // 免得旧 ESP3D 的 index.html.gz 残留时盖掉新页面。
-        // SPIFFS 没有时回退 SD 卡 /webui/index.html、/index.html
-        // （旧部署方式），再没有显示内置提示页。
+        // 页面本体由 pre_build_web.py 在 uploadfs 前把
+        // webui/index.html 压成 Grbl_Esp32/data/index.html.gz
+        // 烧进 SPIFFS，所以 .gz 才是当前版本，必须优先。
+        // 旧写法未压缩 index.html 优先：SPIFFS 里只要残留一份
+        // 旧的未压缩页（早期部署/手动上传），uploadfs 烧了
+        // 新 .gz 也永远盖不过它，表现为烧了新版还是旧界面。
+        // 未压缩版只作 .gz 缺失时的兜底；再没有才回退 SD。
+        // Cache-Control 用 no-store：no-cache 仍允许浏览器
+        // 存副本再复验，旧固件无缓存头时留下的启发式缓存
+        // 也可能直接复用旧页。首页 72KB，重拉代价可接受。
         if (!forceFallback) {
-            // 直接试开：exists*3+open 是 4 次 SPIFFS 目录扫描，
-            // 首页每次加载都走这里。原始文件优先于 .gz 不变。
-            File file = SPIFFS.open(path, FILE_READ);
-            if (!file || file.isDirectory()) {
+            File file = SPIFFS.open(pathWithGz, FILE_READ);
+            bool gz   = file && !file.isDirectory() && file.size() > 0;
+            if (!gz) {
                 if (file) {
                     file.close();
                 }
-                file = SPIFFS.open(pathWithGz, FILE_READ);
+                file = SPIFFS.open(path, FILE_READ);
             }
             if (file && !file.isDirectory()) {
+                // 串口标明页面来源：再出现旧界面时看日志就知道
+                // 是 SPIFFS 的哪份、还是 SD 回退在供页。
+                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                               "Web page from SPIFFS %s (%lu B)",
+                               gz ? "index.html.gz" : "index.html",
+                               (unsigned long)file.size());
                 // 注意：不要手动加 Content-Encoding: gzip 头！
                 // Arduino core 的 streamFile() 对 .gz 文件会自动加，
                 // 手动再加一次会变成重复头，浏览器以为双重压缩、
                 // 解两次失败（ERR_CONTENT_DECODING_FAILED，整页空白）。
-                _webserver->sendHeader("Cache-Control", "no-cache");
+                _webserver->sendHeader("Cache-Control", "no-store");
                 _webserver->streamFile(file, contentType);
                 file.close();
                 return;
@@ -1015,15 +1035,34 @@ namespace WebUI {
         }
 #    ifdef ENABLE_SD_CARD
         if (!forceFallback) {
-            if (send_sd_file("/webui/index.html") || send_sd_file("/index.html")) {
+            // SD 回退是旧部署方式，卡上很可能是旧页；供页时
+            // 串口明确警告，并绕开 ETag 复验防浏览器吃旧缓存。
+            if (send_sd_file("/webui/index.html", true) ||
+                send_sd_file("/index.html", true)) {
+                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error,
+                               "Web page from SD fallback (SPIFFS page missing, run Upload Filesystem Image)");
                 return;
             }
         }
 #    endif
 
         //if no lets launch the default content
+        _webserver->sendHeader("Cache-Control", "no-store");
         _webserver->sendHeader("Content-Encoding", "gzip");
         _webserver->send_P(200, "text/html", PAGE_NOFILES, PAGE_NOFILES_SIZE);
+    }
+
+    // Captive portal 探针（手机连热点后系统自动发的连通性
+    // 检查）：只回一个小重定向，绝不能走 handle_root 把
+    // 72KB 整页发给探针——HTTP 服务单线程，探针周期性来
+    // 一次就堵住真人打开网页的请求，探针客户端中途断开
+    // 还会让 streamFile 等 ACK 超时。302 到热点首页即可
+    // 触发系统的 captive portal 提示。
+    void Web_Server::handle_captive_probe() {
+        String loc = "http://" + WiFi.softAPIP().toString() + "/";
+        _webserver->sendHeader("Location", loc);
+        _webserver->sendHeader("Cache-Control", "no-store");
+        _webserver->send(302, "text/html", "<a href=\"" + loc + "\">open</a>");
     }
 
     //Handle not registred path on SPIFFS neither SD ///////////////////////
@@ -4357,6 +4396,31 @@ namespace WebUI {
         }
         if (_webserver) {
             _webserver->handleClient();
+            // 空闲连接回收：Arduino WebServer 一次只服务一个
+            // 客户端，浏览器预连接/手机探针连上后不发请求时，
+            // 它要等满 HTTP_MAX_DATA_WAIT(5s) 才肯接下一个，
+            // 几个空闲连接排队就能让网页几十秒打不开。请求
+            // 真发来了 available()>0 且解析在 handleClient
+            // 内部阻塞完成，所以这里看到"连着但没数据"持续
+            // 超过 1 秒，只可能是预连接或响应后不关的连接，
+            // 直接断开让出服务。上传流式传输期间 handle()
+            // 不被调用，不会误杀。
+            static uint32_t idleSince    = 0;
+            static bool     idleTracking = false;
+            static int      idleFd       = -1;
+            WiFiClient      client       = _webserver->client();
+            if (client.connected() && client.available() == 0) {
+                if (!idleTracking || client.fd() != idleFd) {
+                    idleTracking = true;
+                    idleFd       = client.fd();
+                    idleSince    = millis();
+                } else if ((uint32_t)(millis() - idleSince) > 1000) {
+                    client.stop();
+                    idleTracking = false;
+                }
+            } else {
+                idleTracking = false;
+            }
         }
         if ((millis() - timeout) > 10000 && _socket_server) {
             String s = "PING:";
