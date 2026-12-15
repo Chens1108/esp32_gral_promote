@@ -655,9 +655,16 @@ namespace WebUI {
     // discover_font_libs_cached 据此决定不缓存（见下）。
     static bool font_discover_incomplete = false;
     static bool font_discover_expired(uint32_t deadline) {
-        // 发现扫描每条目都查这里，顺带泵 WS：慢卡扫满 4s 上限
-        // 期间状态通道不被堵断（ws_pump 自带 50ms 节流）。
+        // 发现扫描每条目都查这里，顺带泵 WS 并周期性让出
+        // CPU：慢卡扫满 4s 上限期间状态通道不被堵断、其它
+        // 任务不被饿死（均 50ms 节流）。
         Web_Server::ws_pump();
+        static uint32_t lastYield = 0;
+        if ((uint32_t)(millis() - lastYield) >= 50) {
+            lastYield = millis();
+            COMMANDS::wait(0);
+            vTaskDelay(1);
+        }
         return deadline != 0 && (int32_t)(millis() - deadline) >= 0;
     }
     // 扫一个库目录。调用方须已 claim SD。deadline=0 表示无
@@ -993,17 +1000,19 @@ namespace WebUI {
     // ---- 上电预扫描快照缓存 ----
     // 四个列表接口（/fontdata/status、/fonts/list、/sd/list 整
     // 棵目录树、/flash/list）的 JSON 快照：后台在 handle() 空闲时预
-    // 扫（开机约 1.5s 首扫、之后每 60s，见 prescan_tick），网页
-    // 打开直接回快照，不再每次现扫堵单线程 HTTP。TTL 60s；未挂
-    // 载结果只缓存 5s，插卡后尽快认；busy 结果不缓存；发现扫描
-    // 不完整（deadline 到期/截断）不缓存，免得半截库表被当真
-    // 60s；fonts 的 glyphsPending=true 时 handler 不回缓存（须
+    // 扫（开机约 1.5s 首扫、之后每 10 分钟，见 prescan_tick），
+    // 网页打开直接回快照，不再每次现扫堵单线程 HTTP。TTL
+    // 11 分钟（比预扫描间隔略长，免得网页请求撞上刚过期快照
+    // 触发 handler 现扫）；未挂载结果只缓存 5s，插卡后尽快
+    // 认；busy 结果不缓存；发现扫描不完整（deadline 到期/截
+    // 断）不缓存，免得半截库表被当真；fonts 的
+    // glyphsPending=true 时 handler 不回缓存（须
     // 重扫续数，否则网页轮询永远推进不了字数），后台则继续数
     // 到完为止。SD 递归扫全部子目录、每目录一份快照（上限
     // 96 目录/总扫 2048 条/深度 8，超限标 truncated），手动
     // 刷新（force）任意目录都整树重扫，进子目录直接回快照。
     // 只存 RAM 不落 NVS：列表落盘易陈旧（换卡/拔卡后还报旧目
-    // 录）且每分钟刷新写 NVS 磨损；字数已有 SPIFFS 持久缓存，
+    // 录）且定期刷新写 NVS 磨损；字数已有 SPIFFS 持久缓存，
     // 重启后预扫描靠它免重扫几 MB，列表本身现扫一轮即可。
     struct PrescanSnap {
         String   json;
@@ -1016,7 +1025,7 @@ namespace WebUI {
     static PrescanSnap snap_fontdata;
     static PrescanSnap snap_fonts;
     static PrescanSnap snap_flash;
-    static const uint32_t SNAP_TTL_MS        = 60000;
+    static const uint32_t SNAP_TTL_MS        = 660000;  // 11 分钟
     static const uint32_t SNAP_TTL_NOCARD_MS = 5000;
     static bool snap_fresh(const PrescanSnap& snap) {
         return snap.valid && snap.gen == sd_card_generation() &&
@@ -2633,7 +2642,7 @@ namespace WebUI {
         build.busy    = busy;
         build.mounted = mounted;
         // busy 不缓存；发现不完整（可能漏库漏片）也不缓存，
-        // 下次请求/预扫描重扫，不把半截库表当真 60s。
+        // 下次请求/预扫描重扫，不把半截库表当真。
         build.cacheable = !busy && (!claimed || !font_discover_incomplete);
         return build;
     }
@@ -2922,6 +2931,7 @@ namespace WebUI {
                 if ((scanned & 63) == 0) {
                     COMMANDS::wait(0);
                     Web_Server::ws_pump();
+                    vTaskDelay(1);  // 每 64 条让一次 CPU
                 }
             }
             dir.close();
@@ -3133,6 +3143,7 @@ namespace WebUI {
                 if ((totalScanned & 63) == 0) {
                     COMMANDS::wait(0);
                     Web_Server::ws_pump();  // 后台预扫描时不堵 WS
+                    vTaskDelay(1);          // 每 64 条让一次 CPU
                 }
             }
             dir.close();
@@ -3706,8 +3717,14 @@ namespace WebUI {
         }
         size_t carry = glyph_job.carryLen;
         memcpy(buf, glyph_job.carry, carry);
+        int chunks = 0;
         while (glyph_job.offset < fileSize) {
             Web_Server::ws_pump();
+            if (++chunks >= 16) {  // 每 256KB 让一次 CPU
+                chunks = 0;
+                COMMANDS::wait(0);
+                vTaskDelay(1);
+            }
             int v = f.read((uint8_t*)buf + carry, sizeof(web_io_buf) - carry);
             if (v <= 0) {
                 glyph_job.active = false;
@@ -5316,7 +5333,10 @@ namespace WebUI {
 
 #    ifdef ENABLE_SD_CARD
     // 后台预扫描调度（handle() 每轮调用）：开机约 1.5s 首扫、
-    // 之后每 60s 一轮，四阶段 fontdata -> fonts -> SD 根目录
+    // 之后每 10 分钟一轮（完整扫描本身在慢卡上要一分钟量级，
+    // 60s 一轮等于常驻占用网页任务；10 分钟足够保鲜，手动
+    // 刷新/增删文件仍即时失效重扫），四阶段 fontdata ->
+    // fonts -> SD 根目录
     // -> Flash（字体优先，数完字数进快照，打开网页就能选字体
     // 运行）。一次 tick 只跑一个阶段，阶段间回 handle() 正常
     // 循环服务 WS/HTTP，所以有 HTTP 客户端连着也不暂停——旧
@@ -5326,9 +5346,9 @@ namespace WebUI {
     // handleClient 先服务排队请求）。仅 SD 正在书写/上传
     // （BusyPrinting/BusyUploading）时暂停，不抢卡。阶段撞上
     // 挂载/解析（busy）不推进、500ms 后重试本阶段——开机首
-    // 扫常撞后台挂载，跳过整轮要等 60s 才有快照。fonts 字
+    // 扫常撞后台挂载，跳过整轮要等 10 分钟才有快照。fonts 字
     // 数未数完（glyphsPending）时本轮立即结束、只重跑 fonts
-    // 阶段续数（不等 SD 整树/Flash 阶段、不等 60s）直到数完
+    // 阶段续数（不等 SD 整树/Flash 阶段、不等 10 分钟）直到数完
     // 为止，整树/Flash 快照在数完后的下一整轮补。
     // 注：待接入的 HTTP 连接在 handleClient 接受前不可见，阶
     // 段粒度（发现上限 4s/字数 2.5s）即新请求的最长等待，与
@@ -5408,6 +5428,9 @@ namespace WebUI {
         // 下一轮 fontsOnly 只跑 fonts（见轮末 nextRoundMs）
         stage = (fontsOnly || roundFontsPending) ? 4 : stage + 1;
         if (stage < 4) {
+            // 阶段间歇 200ms：回 handle() 正常循环服务
+            // HTTP/WS 并让出 CPU，阶段不背靠背连跑
+            nextStageMs = millis() + 200;
             return;
         }
         roundActive = false;
@@ -5420,7 +5443,11 @@ namespace WebUI {
                        roundMounted ? 1 : 0, roundFontsPending ? 1 : 0);
         }
         fontsOnly   = roundFontsPending;
-        nextRoundMs = millis() + (roundFontsPending ? 100 : 60000);
+        // 字数未完 100ms 后快速续数；数完完整轮次隔
+        // 10 分钟；未挂载 60s 后重试认卡（只试挂载，便宜）
+        nextRoundMs = millis() + (roundFontsPending ? 100
+                                  : roundMounted    ? 600000
+                                                    : 60000);
     }
 #    endif
 
