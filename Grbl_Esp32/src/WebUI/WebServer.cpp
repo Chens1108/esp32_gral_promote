@@ -454,7 +454,7 @@ namespace WebUI {
     // 都只在网页任务串行执行，不会并发重入）。16KB 让 SD 读/
     // 写走多扇区连续传输、TCP 一次喂满发送窗口，VFS 调用次数
     // 降到 8KB 时的 1/2。（32KB 实测 BSS 溢出 7.6KB，16KB 是上限附近的安全值。）
-    static uint8_t web_io_buf[16384];
+    static uint8_t web_io_buf[8192];  // 8KB：16KB BSS 挤堆，SD 挂上后 largest 只剩 8-11KB abort
     // ---- 双核分工（老老鼠要求）----
     // core 1：Arduino loop（运动规划/协议）+ 网页/WS + 步进
     // 定时器 ISR；core 0：WiFi 协议栈 + 预扫描任务（优先级 1，
@@ -560,12 +560,8 @@ namespace WebUI {
     static size_t   scan_buf_size = 0;
     static bool scan_io_buf_init() {
         if (scan_buf_ptr) return true;
-        scan_buf_ptr = (uint8_t*)malloc(4096);
-        scan_buf_size = scan_buf_ptr ? 4096 : 0;
-        if (!scan_buf_ptr) {
-            scan_buf_ptr = (uint8_t*)malloc(4096);
-            scan_buf_size = scan_buf_ptr ? 4096 : 0;
-        }
+        scan_buf_ptr = (uint8_t*)malloc(2048);
+        scan_buf_size = scan_buf_ptr ? 2048 : 0;
         return scan_buf_ptr != nullptr;
     }
     static uint8_t* scan_io_buf() { return scan_buf_ptr; }
@@ -1455,7 +1451,7 @@ namespace WebUI {
     // 回缓存时注入标记（snap_cached_json_locked），实测能
     // 看出是快照及年龄；一律经 snap_fresh_copy 同锁拷贝。
     // SD 整树快照：每目录一份（path 无尾斜杠，根为 "/"）。
-    static const int SD_SNAP_DIR_MAX = 96;
+    static const int SD_SNAP_DIR_MAX = 32;  // 96 份 x3 数组常驻太占堆
     struct SdDirSnap {
         String      path;
         PrescanSnap snap;
@@ -3078,7 +3074,7 @@ namespace WebUI {
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String& json = out;  // 调用方 scratch，容量常驻复用
-        json.reserve(2048);
+        json.reserve(1024);
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
@@ -3258,7 +3254,7 @@ namespace WebUI {
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String& json = http_scratch;
-        json.reserve(2048);
+        json.reserve(1024);
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
@@ -3475,12 +3471,11 @@ namespace WebUI {
             return;
         }
         String&   json = build_scratch;
-        SnapBuild build;
-        {
-            MuxLock scanLock(scan_mux);
-            build = build_flash_json(json);
-            snap_store(snap_flash, json, build);
-        }
+        // 发送须在 scan 锁内：锁外发 build_scratch 时 core0
+        // 预扫描会同时改写同一 String，堆损坏 abort core1
+        MuxLock scanLock(scan_mux);
+        SnapBuild build = build_flash_json(json);
+        snap_store(snap_flash, json, build);
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
     }
@@ -3488,7 +3483,7 @@ namespace WebUI {
     static SnapBuild build_flash_json(String& out) {
         SnapBuild cap; snap_capture(cap, snap_epoch_flash);
         String& json = out;
-        json.reserve(2048);
+        json.reserve(1024);
         MuxLock spiffsLock(spiffs_mux);  // 与 core0 落缓存/首页发送串行
         json         = "{\"files\":[";
         bool   first = true;
@@ -3603,10 +3598,8 @@ namespace WebUI {
         }
         String&   json = build_scratch;
         bool      notDir = false;
-        {
-            MuxLock scanLock(scan_mux);
-            build_sd_tree(path, json, true, notDir);
-        }
+        MuxLock scanLock(scan_mux);  // 发送也在锁内，防 core0 改写 build_scratch
+        build_sd_tree(path, json, true, notDir);
         if (notDir) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             _webserver->send(404, "application/json", "{\"status\":\"not a directory\"}");
@@ -3642,7 +3635,7 @@ namespace WebUI {
             cachedUsed  = 0;
         }
         auto json_head = [&](String& json, const String& path) {
-            json.reserve(2048);
+            json.reserve(1024);
             json = "{\"mounted\":";
             json += mounted ? "true" : "false";
             json += ",\"busy\":";
@@ -4775,7 +4768,7 @@ namespace WebUI {
     // 最多 128 字。两核都按 128 预分配白占约 4KB 堆，SD
     // 挂载重试时正是这几 KB 让 esp_vfs_fat_sdmmc_mount
     // 回 ESP_ERR_NO_MEM（0x101）。
-    static const int extract_req_cap[2] = { 32, 128 };
+    static const int extract_req_cap[2] = { 16, 128 };
     static void extract_glyphs(const String& path, const String& body,
                                String& glyphsJson, bool& fallback,
                                bool& readError) {
@@ -4949,7 +4942,7 @@ namespace WebUI {
         }
         f.close();
     }
-    glyphsJson.reserve(4096);
+    glyphsJson.reserve(2048);
     glyphsJson = "{";
     for (int k = 0; k < reqCount; k++) {
         if (k) glyphsJson += ",";
@@ -5001,25 +4994,13 @@ namespace WebUI {
     // value 不再预热 512x16。挂载本身另有 SDCard.cpp 的
     // 预留块保底，这里只把常驻量压到约 24KB。
     static void heap_prealloc() {
-        build_scratch.reserve(1024);
-        http_scratch.reserve(1024);
-        snap_fontdata.json.reserve(512);
-        snap_fonts.json.reserve(1024);
-        snap_flash.json.reserve(512);
-        snap_sd_ensure();
-        font_preview_ensure_buf();
-        for (int c = 0; c < 2; c++) {
-            if (!extract_reqs_by_core[c]) {
-                extract_reqs_by_core[c] =
-                    new (std::nothrow) GlyphReq[extract_req_cap[c]];
-            }
-            // 只预热预览 6 字那几条 value，小容量即可，
-            // 大笔画值用时扩容、容量跨调用保留
-            if (extract_reqs_by_core[c]) {
-                for (int k = 0; k < 6; k++) {
-                    extract_reqs_by_core[c][k].value.reserve(256);
-                }
-            }
+        // 砍常驻（SD 挂上后 heap 50KB/largest 8-11KB abort）：
+        // 只预分配 core0 抽字表+扫描缓冲；scratch/快照/整树/
+        // 预览/core1 抽字表全部用时再分配（nothrow 降级），
+        // 开机堆留给 SD 挂载与网页首屏。
+        if (!extract_reqs_by_core[0]) {
+            extract_reqs_by_core[0] =
+                new (std::nothrow) GlyphReq[extract_req_cap[0]];
         }
         scan_io_buf_init();
     }
@@ -5159,7 +5140,7 @@ namespace WebUI {
         MuxLock  lock(preview_mux);
         uint32_t card = sd_card_id();
         static String json;  // core1 handler 串行，容量常驻
-        json.reserve(2048);  // 用时扩容，勿预占 8KB 挤 SD 挂载
+        json.reserve(1024);  // 用时扩容，勿预占 8KB 挤 SD 挂载
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
@@ -5304,7 +5285,7 @@ namespace WebUI {
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String& json = out;
-        json.reserve(4096);
+        json.reserve(2048);
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";
@@ -6827,7 +6808,7 @@ namespace WebUI {
             return;
         }
         heap_prealloc();  // 堆整时预分配常驻缓冲
-        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 12288,
+        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 8192,
                                     NULL, 1, NULL, 0) == pdPASS) {
             started = true;
             grbl_send(CLIENT_ALL,
@@ -6838,7 +6819,7 @@ namespace WebUI {
         }
     }
     void Web_Server::prescan_tick() {
-        static uint32_t nextRoundMs       = 1500;  // 开机后约 1.5s 首扫
+        static uint32_t nextRoundMs       = 5000;  // 开机 5s 后首扫，网页首屏优先错峰
         static uint32_t nextStageMs       = 0;     // busy 重试退避
         static uint32_t roundStartMs      = 0;
         static int      stage             = 0;     // 0..3，见下
@@ -6990,8 +6971,8 @@ namespace WebUI {
         // 整树阶段（stage0 快照小且先行），避免双核同时分配
         // 打碎堆。网页轮询 fonts/list 时 handler 自己续数，
         // 进度不丢；空闲后预扫描自动续跑。
-        if (stage >= 1 && last_http_ms &&
-            (uint32_t)(now - last_http_ms) < 2000) {
+        if (last_http_ms &&
+            (uint32_t)(now - last_http_ms) < 3000) {
             nextStageMs = now + 500;
             return;
         }
@@ -7000,6 +6981,16 @@ namespace WebUI {
             prescan_pause_clear();
             return;
         }
+        // 堆紧让行：largest <12KB 时阶段推迟 2s（最多 5 次），
+        // 等网页首屏分配释放后再扫，避免双核同时 malloc abort
+        static int lowHeapWaits = 0;
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 12288 &&
+            lowHeapWaits < 5) {
+            lowHeapWaits++;
+            nextStageMs = now + 2000;
+            return;
+        }
+        lowHeapWaits = 0;
         String&   json = build_scratch;
         SnapBuild build;
         bool      notDir = false;
@@ -7059,7 +7050,7 @@ namespace WebUI {
         if (stage < 4) {
             // 阶段间歇 200ms：回 handle() 正常循环服务
             // HTTP/WS 并让出 CPU，阶段不背靠背连跑
-            nextStageMs = millis() + 200;
+            nextStageMs = millis() + 800;  // 阶段间歇错峰
             return;
         }
         roundActive = false;
