@@ -880,8 +880,15 @@ static SDState sd_mount_ladder() {
     // 已过期就并发启动第二套阶梯，两边互相踩状态。
     sd_mount_fail_ms    = millis();  // 负缓存 1.5 秒
     sd_mount_fail_valid = true;
-    grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
-                   sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
+    // 热插拔探测会周期试挂载，无卡时失败日志限频 60 秒，
+    // 免得串口每几秒刷一条；真插卡挂载成功不受影响。
+    static uint32_t sd_mount_fail_log_ms = 0;
+    if (!sd_mount_fail_log_ms ||
+        (uint32_t)(millis() - sd_mount_fail_log_ms) >= 60000) {
+        sd_mount_fail_log_ms = millis();
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
+                       sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
+    }
     portENTER_CRITICAL(&sd_mux);
     sd_state = SDState::NotPresent;
     portEXIT_CRITICAL(&sd_mux);

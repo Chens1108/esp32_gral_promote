@@ -5031,6 +5031,7 @@
       const glyphBatchQueues = new Map(); // libPath -> {waiters,timer,flushing}
       let shardQueue = Promise.resolve(); // 分片串行加载队列（限并发=1）
       let fontStatusInfo = null;       // /fontdata/status 检测结果（含 libraries）
+      let fontHotplugChanged = false;  // 热插拔后库表变了，静默轮询据此刷新列表
       // 字体库 id：flash=内置；sd:<路径>=SD 库（/fontdata 或 /fonts/<名>）；
       // none=无次要。主要先查，缺字查次要。旧值 "sd" 迁移为 sd:/fontdata
       let fontPrimary = "flash", fontSecondary = "sd:/fontdata";
@@ -5592,13 +5593,10 @@
         // 插卡后尽快恢复，别把 busy+空库钉死）
         const ttl = fontStatusInfo && fontStatusInfo.mounted
           && !fontStatusInfo.busy ? Infinity : 3000;
-        // silent 定时复检（字体还没就绪时）绕过本地缓存读固件
-        // 快照：预扫描/插卡完成后下拉自动出现，不用手动刷新；
-        // 已就绪则吃缓存、不发请求
-        const notReady = !fontStatusInfo || !fontStatusInfo.mounted
-          || fontStatusInfo.busy
-          || !(fontStatusInfo.libraries || []).length;
-        if (fontStatusInfo && !force && !(silent && notReady)
+        // silent 定时复检绕过本地缓存读固件快照：插卡后下拉
+        // 自动出现、拔卡后 SD 库选项自动删除（只删选项，
+        // 不删卡上文件），不用手动刷新
+        if (fontStatusInfo && !force && !silent
             && Date.now() - fontStatusAt < ttl) {
           return Promise.resolve(fontStatusInfo);
         }
@@ -5639,6 +5637,7 @@
             const wasReady = !!(fontStatusInfo && fontStatusInfo.mounted
               && !fontStatusInfo.busy
               && (fontStatusInfo.libraries || []).length);
+            const prevInfo = fontStatusInfo;
             fontStatusInfo = info;
             fontStatusAt = Date.now();
             fontStatusFailAt = 0;
@@ -5649,6 +5648,37 @@
                 + (l.complete ? "" : "!")).join(",")].join("|");
             const logChanged = logKey !== fontStatusLogKey;
             fontStatusLogKey = logKey;
+            // 热插拔：库表/挂载状态变了标记静默轮询刷新字体
+            // 库列表；拔卡或换卡后已选 SD 库不在新表里时，
+            // 主要切回 Flash、次要切无，选项随下拉重建删除
+            // （只删选项，不删卡上文件）。首次检测 prevInfo
+            // 为空不切，保留保存的选择等插卡。
+            if (prevInfo && logChanged) {
+              fontHotplugChanged = true;
+              if (!info.busy) {
+                const ids = (info.libraries || []).map((l) => l.id);
+                let selChanged = false;
+                if (fontLibPath(fontPrimary)
+                    && !ids.includes(fontPrimary)) {
+                  fontPrimary = "flash"; selChanged = true;
+                }
+                if (fontLibPath(fontSecondary)
+                    && !ids.includes(fontSecondary)) {
+                  fontSecondary = "none"; selChanged = true;
+                }
+                if (selChanged) {
+                  try {
+                    localStorage.setItem("wm-font-src", JSON.stringify(
+                      { primary: fontPrimary, secondary: fontSecondary }));
+                  } catch (e) { /* 忽略 */ }
+                  clearFontCaches(true);
+                  log("warn", "SD 字体库已移除，主要字体切回 Flash");
+                  if (typeof refreshStrokes === "function") {
+                    refreshStrokes().catch(() => {});
+                  }
+                }
+              }
+            }
             if (!info.mounted) {
               if (logChanged) log(primaryIsSd ? "err" : "warn", "SD 未挂载"
                 + (info.error ? "：" + info.error : "")
@@ -9528,9 +9558,10 @@
         if (token !== fontLibsToken) return;
         if (silent) {
           const d = r.data || {};
-          if (r.ok && d.mounted !== false && !d.busy && !d.glyphsPending) {
+          if (r.ok && !d.busy && !d.glyphsPending) {
+            // 未挂载也更新：拔卡后列表清 SD 库，不留旧显示
             const changed = snapshotChanged(fontLibsCache, d);
-            fontLibsCache = d;
+            fontLibsCache = d.mounted === false ? null : d;
             if (changed) renderFontLibs(d, token);
           }
           return;
@@ -9672,6 +9703,7 @@
       // 书写/字数轮询）整轮跳过，不排队、不弹窗、不刷日志；
       // 复用现有 refresh 的 loading/token 守卫，手动操作在
       // 静默刷新途中进来会正常排队重放
+      let silentTick = 0;
       setInterval(() => {
         if (document.hidden) return;
         if (fileListLoading || fontLibsLoading || fontLibUploading
@@ -9680,14 +9712,22 @@
         if (Backend._streamActive
             || (Backend._lastState && Backend._lastState !== "Idle")) return;
         if (!fwHttpIdle()) return;
-        if (!fontStatusInfo || !fontStatusInfo.mounted
-            || fontStatusInfo.busy
-            || !(fontStatusInfo.libraries || []).length) {
-          checkFontLibrary(false, true).catch(() => {});
+        // 每 5 秒查字体状态（固件快照，便宜）：热插拔后
+        // 下拉/列表自动更新；文件列表等重数据仍 60 秒一轮
+        silentTick++;
+        checkFontLibrary(false, true).then(() => {
+          if (fontHotplugChanged) {
+            fontHotplugChanged = false;
+            fontLibsCache = null;
+            refreshFontLibs(false);
+            refreshFileList(false, true);
+          }
+        }).catch(() => {});
+        if (silentTick % 12 === 0) {
+          refreshFontLibs(false, false, true);
+          refreshFileList(false, true);
         }
-        refreshFontLibs(false, false, true);
-        refreshFileList(false, true);
-      }, 60000);
+      }, 5000);
       // 从所选文件里挑字体库文件：latin.json + medians/2~9.json。
       // 文件夹上传带 webkitRelativePath，多选文件只有文件名——
       // medians 分片靠父目录名或文件名 2~9.json 识别。

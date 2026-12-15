@@ -995,11 +995,73 @@ namespace WebUI {
         }
         return font_libs_cache_gen == sd_card_generation();
     }
+    // 热插拔增量对比：插卡后保留旧库清单，只重新发现目录
+    // 清单与旧清单对比（增/删/改），未变库不重抽预览、不
+    // 重数字数（预览按签名、字数按路径+大小+卡身份缓存，
+    // 天然只更新变化项）；同大小改内容无法靠清单发现。
+    static bool font_insert_compare = false;
+    static bool sd_insert_compare   = false;
     static int      discover_font_libs_cached(bool force = false) {
-        if (!force && font_libs_cache_current()) {
+        if (!force && !font_insert_compare &&
+            font_libs_cache_current()) {
             return font_libs_cache_count;
         }
+        // 对比基线：旧清单先拷出，发现结果写回同一缓冲
+        static FontLibInfo* oldLibs = nullptr;  // 堆分配，静态放 BSS 溢出
+        if (!oldLibs) {
+            oldLibs = new FontLibInfo[17];
+        }
+        int oldCount = 0;
+        if (oldLibs && font_insert_compare && font_libs_cache_valid) {
+            oldCount = font_libs_cache_count;
+            for (int i = 0; i < oldCount; i++) {
+                oldLibs[i] = font_libs_buf[i];
+            }
+        }
         font_libs_cache_count = discover_font_libs(font_libs_buf, 17);
+        if (font_insert_compare && !font_discover_incomplete) {
+            font_insert_compare = false;
+            int added = 0, removed = 0, changed = 0, same = 0;
+            for (int i = 0; i < font_libs_cache_count; i++) {
+                int at = -1;
+                for (int k = 0; k < oldCount; k++) {
+                    if (oldLibs[k].path == font_libs_buf[i].path) {
+                        at = k;
+                        break;
+                    }
+                }
+                if (at < 0) {
+                    added++;
+                    continue;
+                }
+                bool diff = false;
+                for (int idx = 0; idx < 9; idx++) {
+                    diff = diff ||
+                           oldLibs[at].scan.present[idx] !=
+                               font_libs_buf[i].scan.present[idx] ||
+                           oldLibs[at].scan.size[idx] !=
+                               font_libs_buf[i].scan.size[idx];
+                }
+                if (diff) {
+                    changed++;
+                } else {
+                    same++;
+                }
+            }
+            for (int k = 0; k < oldCount; k++) {
+                bool found = false;
+                for (int i = 0; i < font_libs_cache_count; i++) {
+                    found = found ||
+                            font_libs_buf[i].path == oldLibs[k].path;
+                }
+                if (!found) {
+                    removed++;
+                }
+            }
+            grbl_sendf(CLIENT_SERIAL,
+                       "[MSG:Font libs compare +%d -%d ~%d =%d]\r\n",
+                       added, removed, changed, same);
+        }
         font_libs_cache_ms    = millis();
         font_libs_cache_gen   = sd_card_generation();
         font_libs_cache_card  = sd_card_id();
@@ -2626,8 +2688,9 @@ namespace WebUI {
                               "{\"mounted\":true,\"busy\":true,\"libraries\":[]}");
             return;
         }
-        if (!force && live != SDState::NotPresent &&
-            snap_fresh_font(snap_fontdata)) {
+        // 未挂载快照（5 秒 TTL）也直接回：插卡由热插拔探测
+        // 发现并失效快照，网页 5 秒轮询不必每次都触发挂载阶梯
+        if (!force && snap_fresh_font(snap_fontdata)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
                               snap_cached_json(snap_fontdata));
@@ -3124,6 +3187,17 @@ namespace WebUI {
         }
         String path = dirPath.length() > 1 ? dirPath.substring(0, dirPath.length() - 1) : dirPath;
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        if (!force && get_sd_state(false) == SDState::NotPresent) {
+            // 拔卡直接回未挂载，不回旧目录快照、不触发挂载
+            // 阶梯（插卡由热插拔探测发现）；旧快照留作对比
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              "{\"mounted\":false,\"busy\":false,\"total\":0,"
+                              "\"used\":0,\"free\":0,\"path\":\"" +
+                                  json_escape(path) +
+                                  "\",\"files\":[],\"truncated\":false}");
+            return;
+        }
         // 非 force 先回整树快照里该目录那份（预扫描/上次刷新
         // 已递归扫过全部子目录）；force 或快照缺失/过期则整树
         // 重扫，子文件夹文件一并刷新。
@@ -3191,15 +3265,11 @@ namespace WebUI {
             out = json_head(wantPath) + "],\"truncated\":false}";
             build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh）
             if (!mounted && snap_sd_dirs) {
-                // 整树作废，只留根目录未挂载快照防反复试挂载
-                snap_sd_dir_count          = 1;
-                snap_sd_dirs[0].path       = "/";
-                snap_sd_dirs[0].snap.json  = json_head("/") + "],\"truncated\":false}";
-                snap_sd_dirs[0].snap.ms    = millis();
-                snap_sd_dirs[0].snap.gen   = sd_card_generation();
-                snap_sd_dirs[0].snap.mounted       = false;
-                snap_sd_dirs[0].snap.glyphsPending = false;
-                snap_sd_dirs[0].snap.valid         = true;
+                // 旧目录快照保留作插回对比基线，只标失效
+                // 不对外回；未挂载结果由 handler 直接回
+                for (int i = 0; i < snap_sd_dir_count; i++) {
+                    snap_sd_dirs[i].snap.valid = false;
+                }
             }
             return build;
         }
@@ -3230,8 +3300,23 @@ namespace WebUI {
         }
         enqueue(wantPath, wantPath == "/" ? 0 : wantDepth);
         enqueue("/", 0);
+        // 增量对比基线：旧目录快照先拷出（路径+JSON），
+        // 新扫结果逐目录对比，未变目录保留旧快照只刷新
+        // 时刻，变化/新增/删除目录才更新对应项。
+        static SdDirSnap* oldDirs = nullptr;
+        if (!oldDirs) {
+            oldDirs = new SdDirSnap[SD_SNAP_DIR_MAX];
+        }
+        int oldDirCount = 0;
+        if (oldDirs && snap_sd_dirs) {
+            oldDirCount = snap_sd_dir_count;
+            for (int i = 0; i < oldDirCount; i++) {
+                oldDirs[i] = snap_sd_dirs[i];
+            }
+        }
         snap_sd_dir_count = 0;
         int totalScanned  = 0;
+        int dirsChanged   = 0, dirsSame = 0;
         while (qHead < qTail) {
             String path  = queue[qHead];
             int    depth = depths[qHead];
@@ -3306,6 +3391,24 @@ namespace WebUI {
             json += truncated ? "true" : "false";
             json += "}";
             if (snap_sd_dirs && snap_sd_dir_count < SD_SNAP_DIR_MAX) {
+                // 与旧快照对比：JSON 里容量字段会变，只比
+                // files 段；未变保留旧 JSON 只刷新时刻/代次
+                String filesSeg = json.substring(json.indexOf("\"files\""));
+                bool   same     = false;
+                for (int i = 0; oldDirs && i < oldDirCount; i++) {
+                    if (oldDirs[i].path == path &&
+                        oldDirs[i].snap.json.substring(
+                            oldDirs[i].snap.json.indexOf("\"files\"")) ==
+                            filesSeg) {
+                        same = true;
+                        break;
+                    }
+                }
+                if (same) {
+                    dirsSame++;
+                } else {
+                    dirsChanged++;
+                }
                 SdDirSnap& slot      = snap_sd_dirs[snap_sd_dir_count++];
                 slot.path            = path;
                 slot.snap.json       = json;
@@ -3320,6 +3423,23 @@ namespace WebUI {
             }
         }
         set_sd_state(SDState::Idle);
+        if (sd_insert_compare) {
+            sd_insert_compare = false;
+            int dirsRemoved = 0;
+            for (int i = 0; oldDirs && i < oldDirCount; i++) {
+                bool found = false;
+                for (int k = 0; k < snap_sd_dir_count; k++) {
+                    found = found ||
+                            snap_sd_dirs[k].path == oldDirs[i].path;
+                }
+                if (!found) {
+                    dirsRemoved++;
+                }
+            }
+            grbl_sendf(CLIENT_SERIAL,
+                       "[MSG:SD dirs compare ~%d -%d =%d]\r\n",
+                       dirsChanged, dirsRemoved, dirsSame);
+        }
         build.cacheable = true;  // 快照已在 builder 内逐目录存好
         return build;
     }
@@ -4429,8 +4549,8 @@ namespace WebUI {
         // glyphsPending 的快照绝不回：网页靠轮询本接口续数，
         // 回缓存字数永远不推进。须续数（发现走常驻缓冲、只
         // 数未缓存分片）并更新快照。字体快照无 TTL，按卡认。
-        if (!force && live != SDState::NotPresent &&
-            snap_fresh_font(snap_fonts) && !snap_fonts.glyphsPending) {
+        if (!force && snap_fresh_font(snap_fonts) &&
+            !snap_fonts.glyphsPending) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
                               snap_cached_json(snap_fonts));
@@ -5870,10 +5990,82 @@ namespace WebUI {
         static bool     roundFontsIncomplete = false;
         static bool     roundMounted      = true;
         static uint32_t nextFontRescanMs  = 0;  // 单库待扫重试退避
+        // SD 热插拔（无 CD 引脚，靠周期探活/试挂载发现）：
+        // 已挂载每 2 秒直读扇区探活，拔卡后探活失败走卸载+
+        // 阶梯，阶梯失败即确认拔卡；未挂载每 5 秒试挂载，
+        // 插卡后挂上。插入（或换卡）同上电：字体发现/字数/
+        // 预览缓冲全部失效并立即全扫一轮；拔出：SD 字体库
+        // 快照/发现/预览全部清掉，网页轮询拿到未挂载结果后
+        // 删除 SD 库选项。书写/上传中不探（不抢卡），拔卡在
+        // 书写中由书写本身报错，结束后探活再确认。同一张卡
+        // 毛刺重挂（代次变、卡身份不变且中间没确认拔卡）不
+        // 重扫字体，沿用常驻缓冲。
+        static uint32_t nextHotplugMs = 3000;
+        static bool     hotplugSeen   = false;  // 首次观察只记基线（上电首扫覆盖）
+        static bool     hotplugMounted = false;
+        static uint32_t hotplugCard   = 0;
         if (!_setupdone || !_webserver) {
             return;
         }
         uint32_t now = millis();
+        if (!roundActive && (int32_t)(now - nextHotplugMs) >= 0) {
+            SDState live = get_sd_state(false);
+            if (live != SDState::BusyPrinting &&
+                live != SDState::BusyUploading &&
+                live != SDState::BusyParsing &&
+                live != SDState::BusyReading) {
+                SDState state   = get_sd_state(true);
+                bool    mounted = state == SDState::Idle;
+                uint32_t card   = mounted ? sd_card_id() : 0;
+                nextHotplugMs   = millis() + (mounted ? 2000 : 5000);
+                if (!hotplugSeen) {
+                    hotplugSeen    = true;
+                    hotplugMounted = mounted;
+                    hotplugCard    = card;
+                } else if (mounted && (!hotplugMounted ||
+                                       (card && hotplugCard &&
+                                        card != hotplugCard))) {
+                    // 插入/换卡：增量对比，不全量重扫。旧库
+                    // 清单/预览/字数缓存/SD 目录快照保留作基
+                    // 线，只重新发现清单对比增删改，未变项
+                    // 不重抽预览、不重数字数；变化项由签名/
+                    // 字数缓存未命中自动只更新那一项。
+                    font_insert_compare = true;
+                    sd_insert_compare   = true;
+                    font_boot_done      = false;
+                    font_rescan_count   = 0;
+                    snap_invalidate_fonts();
+                    fontsOnly   = false;
+                    nextRoundMs = millis();
+                    grbl_sendf(CLIENT_SERIAL,
+                               "[MSG:SD inserted, comparing fonts]\r\n");
+                    hotplugMounted = true;
+                    hotplugCard    = card;
+                } else if (!mounted && hotplugMounted &&
+                           state == SDState::NotPresent) {
+                    // 拔卡：只清对外快照（列表移除 SD 库，
+                    // 不删卡上文件）；旧清单/预览/目录快照
+                    // 保留作插回对比基线，不对外回旧数据
+                    font_boot_done    = false;
+                    font_rescan_count = 0;
+                    snap_invalidate_fonts();
+                    for (int i = 0; snap_sd_dirs &&
+                                    i < snap_sd_dir_count; i++) {
+                        snap_sd_dirs[i].snap.valid = false;
+                    }
+                    fontsOnly   = false;
+                    nextRoundMs = millis();  // 立刻跑一轮发布未挂载快照
+                    grbl_sendf(CLIENT_SERIAL,
+                               "[MSG:SD removed, font libs cleared]\r\n");
+                    hotplugMounted = false;
+                    hotplugCard    = 0;
+                } else if (mounted) {
+                    hotplugCard = card;  // 同卡毛刺重挂只更新身份记录
+                }
+            } else {
+                nextHotplugMs = now + 1000;  // 忙，稍后再探
+            }
+        }
         // 单库待扫优先于周期轮：上传/删库后尽快只扫那一个
         // 库更新缓冲，不等 10 分钟周期。字数未完 100ms 续数，
         // 忙/发现不完整退避重试，不空转占网页任务。
