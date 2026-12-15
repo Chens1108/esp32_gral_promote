@@ -5070,8 +5070,10 @@
         // 手动刷新检测（bytes 不变时仍可能命中旧缓存一天）
         const lib = ((fontStatusInfo && fontStatusInfo.libraries) || [])
           .find((l) => l.path === path);
+        const info = fontStatusInfo || {};
         return "/SD" + path.split("/").map(encodeURIComponent).join("/")
-          + "/" + rel + (lib && lib.bytes ? "?v=" + lib.bytes : "");
+          + "/" + rel + "?v=" + (info.gen || 0) + "-"
+          + (lib ? (lib.sig || lib.bytes || 0) : 0);
       };
       const latinCache = new Map();    // 库路径 -> latin 字形表
       const latinPending = new Map();  // 库路径 -> Promise
@@ -5634,17 +5636,24 @@
                 && fontStatusInfo.libraries.length) {
               info.libraries = fontStatusInfo.libraries;
             }
+            if (!info.mounted && !info.busy) info.libraries = [];
             const wasReady = !!(fontStatusInfo && fontStatusInfo.mounted
               && !fontStatusInfo.busy
               && (fontStatusInfo.libraries || []).length);
             const prevInfo = fontStatusInfo;
+            if (prevInfo && !info.busy
+                && ((prevInfo.card || 0) !== (info.card || 0)
+                    || (prevInfo.gen || 0) !== (info.gen || 0))) {
+              clearFontCaches(true);
+              fontHotplugChanged = true;
+            }
             fontStatusInfo = info;
             fontStatusAt = Date.now();
             fontStatusFailAt = 0;
             const primaryIsSd = !!fontLibPath(fontPrimary);
             // 结果没变不重复记日志（开始书写探测/刷新会反复检测）
-            const logKey = [info.mounted, info.busy,
-              (info.libraries || []).map((l) => l.id + ":" + (l.bytes || "")
+            const logKey = [info.mounted, info.busy, info.card || 0, info.gen || 0,
+              (info.libraries || []).map((l) => l.id + ":" + (l.sig || l.bytes || "")
                 + (l.complete ? "" : "!")).join(",")].join("|");
             const logChanged = logKey !== fontStatusLogKey;
             fontStatusLogKey = logKey;
@@ -9056,6 +9065,13 @@
         }
         const r = await Backend.listFiles(src, dir, force);
         if (token !== fileListToken || src !== fileSrc || dir !== fileDir) return;
+        if (src === "sd" && r.ok && (r.data || {}).mounted === false) {
+          for (const k of Array.from(fileListCache.keys())) {
+            if (k.startsWith("sd|")) fileListCache.delete(k);
+          }
+          renderFileList(src, dir, r, true);
+          return;
+        }
         if (silent) {
           // 失败/忙/未挂载保留旧缓存与显示，不日志不弹窗；
           // 成功且内容变了才更新缓存并重渲染（fromCache 免日志）
@@ -9298,6 +9314,12 @@
                 : await Backend.deleteFlashFile(path);
               if (d.ok) {
                 log("ok", "已删除 " + path);
+                if (src === "flash" && /^font\.bin(\.gz)?$/i.test(path)) {
+                  flashFontMap = null; flashFontPromise = null;
+                  flashFontFailAt = 0;
+                  if (typeof fontLibsCache !== "undefined") fontLibsCache = null;
+                  clearFontCaches(true);
+                }
                 refreshFileList(true);
               } else {
                 log("err", "删除 " + path + " 失败：" + d.reason);
@@ -10557,19 +10579,26 @@
       let fontPreviewBufSig = "";
       let fontPreviewBufAt = 0;
       let fontPreviewBufPromise = null;
+      let fontPreviewBufFailSig = "";
+      let fontPreviewBufFailAt = 0;
       function fontPreviewSig() {
-        return ((fontStatusInfo && fontStatusInfo.libraries) || [])
-          .map((l) => l.path + ":" + (l.bytes || 0)).join("|");
+        const info = fontStatusInfo || {};
+        return [fontCacheEpoch, info.card || 0, info.gen || 0]
+          .concat((info.libraries || [])
+            .map((l) => l.path + ":" + (l.sig || l.bytes || 0))).join("|");
       }
       async function loadFontPreviewBuf() {
         const sig = fontPreviewSig();
         if (fontPreviewBuf && sig === fontPreviewBufSig) {
           return fontPreviewBuf;
         }
-        if (fontPreviewBufPromise) return fontPreviewBufPromise;
-        if (sig === fontPreviewBufSig
-            && Date.now() - fontPreviewBufAt < 30000) {
-          return fontPreviewBuf;
+        if (fontPreviewBufPromise) {
+          const old = await fontPreviewBufPromise;
+          return fontPreviewSig() === sig ? old : loadFontPreviewBuf();
+        }
+        if (sig === fontPreviewBufFailSig
+            && Date.now() - fontPreviewBufFailAt < 30000) {
+          return fontPreviewBuf || {};
         }
         fontPreviewBufPromise = (async () => {
           try {
@@ -10577,6 +10606,11 @@
               { prio: 1 });
             if (!res.ok) throw new Error("HTTP " + res.status);
             const info = await res.json();
+            if (!info.mounted || info.busy) throw new Error("preview not ready");
+            const want = ((fontStatusInfo && fontStatusInfo.libraries) || [])
+              .map((l) => l.path);
+            const got = (info.libraries || []).map((l) => l.path);
+            if (want.some((x) => !got.includes(x))) throw new Error("preview incomplete");
             const buf = {};
             for (const lib of info.libraries || []) {
               buf[lib.path] = lib.glyphs || {};
@@ -10589,12 +10623,17 @@
                 }
               }
             }
-            fontPreviewBuf = buf;
+            if (fontPreviewSig() === sig) {
+              fontPreviewBuf = buf;
+              fontPreviewBufSig = sig;
+              fontPreviewBufAt = Date.now();
+            }
           } catch (e) {
-            fontPreviewBuf = fontPreviewBuf || {};
+            fontPreviewBuf = null;
+            fontPreviewBufSig = "";
+            fontPreviewBufFailSig = sig;
+            fontPreviewBufFailAt = Date.now();
           }
-          fontPreviewBufSig = sig;
-          fontPreviewBufAt = Date.now();
           fontPreviewBufPromise = null;
           return fontPreviewBuf;
         })();

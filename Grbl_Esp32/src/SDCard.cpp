@@ -308,8 +308,17 @@ volatile SDState sd_state = SDState::Idle;
 static char      sd_mount_error[96] = "";
 static esp_err_t sd_last_mount_err  = ESP_OK;  // 阶梯据此判断无卡早退
 
-const char* sd_last_mount_error() {
-    return sd_mount_error;
+static portMUX_TYPE sd_err_mux = portMUX_INITIALIZER_UNLOCKED;
+static void sd_publish_mount_error(const char* msg) {
+    portENTER_CRITICAL(&sd_err_mux);
+    strlcpy(sd_mount_error, msg ? msg : "", sizeof(sd_mount_error));
+    portEXIT_CRITICAL(&sd_err_mux);
+}
+void sd_last_mount_error_copy(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    portENTER_CRITICAL(&sd_err_mux);
+    strlcpy(out, sd_mount_error, cap);
+    portEXIT_CRITICAL(&sd_err_mux);
 }
 
 // ---- sdmmc 挂载层（FluidNC 同款路径）----
@@ -475,8 +484,9 @@ uint32_t SdMmcFS::mountedFreqKhz() {
 // 两遍比对内容，不一致就判该频率不可用、由调用方降频重试。
 // 空卡（根目录无条目）视为校验通过。
 static bool sd_verify_mounted(bool file_required) {
-    String   firstFile;
-    uint32_t firstSize = 0;
+    String   cand[3];
+    uint32_t candSize[3] = {0,0,0};
+    int candCount = 0;
     uint32_t prevCount = 0;
     uint32_t prevHash  = 0;
     for (int pass = 0; pass < 2; pass++) {
@@ -496,10 +506,10 @@ static bool sd_verify_mounted(bool file_required) {
                 for (const char* p = name; *p; p++) {
                     hash = hash * 33 + (uint8_t)*p;
                 }
-                if (pass == 0 && firstFile.length() == 0 && !entry.isDirectory() &&
-                    entry.size() > 0) {
-                    firstFile = name;  // VFSImpl 的 name() 是完整路径
-                    firstSize = entry.size();
+                if (pass == 0 && !entry.isDirectory() && entry.size() > 0) {
+                    int slot = candCount < 3 ? candCount++ : 2;
+                    cand[slot] = name;
+                    candSize[slot] = entry.size();
                 }
             }
             count++;
@@ -517,7 +527,7 @@ static bool sd_verify_mounted(bool file_required) {
             return false;
         }
     }
-    if (firstFile.length() == 0 || !file_required) {
+    if (candCount == 0 || !file_required) {
         // 根目录没有文件可读，或已是阶梯最后一档：目录两遍一致
         // 即通过。最后一档还因首文件读不通整卡报无卡的话，
         // 单个文件/FAT 局部损坏就会让整张卡永远"断开"。
@@ -528,10 +538,11 @@ static bool sd_verify_mounted(bool file_required) {
     // 常在多扇区连续传输才暴露，字体分片就是这种读法。
     // 单缓冲算哈希省 4KB BSS（网页 IO 缓冲扩容后 BSS 紧张）。
     static uint8_t buf[4096];
-    size_t         want = firstSize > 16384 ? 16384 : firstSize;
+    for (int c = 0; c < candCount; c++) {
+    size_t         want = candSize[c] > 16384 ? 16384 : candSize[c];
     uint32_t       prevFileHash = 0;
     for (int pass = 0; pass < 2; pass++) {
-        File f = SD.open(firstFile, FILE_READ);
+        File f = SD.open(cand[c], FILE_READ);
         if (!f || f.isDirectory()) {
             if (f) {
                 f.close();
@@ -558,6 +569,7 @@ static bool sd_verify_mounted(bool file_required) {
         } else if (hash != prevFileHash) {
             return false;
         }
+    }
     }
     return true;
 }
@@ -622,9 +634,11 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         sd_card           = NULL;
         sd_card_id_val    = 0;
         sd_last_mount_err = err;
-        snprintf(sd_mount_error, sizeof(sd_mount_error),
+        char errBuf[96];
+        snprintf(errBuf, sizeof(errBuf),
                  "sdmmc mount failed: %s (0x%x) at %lu kHz", esp_err_to_name(err),
                  (unsigned)err, (unsigned long)freq_khz);
+        sd_publish_mount_error(errBuf);
         sd_mounting = false;
         return false;
     }
@@ -637,8 +651,10 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         sd_card           = NULL;
         sd_card_id_val    = 0;
         sd_last_mount_err = ESP_ERR_INVALID_RESPONSE;  // 非超时：继续降频阶梯
-        snprintf(sd_mount_error, sizeof(sd_mount_error),
+        char errBuf[96];
+        snprintf(errBuf, sizeof(errBuf),
                  "SD read verify failed at %lu kHz", (unsigned long)freq_khz);
+        sd_publish_mount_error(errBuf);
         sd_mounting = false;
         return false;
     }
@@ -658,7 +674,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     sd_space_valid        = false;
     sd_mount_fail_valid   = false;
     sd_last_mount_err     = ESP_OK;
-    sd_mount_error[0]     = '\0';
+    sd_publish_mount_error("");
     portENTER_CRITICAL(&sd_mux);
     sd_mounting = false;  // 最后发布：此前 claim/探活都按忙处理
     portEXIT_CRITICAL(&sd_mux);
@@ -784,6 +800,22 @@ SdMmcFS SD;
 // 又不一定一次成功，表现为"经常断开"。直读扇区绕开缓存
 // 真碰卡，连试 3 次（间隔 50ms，覆盖卡刚写完的忙等待），
 // 3 次全失败才判丢失。调用方须已用 BusyParsing 占住状态。
+static bool sd_cid_matches() {
+    if (!sd_card) return false;
+    uint8_t raw[16] = {};
+    sdmmc_command_t cmd = {};
+    cmd.opcode = 10;
+    cmd.flags = SCF_CMD_ADTC | SCF_CMD_READ | SCF_RSP_R1;
+    cmd.data = raw;
+    cmd.datalen = sizeof(raw);
+    cmd.blklen = sizeof(raw);
+    cmd.timeout_ms = 1000;
+    if (sd_card->host.do_transaction(sd_card->host.slot, &cmd) != ESP_OK) return false;
+    uint32_t serial = ((uint32_t)raw[9] << 24) | ((uint32_t)raw[10] << 16) |
+                      ((uint32_t)raw[11] << 8) | raw[12];
+    return raw[0] == (uint8_t)sd_card->cid.mfg_id &&
+           serial == (uint32_t)sd_card->cid.serial;
+}
 static bool sd_probe_alive() {
     if (!sd_mounted || sd_card == NULL) {
         return false;
@@ -795,13 +827,13 @@ static bool sd_probe_alive() {
         if (root) {
             root.close();
         }
-        return alive;
+        return alive && sd_cid_matches();
     }
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt) {
             delay(50);
         }
-        if (sdmmc_read_sectors(sd_card, sector, 0, 1) == ESP_OK) {
+        if (sdmmc_read_sectors(sd_card, sector, 0, 1) == ESP_OK && sd_cid_matches()) {
             return true;
         }
     }
@@ -853,6 +885,7 @@ static SDState sd_mount_ladder() {
         }
     }
     const uint32_t backoffMs[6] = { 0, 100, 200, 300, 500, 500 };
+    int timeouts = 0;
     for (int attempt = 0; attempt < planCount; attempt++) {
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);
@@ -871,9 +904,8 @@ static SDState sd_mount_ladder() {
         // 频率无关：连续两次超时 = 卡无应答（未插/没电），再
         // 降频试也一样，只会让无卡检测多等几秒。读校验/CRC 类
         // 失败才与频率有关，继续走完阶梯。
-        if (attempt >= 1 && sd_last_mount_err == ESP_ERR_TIMEOUT) {
-            break;
-        }
+        timeouts = (sd_last_mount_err == ESP_ERR_TIMEOUT) ? timeouts + 1 : 0;
+        if (timeouts >= 2) break;
     }
     // 负缓存时间戳先写、状态最后发布：旧写法先发布
     // NotPresent 再写时间戳，中间另一任务进来看到负缓存
@@ -886,8 +918,10 @@ static SDState sd_mount_ladder() {
     if (!sd_mount_fail_log_ms ||
         (uint32_t)(millis() - sd_mount_fail_log_ms) >= 60000) {
         sd_mount_fail_log_ms = millis();
+        char errCopy[96];
+        sd_last_mount_error_copy(errCopy, sizeof(errCopy));
         grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
-                       sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
+                       errCopy, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
     }
     portENTER_CRITICAL(&sd_mux);
     sd_state = SDState::NotPresent;

@@ -89,7 +89,7 @@ uint32_t sd_card_generation();
 // 卡跨重启/重挂不变，换卡就变。持久化缓存（字数）按它区分
 // 卡，避免同路径同大小的另一张卡吃旧数。未挂载为 0。
 uint32_t sd_card_id();
-const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
+void sd_last_mount_error_copy(char* out, size_t cap);
 // 删文件/删目录后容量缓存失效（上传释放已自动失效，删除走
 // BusyParsing 不失效，3 秒内查剩余空间会低估、误报卡满）。
 void     sd_space_invalidate();
