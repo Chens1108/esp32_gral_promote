@@ -128,6 +128,8 @@ namespace WebUI {
         _socket_server = new WebSocketsServer(_port + 1);
         _socket_server->begin();
         _socket_server->onEvent(handle_Websocket_Event);
+        // 注：本版 WebSocketsServer 无 enableHeartbeat，
+        // 半开连接靠网页探活 + 长循环 ws_pump 维持。
 
         //Websocket output
         Serial2Socket.attachWS(_socket_server);
@@ -180,6 +182,7 @@ namespace WebUI {
         _webserver->on("/config/apply", HTTP_POST, handle_config_apply);
         // 写字机：字体库管理（上传到 SD / 列表 / 删除整库）
         _webserver->on("/fonts/list", HTTP_GET, handle_fonts_list);
+        _webserver->on("/fonts/glyphs", HTTP_POST, handle_fonts_glyphs);
         _webserver->on("/fonts/upload", HTTP_POST, handle_fonts_upload, handle_fonts_upload_file);
         _webserver->on("/fonts/delete", HTTP_POST, handle_fonts_delete);
         //_webserver->on("/SD", HTTP_ANY, handle_SDCARD);
@@ -1053,7 +1056,9 @@ namespace WebUI {
         if (!noEtag && _webserver->header("If-None-Match") == etag) {
             file.close();
             _webserver->sendHeader("ETag", etag);
-            _webserver->sendHeader("Cache-Control", "no-cache");
+            _webserver->sendHeader("Cache-Control",
+                (path.indexOf("/medians/") >= 0 || path.indexOf("latin.json") >= 0)
+                    ? "public, max-age=86400" : "no-cache");
             _webserver->send(304, getContentType(effectivePath), "");
             set_sd_state(SDState::Idle);
             return true;
@@ -1065,7 +1070,11 @@ namespace WebUI {
         if (gzipped) {
             _webserver->sendHeader("Content-Encoding", "gzip");
         }
-        _webserver->sendHeader("Cache-Control", noEtag ? "no-store" : "no-cache");
+        // 字体分片带版本参数（?v=库总字节）请求，浏览器可缓存
+        // 一天免重拉整片；换库大小变 URL 跟着变，不吃旧片。
+        _webserver->sendHeader("Cache-Control", noEtag ? "no-store"
+            : (path.indexOf("/medians/") >= 0 || path.indexOf("latin.json") >= 0)
+                ? "public, max-age=86400" : "no-cache");
         _webserver->send(200, getContentType(effectivePath), "");
         // 16KB 块（共用 web_io_buf）。按剩余大小读以区分 EOF
         // 与读错误；client.write 返回值必须查：旧代码不查，
@@ -1091,8 +1100,9 @@ namespace WebUI {
                 break;
             }
             sent += (size_t)v;
-            if (++chunks >= 8) {  // 每 128KB 让一次 CPU
+            if (++chunks >= 8) {  // 每 128KB 让一次 CPU 并泵 WS
                 chunks = 0;
+                ws_pump();
                 vTaskDelay(1);
             }
         }
@@ -1104,6 +1114,20 @@ namespace WebUI {
         return true;
     }
 #    endif
+
+    // 长 HTTP 处理（大分片发送/扫卡/抽字/数字数）都在网页
+    // 任务里同步跑，期间 handle() 不被调用、WS loop 不转：
+    // 状态查询 "?" 排队、回复发不出，堵过网页 30 秒探活
+    // 就被判半开主动断开重连——概率性断开的主因。长循环
+    // 里周期性泵一下 WS（50ms 节流，loop 本身很轻）。
+    void Web_Server::ws_pump() {
+        static uint32_t last = 0;
+        uint32_t        now  = millis();
+        if (_socket_server && _setupdone && (uint32_t)(now - last) >= 50) {
+            last = now;
+            _socket_server->loop();
+        }
+    }
 
     void Web_Server::handle_root() {
         String path        = "/index.html";
@@ -3239,11 +3263,15 @@ namespace WebUI {
 
     // valid_font_lib_name/font_lib_path 定义在文件前部字体库发现段。
     static bool valid_font_rel(const String& rel) {
-        if (rel == "latin.json") {
+        if (rel == "latin.json" || rel == "latin.json.gz") {
             return true;
         }
-        return rel.length() == 14 && rel.startsWith("medians/") && rel[8] >= '2' && rel[8] <= '9' &&
-               rel.substring(9) == ".json";
+        if (rel.length() == 14 && rel.startsWith("medians/") && rel[8] >= '2' && rel[8] <= '9' &&
+            rel.substring(9) == ".json") {
+            return true;
+        }
+        return rel.length() == 17 && rel.startsWith("medians/") && rel[8] >= '2' && rel[8] <= '9' &&
+               rel.substring(9) == ".json.gz";
     }
     // 流式数字数：medians 分片里每个字形是 "字":[[[..]]]，数 ":[[ 出现
     // 次数（值里只有数字/逗号/括号，不会误报）；latin 是 "字":{"o":..}，
@@ -3287,6 +3315,7 @@ namespace WebUI {
         size_t carry = glyph_job.carryLen;
         memcpy(buf, glyph_job.carry, carry);
         while (glyph_job.offset < fileSize) {
+            Web_Server::ws_pump();
             int v = f.read((uint8_t*)buf + carry, sizeof(web_io_buf) - carry);
             if (v <= 0) {
                 glyph_job.active = false;
@@ -3658,6 +3687,175 @@ namespace WebUI {
         web_send_reliable(_webserver, 200, "application/json", json);
     }
 
+    // POST /fonts/glyphs?path=/fontdata  body=要查的汉字串（UTF-8）
+    // 只抽需要的字形回传：旧路径整片 medians/6.json 有 1.14MB，
+    // SD 慢速读+WiFi 传+浏览器解析整片，只为用其中几个字。
+    // 固件流式扫分片找 "字":[[...]] 并截取数组，响应只有几 KB。
+    // 分片只有 .gz 时无法流式扫，回 fallback=true，网页改走
+    // 整片 gzip 传输（浏览器自动解压，仍比 plain 快几倍）。
+    void Web_Server::handle_fonts_glyphs() {
+        if (is_authenticated() == AuthenticationLevel::LEVEL_GUEST) {
+            _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
+            return;
+        }
+        String path = _webserver->arg("path");
+        String body = _webserver->hasArg("plain") ? _webserver->arg("plain") : "";
+        if (path.length() < 2 || path.length() > 128 || path[0] != '/' ||
+            path.endsWith("/") || has_bad_path_chars(path) || has_dot_segment(path) ||
+            body.length() == 0 || body.length() > 4096) {
+            _webserver->send(400, "application/json", "{\"status\":\"bad path or body\"}");
+            return;
+        }
+        struct GlyphReq {
+            String ch;
+            String pat;    // "\"字\":"
+            String value;  // 截取的 [[...]] 原文
+            int    shard = 0;
+            bool   found = false;
+        };
+        static GlyphReq reqs[256];
+        int             reqCount = 0;
+        // 解 UTF-8、按分片号 (cp>>12) 分组、去重
+        for (size_t i = 0; i < body.length() && reqCount < 256;) {
+            uint8_t  c  = (uint8_t)body[i];
+            uint32_t cp = 0;
+            size_t   len = 0;
+            if (c < 0x80) { cp = c; len = 1; }
+            else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+            else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+            else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+            else { i++; continue; }
+            if (i + len > body.length()) break;
+            bool ok = true;
+            for (size_t k = 1; k < len; k++) {
+                uint8_t cc = (uint8_t)body[i + k];
+                if ((cc & 0xC0) != 0x80) { ok = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            if (!ok) { i++; continue; }
+            String ch = body.substring(i, i + len);
+            i += len;
+            int shard = (int)(cp >> 12);
+            if (shard < 2 || shard > 9) continue;
+            bool dup = false;
+            for (int k = 0; k < reqCount; k++) {
+                if (reqs[k].ch == ch) { dup = true; break; }
+            }
+            if (dup) continue;
+            reqs[reqCount]       = GlyphReq();
+            reqs[reqCount].ch    = ch;
+            reqs[reqCount].pat   = "\"" + ch + "\":";
+            reqs[reqCount].shard = shard;
+            reqCount++;
+        }
+        bool claimed = false;
+        claim_sd_wait(SDState::BusyReading, claimed, 3000);
+        if (!claimed) {
+            _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
+            return;
+        }
+        bool fallback = false;
+        for (int shard = 2; shard <= 9; shard++) {
+            int pending = 0;
+            size_t maxPat = 0;
+            for (int k = 0; k < reqCount; k++) {
+                if (reqs[k].shard == shard && !reqs[k].found) {
+                    pending++;
+                    if (reqs[k].pat.length() > maxPat) maxPat = reqs[k].pat.length();
+                }
+            }
+            if (!pending) continue;
+            String filePath = path + "/medians/" + String(shard) + ".json";
+            File   f        = SD.open(filePath, FILE_READ);
+            if (!f || f.isDirectory() || f.size() == 0) {
+                if (f) f.close();
+                File gz = SD.open(filePath + ".gz", FILE_READ);
+                if (gz && !gz.isDirectory() && gz.size() > 0) fallback = true;
+                if (gz) gz.close();
+                continue;
+            }
+            String carry;
+            int    captureIdx = -1;
+            int    depth      = 0;
+            bool   started    = false;
+            while (pending > 0) {
+                ws_pump();
+                int v = f.read(web_io_buf, sizeof(web_io_buf) - 1);
+                if (v <= 0) break;
+                web_io_buf[v] = 0;
+                String data = carry + String((const char*)web_io_buf);
+                carry      = "";
+                size_t pos = 0;
+                while (pos < data.length() && pending > 0) {
+                    if (captureIdx >= 0) {
+                        size_t i = pos;
+                        for (; i < data.length(); i++) {
+                            char c = data[i];
+                            reqs[captureIdx].value += c;
+                            if (c == '[') { depth++; started = true; }
+                            else if (c == ']') depth--;
+                            if (started && depth == 0) { i++; break; }
+                            if (reqs[captureIdx].value.length() > 65536) break;
+                        }
+                        pos = i;
+                        if (started && depth == 0) {
+                            reqs[captureIdx].found = true;
+                            pending--;
+                            captureIdx = -1;
+                        } else if (reqs[captureIdx].value.length() > 65536) {
+                            reqs[captureIdx].value = "";
+                            captureIdx              = -1;
+                            pending--;  // 异常字形放弃，不死等
+                        }
+                        continue;
+                    }
+                    // 找最早命中的待查字
+                    int    hitIdx = -1;
+                    size_t hitPos = data.length();
+                    for (int k = 0; k < reqCount; k++) {
+                        if (reqs[k].shard != shard || reqs[k].found) continue;
+                        int at = data.indexOf(reqs[k].pat, (int)pos);
+                        if (at >= 0 && (size_t)at < hitPos) {
+                            hitPos = (size_t)at;
+                            hitIdx = k;
+                        }
+                    }
+                    if (hitIdx < 0) {
+                        // 保留尾部防模式跨块被切断
+                        size_t keep = maxPat > 0 ? maxPat - 1 : 0;
+                        if (data.length() - pos > keep) {
+                            carry = data.substring(data.length() - keep);
+                        } else {
+                            carry = data.substring(pos);
+                        }
+                        pos = data.length();
+                        break;
+                    }
+                    captureIdx              = hitIdx;
+                    reqs[captureIdx].value  = "";
+                    depth                   = 0;
+                    started                 = false;
+                    pos                     = hitPos + reqs[hitIdx].pat.length();
+                }
+            }
+            f.close();
+        }
+        String json;
+        json.reserve(4096);
+        json = "{\"fallback\":";
+        json += fallback ? "true" : "false";
+        json += ",\"glyphs\":{";
+        for (int k = 0; k < reqCount; k++) {
+            if (k) json += ",";
+            json += "\"" + json_escape(reqs[k].ch) + "\":";
+            json += reqs[k].found ? reqs[k].value : "null";
+        }
+        json += "}}";
+        set_sd_state(SDState::Idle);
+        _webserver->sendHeader("Cache-Control", "no-store");
+        web_send_reliable(_webserver, 200, "application/json", json);
+    }
+
     // 上传结果由 handle_fonts_upload 在 multipart 解析完后回 JSON；
     // 文件内容在 handle_fonts_upload_file 里随到随写，不整文件进 RAM。
     // 写字机修复（H4/M11/L4）：
@@ -3808,7 +4006,11 @@ namespace WebUI {
                         upload.buf[i] == '\r' || upload.buf[i] == '\t')) {
                     i++;
                 }
-                if (i >= upload.currentSize || upload.buf[i] != '{') {
+                bool gzTarget = target.endsWith(".gz");
+                bool headOk = gzTarget
+                    ? (upload.currentSize >= 2 && upload.buf[0] == 0x1f && upload.buf[1] == 0x8b)
+                    : (i < upload.currentSize && upload.buf[i] == '{');
+                if (!headOk) {
                     font_upload_error = "not a font json file";
                     return;
                 }
@@ -3847,6 +4049,11 @@ namespace WebUI {
                 } else {
                     String err;
                     if (sd_commit_tmp(tmpPath, target, err)) {
+                        // plain/gz 只留一份：发送优先 gz、批量抽字扫
+                        // plain，两份并存且内容不同会读到旧字形。
+                        SD.remove(target.endsWith(".gz")
+                            ? target.substring(0, target.length() - 3)
+                            : target + ".gz");
                         glyph_cache_invalidate(target);
                     } else {
                         font_upload_error = err;
@@ -4695,11 +4902,15 @@ namespace WebUI {
     void Web_Server::handle_Websocket_Event(uint8_t num, uint8_t type, uint8_t* payload, size_t length) {
         switch (type) {
             case WStype_DISCONNECTED:
-                //USE_SERIAL.printf("[%u] Disconnected!\n", num);
+                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                               "WS client %u disconnected", num);
                 break;
             case WStype_CONNECTED: {
                 IPAddress ip = _socket_server->remoteIP(num);
                 //USE_SERIAL.printf("[%u] Connected from %d.%d.%d.%d url: %s\n", num, ip[0], ip[1], ip[2], ip[3], payload);
+                grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
+                               "WS client %u connected from %s", num,
+                               ip.toString().c_str());
                 String s = "CURRENT_ID:" + String(num);
                 // send message to client
                 _id_connection = num;

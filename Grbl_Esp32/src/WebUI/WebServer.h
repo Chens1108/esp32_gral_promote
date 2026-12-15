@@ -50,6 +50,7 @@ namespace WebUI {
         void handle();
 
         static long     get_client_ID();
+        static void     ws_pump();  // 长 HTTP 处理中周期性泵 WS，防状态通道被堵断
         static uint16_t port() { return _port; }
 
         ~Web_Server();
@@ -110,6 +111,7 @@ namespace WebUI {
         static bool deleteRecursive(String path);
         // 写字机：字体库管理（列表含字数 / 上传 / 删除）
         static void handle_fonts_list();
+        static void handle_fonts_glyphs();
         static void handle_fonts_upload();
         static void handle_fonts_upload_file();
         static void handle_fonts_delete();

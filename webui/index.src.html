@@ -2192,10 +2192,11 @@
                 this._wsLastMsgAt = Date.now();
                 return;
               }
-              // 半开连接（WiFi 掉线但 TCP 未断）：30 秒无任何
+              // 半开连接（WiFi 掉线但 TCP 未断）：60 秒无任何
               // 消息就主动关掉走重连，别一直显示旧状态（阈值放
-              // 宽，避免大文件上传占住固件 Web 任务时误判断线）
-              if (Date.now() - this._wsLastMsgAt > 30000) {
+              // 宽，避免大文件上传/扫卡占住固件 Web 任务时误判
+              // 断线；固件长循环已泵 WS，正常不会堵这么久）
+              if (Date.now() - this._wsLastMsgAt > 60000) {
                 try { ws.close(); } catch (e) { /* 忽略 */ }
                 return;
               }
@@ -5018,8 +5019,15 @@
       // 库路径 -> fetch URL（字体名段编码，固件 urlDecode 还原）
       // 统一走 /SD 前缀：固件只映射 /fontdata、/fonts、/webui、/SD，
       // 根目录库 /<名>/latin.json 直拼会落到 SPIFFS 404
-      const fontLibUrl = (path, rel) => "/SD"
-        + path.split("/").map(encodeURIComponent).join("/") + "/" + rel;
+      const fontLibUrl = (path, rel) => {
+        // ?v=库总字节：固件给分片发一天浏览器缓存，换库后
+        // 大小变 URL 跟着变，不会吃旧分片；同大小换内容靠
+        // 手动刷新检测（bytes 不变时仍可能命中旧缓存一天）
+        const lib = ((fontStatusInfo && fontStatusInfo.libraries) || [])
+          .find((l) => l.path === path);
+        return "/SD" + path.split("/").map(encodeURIComponent).join("/")
+          + "/" + rel + (lib && lib.bytes ? "?v=" + lib.bytes : "");
+      };
       const latinCache = new Map();    // 库路径 -> latin 字形表
       const latinPending = new Map();  // 库路径 -> Promise
       const fontFailAt = new Map();    // 请求键 -> 失败时刻（负缓存）
@@ -5788,6 +5796,53 @@
         return task;
       }
 
+
+      // SD 批量抽字：只传需要的字形。旧路径整片 medians/6.json
+      // 1.14MB 全下载解析只用几个字；固件 /fonts/glyphs 流式
+      // 扫分片截取所查字，响应几 KB。同库请求攒 25ms 合并一发。
+      const glyphBatchQueues = new Map(); // libPath -> {waiters:Map,timer}
+      function loadGlyphBatch(libPath, ch) {
+        return new Promise((resolve, reject) => {
+          let q = glyphBatchQueues.get(libPath);
+          if (!q) {
+            q = { waiters: new Map(), timer: null };
+            glyphBatchQueues.set(libPath, q);
+          }
+          if (!q.waiters.has(ch)) q.waiters.set(ch, []);
+          q.waiters.get(ch).push({ resolve, reject });
+          const flush = async () => {
+            glyphBatchQueues.delete(libPath);
+            const chars = [...q.waiters.keys()];
+            try {
+              const res = await fetchWithTimeout(
+                "/fonts/glyphs?path=" + encodeURIComponent(libPath),
+                120000, { method: "POST",
+                  headers: { "Content-Type": "text/plain;charset=utf-8" },
+                  body: chars.join("") });
+              if (!res.ok) throw new Error("glyphs HTTP " + res.status);
+              const data = await res.json();
+              if (!data || data.fallback || !data.glyphs) {
+                throw new Error("glyphs fallback");
+              }
+              for (const [c, ws] of q.waiters) {
+                const v = data.glyphs[c];
+                for (const w of ws) w.resolve(Array.isArray(v) ? v : null);
+              }
+            } catch (err) {
+              for (const ws of q.waiters.values()) {
+                for (const w of ws) w.reject(err);
+              }
+            }
+          };
+          if (q.waiters.size >= 128) {
+            clearTimeout(q.timer);
+            flush();
+          } else if (!q.timer) {
+            q.timer = setTimeout(flush, 25);
+          }
+        });
+      }
+
       // 单个字体源查字：返回 medians / null（该源无此字）/ false（源加载失败）
       async function lookupInSource(src, ch, isLatin, code, opts) {
         if (src === "flash") {
@@ -5815,8 +5870,23 @@
           }
           const shardName = (code >> 12).toString(16);
           if (!/^[2-9]$/.test(shardName)) return null;
-          const data = noFetch ? shardCache.get(libPath + "|" + shardName)
-            : await loadShard(libPath, shardName);
+          if (noFetch) {
+            const data = shardCache.get(libPath + "|" + shardName);
+            if (!data) return false;
+            return Array.isArray(data[ch]) ? data[ch] : null;
+          }
+          // SD·fontdata 与 Flash 内置是同一套字形：Flash 先查，
+          // 命中就不碰 SD（整片/抽字都免了），缺字才走 SD
+          if (libPath === "/fontdata" || libPath.endsWith("/fontdata")) {
+            const map = await loadFlashFont();
+            if (map && map.has(ch)) return map.get(ch);
+          }
+          // 批量抽字优先；旧固件无接口/分片只有 .gz 时回退整片
+          // （.gz 整片走 gzip 传输+浏览器缓存，仍快于 plain）
+          try {
+            return await loadGlyphBatch(libPath, ch);
+          } catch (e) { /* 回退整片 */ }
+          const data = await loadShard(libPath, shardName);
           if (!data) return false;
           return Array.isArray(data[ch]) ? data[ch] : null;
         }
@@ -9265,14 +9335,21 @@
           const parts = rel.split("/");
           const base = parts[parts.length - 1];
           let target = null;
-          if (base === "latin.json") target = "latin.json";
-          else if (/^[2-9]\.json$/.test(base)
+          if (base === "latin.json" || base === "latin.json.gz") target = base;
+          else if (/^[2-9]\.json(\.gz)?$/.test(base)
               && (parts.length < 2 || parts[parts.length - 2] === "medians")) {
             target = "medians/" + base;
           }
-          if (/\.json\.gz$/i.test(base)) pickFontGz++;
-          if (target && picked.has(target)) pickFontDup++;
-          else if (target) picked.set(target, f);
+          if (target) {
+            // plain/gz 同片只取一份，优先 gz（传输快几倍）
+            const plain = target.replace(/\.gz$/, "");
+            const gz = plain + ".gz";
+            if (picked.has(target)) pickFontDup++;
+            else if (target.endsWith(".gz") && picked.has(plain)) {
+              picked.delete(plain); picked.set(target, f); pickFontDup++;
+            } else if (!target.endsWith(".gz") && picked.has(gz)) pickFontDup++;
+            else picked.set(target, f);
+          }
         }
         return picked;
       }
@@ -9296,7 +9373,6 @@
           return;
         }
         const picked = pickFontFiles(fileList);
-        if (pickFontGz) log("warn", "忽略 " + pickFontGz + " 个 .json.gz，上传只认 .json");
         if (pickFontDup) log("warn", "有 " + pickFontDup + " 个重名分片，只取第一个");
         if (!picked.size) {
           log("err", "没找到字体文件，选字体库文件夹或 9 个 json");
@@ -9311,7 +9387,7 @@
         }
         const missing = ["latin.json", ..."23456789".split("")
           .map((n) => "medians/" + n + ".json")]
-          .filter((rel) => !picked.has(rel));
+          .filter((rel) => !picked.has(rel) && !picked.has(rel + ".gz"));
         if (missing.length && !await confirmInPage("缺 " + missing.join("、")
             + "，库将不完整。仍上传已选的 " + picked.size + " 个文件？",
           "仍上传")) return;
