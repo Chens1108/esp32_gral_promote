@@ -527,6 +527,15 @@ namespace WebUI {
     // 暂停分配/读卡，避免双核同时 malloc 打碎堆、库内裸 new
     // 在 largest 只剩几 KB 时 abort。http_active 由 handle()
     // 置位；last_http_ms 供预扫描阶段级让行（见 prescan_tick）。
+    static size_t heap_largest() {
+        return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    }
+    // 真释放 String 容量（赋值 "" 只清长度、缓冲常驻）。
+    // 只用于可重建的副本/临时表，功能缓存不走这里。
+    static void string_release(String& s) {
+        s.~String();
+        new (&s) String();
+    }
     static volatile bool     http_active  = false;
     static volatile uint32_t last_http_ms = 0;
     static void scan_wait_http() {
@@ -555,6 +564,11 @@ namespace WebUI {
                (sys.state == State::Cycle || sys.state == State::Hold ||
                 sys.state == State::Jog || sys.state == State::Homing);
     }
+    // handler 正在等 scan 锁的个数：预扫描 tick 见到就让行，
+    // 不与 core1 抢锁。旧写法 tick 每 50ms 无条件抢 scan 锁，
+    // defer 时拿了又放、下一 tick 再抢，FreeRTOS mutex 不保证
+    // 公平，handler 能被 core0 反复插队饿死到网页超时。
+    static volatile int scan_handler_waiting = 0;
     struct MuxLock {
         SemaphoreHandle_t m = nullptr;
         bool locked = false;
@@ -569,8 +583,11 @@ namespace WebUI {
         MuxLock(SemaphoreHandle_t& mux, uint32_t timeout_ms) {
             scan_locks_init();
             m = mux;
+            bool track = m && m == scan_mux;
+            if (track) scan_handler_waiting++;
             locked = m && xSemaphoreTakeRecursive(
                               m, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+            if (track) scan_handler_waiting--;
         }
         void unlock() {
             if (locked) {
@@ -1278,12 +1295,12 @@ namespace WebUI {
             return font_libs_cache_count;
         }
         // 对比基线：旧清单先拷出，发现结果写回同一缓冲
-        static FontLibInfo* oldLibs = nullptr;  // 堆分配，静态放 BSS 溢出
-        if (!oldLibs) {
+        FontLibInfo* oldLibs = nullptr;  // 只为增量对比临时拷，完事释放
+        if (font_insert_compare && font_libs_cache_valid) {
             oldLibs = new (std::nothrow) FontLibInfo[17];
         }
         int oldCount = 0;
-        if (oldLibs && font_insert_compare && font_libs_cache_valid) {
+        if (oldLibs) {
             oldCount = font_libs_cache_count;
             for (int i = 0; i < oldCount; i++) {
                 oldLibs[i] = font_libs_buf[i];
@@ -1333,6 +1350,7 @@ namespace WebUI {
                        "[MSG:Font libs compare +%d -%d ~%d =%d]\r\n",
                        added, removed, changed, same);
         }
+        delete[] oldLibs;  // 对比副本不常驻：17 库 String 容量留着打碎堆
         font_libs_cache_ms    = millis();
         font_libs_cache_gen   = sd_card_generation();
         font_libs_cache_card  = sd_card_id();
@@ -3092,7 +3110,7 @@ namespace WebUI {
                 return;
             }
         }
-        MuxLock scanLock(scan_mux, 4000);  // 须现扫才等扫描锁，超时回旧快照
+        MuxLock scanLock(scan_mux, force ? 4000 : 500);  // 非 force 不堵 HTTP，回旧快照
         if (!scanLock.locked) {
             if (!snap_stale_copy(snap_fontdata, cachedSnap)) {
                 cachedSnap = "{\"mounted\":true,\"busy\":true,\"libraries\":[]}";
@@ -3544,7 +3562,7 @@ namespace WebUI {
         String&   json = build_scratch;
         // 发送须在 scan 锁内：锁外发 build_scratch 时 core0
         // 预扫描会同时改写同一 String，堆损坏 abort core1
-        MuxLock scanLock(scan_mux, 4000);
+        MuxLock scanLock(scan_mux, force ? 4000 : 500);
         if (!scanLock.locked) {
             String& stale = http_scratch;
             if (!snap_stale_copy(snap_flash, stale)) stale = "{\"files\":[]}";
@@ -3676,7 +3694,7 @@ namespace WebUI {
         }
         String&   json = build_scratch;
         bool      notDir = false;
-        MuxLock scanLock(scan_mux, 4000);  // 发送也在锁内，防 core0 改写 build_scratch
+        MuxLock scanLock(scan_mux, force ? 4000 : 500);  // 发送也在锁内，防 core0 改写 build_scratch
         if (!scanLock.locked) {
             // 预扫描/重挂占锁超 4s：回该目录旧快照（当前卡），
             // 没有就回 busy，绝不堵到网页 30s aborted
@@ -3790,25 +3808,13 @@ namespace WebUI {
         }
         enqueue(wantPath, wantPath == "/" ? 0 : wantDepth);
         enqueue("/", 0);
-        // 增量对比基线：旧目录快照先拷出（路径+JSON），
-        // 新扫结果逐目录对比，未变目录保留旧快照只刷新
-        // 时刻，变化/新增/删除目录才更新对应项。
-        static SdDirSnap* oldDirs = nullptr;
-        if (!oldDirs) {
-            oldDirs = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
-        }
-        int oldDirCount = 0;
+        // 增量对比直接查当前快照（snap 锁内短暂比对），不再
+        // 整份拷出 oldDirs：三份整树 JSON（当前+旧拷贝+stage）
+        // 常驻是 largest 只剩 3KB 的主因之一。
         uint32_t sdEpoch = snap_epoch_sd;
         static SdDirSnap* stageDirs = nullptr;
         if (!stageDirs) stageDirs = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
         int stageCount = 0;
-        {
-            MuxLock snapLock(snap_mux);
-            if (oldDirs && snap_sd_dirs) {
-                oldDirCount = snap_sd_dir_count;
-                for (int i = 0; i < oldDirCount; i++) oldDirs[i] = snap_sd_dirs[i];
-            }
-        }
         int totalScanned  = 0;
         const uint32_t treeDeadline = millis() + 8000;  // 慢卡整树上限，超限截断下轮补
         int dirsChanged   = 0, dirsSame = 0;
@@ -3907,17 +3913,17 @@ namespace WebUI {
                 // files 段；未变保留旧 JSON 只刷新时刻/代次
                 int filesAt = json.indexOf("\"files\"");
                 bool same = false;
-                for (int i = 0; oldDirs && i < oldDirCount; i++) {
-                    if (oldDirs[i].path != path) continue;
-                    int oldAt = oldDirs[i].snap.json.indexOf("\"files\"");
-                    if (filesAt >= 0 && oldAt >= 0 &&
-                        json.length() - filesAt ==
-                            oldDirs[i].snap.json.length() - oldAt &&
-                        memcmp(json.c_str() + filesAt,
-                               oldDirs[i].snap.json.c_str() + oldAt,
-                               json.length() - filesAt) == 0) {
-                        same = true;
-                        break;
+                {
+                    MuxLock snapLock(snap_mux);
+                    SdDirSnap* old = snap_sd_find(path);
+                    if (old) {
+                        int oldAt = old->snap.json.indexOf("\"files\"");
+                        same = filesAt >= 0 && oldAt >= 0 &&
+                            json.length() - filesAt ==
+                                old->snap.json.length() - oldAt &&
+                            memcmp(json.c_str() + filesAt,
+                                   old->snap.json.c_str() + oldAt,
+                                   json.length() - filesAt) == 0;
                     }
                 }
                 if (same) {
@@ -3941,6 +3947,7 @@ namespace WebUI {
                 out = json;
             }
         }
+        int dirsRemoved = 0;
         {
             MuxLock snapLock(snap_mux);
             // 整树截断/根目录失败/一份快照都没扫出来时不
@@ -3950,6 +3957,13 @@ namespace WebUI {
             // 本次 out 照常回给 handler，只是不进快照。
             if (stageDirs && sdEpoch == snap_epoch_sd &&
                 !treeTruncated && !rootFailed && stageCount > 0) {
+                for (int i = 0; snap_sd_dirs && i < snap_sd_dir_count; i++) {
+                    bool found = false;
+                    for (int k = 0; k < stageCount; k++) {
+                        found = found || stageDirs[k].path == snap_sd_dirs[i].path;
+                    }
+                    if (!found) dirsRemoved++;
+                }
                 SdDirSnap* tmp = snap_sd_dirs;
                 snap_sd_dirs = stageDirs;
                 stageDirs = tmp;
@@ -3959,18 +3973,6 @@ namespace WebUI {
         sd_release_claim(SDState::BusyParsing);
         if (sd_insert_compare) {
             sd_insert_compare = false;
-            int dirsRemoved = 0;
-            MuxLock snapLock(snap_mux);
-            for (int i = 0; oldDirs && i < oldDirCount; i++) {
-                bool found = false;
-                for (int k = 0; k < snap_sd_dir_count; k++) {
-                    found = found ||
-                            snap_sd_dirs[k].path == oldDirs[i].path;
-                }
-                if (!found) {
-                    dirsRemoved++;
-                }
-            }
             grbl_sendf(CLIENT_SERIAL,
                        "[MSG:SD dirs compare ~%d -%d =%d]\r\n",
                        dirsChanged, dirsRemoved, dirsSame);
@@ -3978,13 +3980,16 @@ namespace WebUI {
         // 截断/根失败未进快照时 cacheable=false，预扫描
         // 据此知道本轮 SD 阶段没建好（不误报完成）
         build.cacheable = !treeTruncated && !rootFailed && stageCount > 0;
-        // old/stage 副本的 JSON 字符串不常驻：三份整树快照
-        // 同时留着是 heap 只剩 55KB 的构成之一，扫完释放，
-        // 下轮重新拷（数组本身保留免反复分配）
-        // 只标失效不清 String：容量常驻复用，避免每轮整树
-        // 快照分配-释放打碎堆（保留的正是预分配块）
-        if (oldDirs) for (int i = 0; i < oldDirCount; i++) oldDirs[i].snap.valid = false;
-        if (stageDirs) for (int i = 0; i < SD_SNAP_DIR_MAX; i++) stageDirs[i].snap.valid = false;
+        // stageDirs 此时是备用数组（换入成功时装旧快照、未换
+        // 入时装本次结果），整份 JSON 容量真释放，只留当前
+        // 快照一份；下轮整树扫描再分配（10 分钟一轮，可接受）。
+        if (stageDirs) {
+            for (int i = 0; i < SD_SNAP_DIR_MAX; i++) {
+                string_release(stageDirs[i].path);
+                string_release(stageDirs[i].snap.json);
+                stageDirs[i].snap.valid = false;
+            }
+        }
         return build;
     }
 
@@ -5081,7 +5086,12 @@ namespace WebUI {
         glyphsJson += reqs[k].found ? reqs[k].value : "null";
     }
     glyphsJson += "}";
-    // reqs 常驻不释放，value 容量留给下次抽字复用
+    // reqs 平时常驻复用；堆碎片严重时释放整表（core1 128 条
+    // value 容量可达数十 KB），下次抽字重新分配，优先保网页。
+    if (heap_largest() < 12288) {
+        delete[] extract_reqs_by_core[core];
+        extract_reqs_by_core[core] = nullptr;
+    }
 }
 
     // ---- 字体样式预览字笔画缓冲区 ----
@@ -5326,7 +5336,7 @@ namespace WebUI {
                 return;
             }
         }
-        MuxLock scanLock(scan_mux, 4000);
+        MuxLock scanLock(scan_mux, 500);
         if (!scanLock.locked) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
@@ -5370,7 +5380,7 @@ namespace WebUI {
                 return;
             }
         }
-        MuxLock scanLock(scan_mux, 4000);
+        MuxLock scanLock(scan_mux, force ? 4000 : 500);
         if (!scanLock.locked) {
             String& stale = http_scratch;
             if (!snap_stale_copy(snap_fonts, stale)) {
@@ -5459,7 +5469,11 @@ namespace WebUI {
             // 预览字笔画缓冲：上电字体阶段先抽好 6 个预览字，
             // 网页打开直接渲染；已缓存的库签名命中跳过，
             // 上传/删库只重抽签名变的那个库。
-            ensure_font_preview(libs, libCount, force);
+            // largest <8KB 时不抽预览：抽字要分配 value/JSON，
+            // 碎片堆上只会读错重试并堵 scan 锁；预览下轮补。
+            if (force || heap_largest() >= 8192) {
+                ensure_font_preview(libs, libCount, force);
+            }
             glyph_job_load_persist();  // 重启后先续上次未数完的大分片
             // job 路径失效自愈：正在数的文件被删/改名、库不再
             // 被发现、换卡、大小变了或已有缓存时，旧 job 永远
@@ -5501,7 +5515,11 @@ namespace WebUI {
             // 数；没在数的挑最小的未缓存分片先数，小库/小片
             // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
             // 后面显示 0），数完一片预算还有余就接着数下一片。
-            uint32_t countDeadline = millis() + countBudgetMs;
+            uint32_t effBudget = countBudgetMs;
+            if (!force && heap_largest() < 12288 && effBudget > 500) {
+                effBudget = 500;  // 低堆短切片，尽快放 scan 锁给网页
+            }
+            uint32_t countDeadline = millis() + effBudget;
             // 本轮读错的分片：跳过推进到下一片，不饿死调度。
             // 旧写法读错就 break，下一轮又挑同一片（最小的
             // 未缓存片）再读错，其余分片永远轮不到、字数
@@ -5701,8 +5719,9 @@ namespace WebUI {
                 return false;  // 忙，队列保留下轮再扫
             }
             font_discover_incomplete = false;
-            static FontLibInfo libsBackup[17];
-            int libsBackupCount = font_libs_cache_count;
+            FontLibInfo* libsBackup = new (std::nothrow) FontLibInfo[17];
+            struct LibsBackupGuard { FontLibInfo* p; ~LibsBackupGuard() { delete[] p; } } libsGuard{libsBackup};
+            int libsBackupCount = libsBackup ? font_libs_cache_count : 0;
             for (int i = 0; i < libsBackupCount; i++) libsBackup[i] = font_libs_buf[i];
             const uint32_t deadline  = millis() + 2500;
             for (int q = 0; q < font_rescan_count; q++) {
@@ -5768,8 +5787,12 @@ namespace WebUI {
             bool incomplete = font_discover_incomplete;
             sd_release_claim(SDState::BusyParsing);
             if (incomplete) {
-                font_libs_cache_count = libsBackupCount;
-                for (int i = 0; i < libsBackupCount; i++) font_libs_buf[i] = libsBackup[i];
+                if (libsBackup) {
+                    font_libs_cache_count = libsBackupCount;
+                    for (int i = 0; i < libsBackupCount; i++) font_libs_buf[i] = libsBackup[i];
+                } else {
+                    font_libs_cache_valid = false;
+                }
                 // 单库扫描被 deadline 截断，结果可能漏片：
                 // 不更新快照假装完整，队列保留下轮重扫该库。
                 for (int q = 0; q < font_rescan_count; q++) {
@@ -7007,6 +7030,9 @@ namespace WebUI {
             prescan_pause_clear();  // 暂停清 scanning，见 helper
             return;
         }
+        if (scan_handler_waiting > 0) {
+            return;  // handler 在等 scan 锁，预扫描不插队抢锁
+        }
         MuxLock  scanLock(scan_mux);
         uint32_t now = millis();
         if (!roundActive && (int32_t)(now - nextHotplugMs) >= 0) {
@@ -7083,6 +7109,11 @@ namespace WebUI {
                 prescan_pause_clear();
                 return;
             }
+            if (heap_largest() < 6144) {
+                nextFontRescanMs = now + 2000;
+                prescan_pause_clear();
+                return;
+            }
             prescan_set(true, 4, 50);
             bool done = font_apply_pending_rescan(
                 false, 1500);
@@ -7142,11 +7173,18 @@ namespace WebUI {
             prescan_pause_clear();
             return;
         }
-        // 堆紧让行：largest <12KB 时阶段推迟 2s（最多 5 次），
-        // 等网页首屏分配释放后再扫，避免双核同时 malloc abort
+        // 堆紧让行：largest <6KB 时阶段无限推迟（旧写法最多
+        // 等 5 次就硬跑，largest 3KB 时扫描分配与网页抢碎片
+        // 堆、接口全堵）；6-12KB 推迟最多 5 次后短切片跑。
+        // 快照旧数据照常服务网页，堆恢复后自动续扫。
         static int lowHeapWaits = 0;
-        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 12288 &&
-            lowHeapWaits < 5) {
+        size_t largest = heap_largest();
+        if (largest < 6144) {
+            prescan_pause_clear();
+            nextStageMs = now + 2000;
+            return;
+        }
+        if (largest < 12288 && lowHeapWaits < 5) {
             lowHeapWaits++;
             nextStageMs = now + 2000;
             return;
