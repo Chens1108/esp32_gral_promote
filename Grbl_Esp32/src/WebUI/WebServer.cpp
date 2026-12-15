@@ -827,17 +827,19 @@ namespace WebUI {
     // 任务栈总共 8KB，所以 static。只在网页任务、且 claim SD
     // 期间使用，不存在并发重入。
     static FontLibInfo font_libs_buf[17];
-    // 发现结果 3 秒缓存：网页启动常连发 /fontdata/status 与
-    // /fonts/list，旧代码两次全量扫根目录+每库两级目录。
-    // 字体上传/删库时经 glyph_cache_invalidate 失效。
+    // 发现结果 30 秒缓存：扫根目录+每库两级目录在慢卡上要
+    // 秒级，而固件 HTTP 单线程，扫一次堵全部请求。网页启动
+    // 连发 /fontdata/status 与 /fonts/list 只扫一次；字体
+    // 上传/删库时经 glyph_cache_invalidate 失效；用户点
+    // 重新检测带 ?force=1 绕过缓存（换卡后立刻能认）。
     static uint32_t font_libs_cache_ms    = 0;
     static int      font_libs_cache_count = 0;
     static bool     font_libs_cache_valid = false;
     // 定义在字体库管理段；前面的删文件/上传接口也要失效缓存
     static void glyph_cache_invalidate(const String& pathPrefix);
-    static int      discover_font_libs_cached() {
-        if (font_libs_cache_valid &&
-            (uint32_t)(millis() - font_libs_cache_ms) < 3000) {
+    static int      discover_font_libs_cached(bool force = false) {
+        if (!force && font_libs_cache_valid &&
+            (uint32_t)(millis() - font_libs_cache_ms) < 30000) {
             return font_libs_cache_count;
         }
         font_libs_cache_count = discover_font_libs(font_libs_buf, 17);
@@ -2149,7 +2151,12 @@ namespace WebUI {
             // 见 discover_font_libs），latin/medians 顶层字段取
             // fontdata 库的扫描结果，不再逐文件 open 重复查。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs_cached();
+            int          libCount = discover_font_libs_cached(
+                _webserver->hasArg("force") && _webserver->arg("force") == "1");
+            // 字数统计时间预算：每请求最多扫约 700ms，未数完
+            // 回 glyphsPending 让网页续问，绝不堵单线程服务器
+            uint32_t countDeadline = millis() + 700;
+            bool     anyPending    = false;
             FontLibScan fontdataScan;
             for (int i = 0; i < libCount; i++) {
                 if (libs[i].lib == "fontdata") {
@@ -2991,40 +2998,60 @@ namespace WebUI {
     // 流式数字数：medians 分片里每个字形是 "字":[[[..]]]，数 ":[[ 出现
     // 次数（值里只有数字/逗号/括号，不会误报）；latin 是 "字":{"o":..}，
     // 数 ":{"o" 。分块读、跨块边界靠保留尾部字节拼接匹配。
-    // 8KB 块（static 不占栈）：旧代码 1KB 一读，VFS/FatFs 每读
-    // 一次都有固定开销，几 MB 分片在 1MHz 下要扫一分钟以上。
-    // 读满文件大小才算成功：中途读错（v<=0 但还没到 EOF）返回
-    // false，调用方不缓存这个半截计数——旧代码把半截数缓存
-    // 下来，之后每次列表都报错误字数且永不重扫。
-    static bool count_glyphs_in_open_file(File& f, bool latin, uint32_t& outCount) {
+    // 限时切片续数：固件 HTTP 单线程，首次统计 9 片几 MB 若在
+    // 一个 /fonts/list 请求里扫完，全部接口堵几十秒到分钟级
+    // （网页超时 aborted、WS 连不上）。现在每请求只数到
+    // deadline 为止，进度（偏移/已数/跨块尾巴）存静态 job，
+    // 回 glyphsPending，网页隔一会儿再问续数；数完才写缓存，
+    // 半截计数绝不缓存。一次只数一个文件，其余排队等下轮。
+    struct GlyphCountJob {
+        String   path;
+        uint32_t size     = 0;
+        uint32_t offset   = 0;  // 已读字节数（不含 carry 重叠）
+        uint32_t count    = 0;
+        char     carry[8] = {};
+        uint8_t  carryLen = 0;
+        bool     active   = false;
+    };
+    static GlyphCountJob glyph_job;
+    // 返回 1=数完（outCount 有效） 0=未数完下轮续 -1=读错放弃
+    static int count_glyphs_slice(File& f, bool latin, const String& path,
+                                  uint32_t deadlineMs, uint32_t& outCount) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
-        uint32_t    count  = 0;
-        char*       buf    = (char*)web_io_buf;  // 共用 8KB，见 web_io_buf 说明
-        size_t      carry  = 0;
-        uint32_t    totalRead = 0;
-        uint32_t    fileSize  = f.size();
-        if (!f.seek(0)) {
-            return false;
+        char*       buf    = (char*)web_io_buf;  // 共用 8KB
+        uint32_t    fileSize = f.size();
+        if (!glyph_job.active || glyph_job.path != path ||
+            glyph_job.size != fileSize) {
+            glyph_job          = GlyphCountJob();
+            glyph_job.path     = path;
+            glyph_job.size     = fileSize;
+            glyph_job.active   = true;
         }
-        while (totalRead < fileSize) {
+        if (!f.seek(glyph_job.offset)) {
+            glyph_job.active = false;
+            return -1;
+        }
+        size_t carry = glyph_job.carryLen;
+        memcpy(buf, glyph_job.carry, carry);
+        while (glyph_job.offset < fileSize) {
             int v = f.read((uint8_t*)buf + carry, sizeof(web_io_buf) - carry);
             if (v <= 0) {
-                return false;  // 没读完就出错/提前 EOF
+                glyph_job.active = false;
+                return -1;  // 没读完就出错/提前 EOF，不缓存半截
             }
-            totalRead += (uint32_t)v;
+            glyph_job.offset += (uint32_t)v;
             size_t total = carry + (size_t)v;
-            // 模式首字节 '"' 用 memchr 跳找：逐字节 memcmp 在
-            // 几 MB 分片上是纯 CPU 浪费，memchr 是优化过的扫描。
-            size_t i = 0;
+            size_t i     = 0;
             while (i + patLen <= total) {
-                const char* hit = (const char*)memchr(buf + i, pat[0], total - patLen + 1 - i);
+                const char* hit = (const char*)memchr(buf + i, pat[0],
+                                                      total - patLen + 1 - i);
                 if (!hit) {
                     break;
                 }
                 i = (size_t)(hit - buf);
                 if (memcmp(buf + i, pat, patLen) == 0) {
-                    count++;
+                    glyph_job.count++;
                     i += patLen;
                 } else {
                     i++;
@@ -3032,12 +3059,16 @@ namespace WebUI {
             }
             carry = total > patLen - 1 ? patLen - 1 : total;
             memmove(buf, buf + total - carry, carry);
-            if ((totalRead & 0xFFFF) < 8192) {
-                vTaskDelay(1);  // 每约 64KB 让一次 CPU
+            if (glyph_job.offset < fileSize &&
+                (int32_t)(millis() - deadlineMs) >= 0) {
+                memcpy(glyph_job.carry, buf, carry);
+                glyph_job.carryLen = (uint8_t)carry;
+                return 0;  // 本轮预算用完，下轮从 offset 续
             }
         }
-        outCount = count;
-        return true;
+        outCount         = glyph_job.count;
+        glyph_job.active = false;
+        return 1;
     }
 
     // 字数缓存：按路径+大小缓存，大小没变不重扫整片（9 片最大
@@ -3157,6 +3188,9 @@ namespace WebUI {
     }
     static void glyph_cache_invalidate(const String& pathPrefix) {
         glyph_cache_ensure_loaded();
+        if (glyph_job.active && glyph_job.path.startsWith(pathPrefix)) {
+            glyph_job.active = false;  // 正在数的文件被换掉，进度作废
+        }
         bool hit = false;
         for (auto& e : glyph_cache) {
             if (e.valid && e.path.startsWith(pathPrefix)) {
@@ -3210,6 +3244,7 @@ namespace WebUI {
         if (!mounted) {
             json += ",\"error\":\"" + json_escape(sd_last_mount_error()) + "\"";
         }
+        bool glyphsPending = false;
         json += ",\"libraries\":[";
         if (claimed) {
             // 发现+目录扫描一次拿全库与分片大小（见
@@ -3217,12 +3252,18 @@ namespace WebUI {
             // 才打开读内容；缓存持久化在 SPIFFS，重启后通常
             // 全部命中，本接口不再扫几 MB 数据。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs_cached();
+            int          libCount = discover_font_libs_cached(
+                _webserver->hasArg("force") && _webserver->arg("force") == "1");
+            // 字数统计时间预算：每请求最多扫约 700ms，未数完
+            // 回 glyphsPending 让网页续问，绝不堵单线程服务器
+            uint32_t countDeadline = millis() + 700;
+            bool     anyPending    = false;
             for (int i = 0; i < libCount; i++) {
                 String   missing;
                 String   filesJson;
                 uint64_t bytes  = 0;
                 uint32_t glyphs = 0;
+                bool     libPending = false;
                 for (int idx = 0; idx < 9; idx++) {
                     const FontLibScan& scan   = libs[i].scan;
                     String             rel    = font_rel_canonical(idx);
@@ -3248,13 +3289,25 @@ namespace WebUI {
                     uint32_t cached = 0;
                     if (glyph_cache_get(full, scan.size[idx], cached)) {
                         glyphs += cached;
+                    } else if ((int32_t)(millis() - countDeadline) >= 0 ||
+                               (glyph_job.active && glyph_job.path != full)) {
+                        // 预算用完，或正数着别的文件：本轮不数，
+                        // 标 pending 让网页下一轮再问
+                        libPending = true;
+                        anyPending = true;
                     } else {
                         File     f = SD.open(full, FILE_READ);
                         uint32_t n = 0;
-                        if (f && !f.isDirectory() &&
-                            count_glyphs_in_open_file(f, idx == 0, n)) {
+                        int      r = (f && !f.isDirectory())
+                                         ? count_glyphs_slice(f, idx == 0, full,
+                                                              countDeadline, n)
+                                         : -1;
+                        if (r == 1) {
                             glyph_cache_put(full, scan.size[idx], n);
                             glyphs += n;
+                        } else if (r == 0) {
+                            libPending = true;
+                            anyPending = true;
                         }
                         // 读错不缓存半截计数，下次列表重扫该片
                         if (f) {
@@ -3271,12 +3324,16 @@ namespace WebUI {
                         json_escape(libs[i].path) + "\",\"complete\":";
                 json += missing.length() ? "false" : "true";
                 json += ",\"missing\":[" + missing + "],\"bytes\":" + String((uint32_t)bytes) +
-                        ",\"glyphs\":" + String(glyphs) + ",\"files\":[" + filesJson + "]}";
+                        ",\"glyphs\":" + String(glyphs) +
+                        ",\"glyphsPending\":" + (libPending ? "true" : "false") +
+                        ",\"files\":[" + filesJson + "]}";
             }
+            glyphsPending = anyPending;
             set_sd_state(SDState::Idle);
             glyph_cache_save();  // 新数字数落盘，重启免重扫
         }
-        json += "],\"flash\":{\"exists\":";
+        json += "],\"glyphsPending\":" + String(glyphsPending ? "true" : "false") +
+                ",\"flash\":{\"exists\":";
         json += flashSize > 0 ? "true" : "false";
         json += ",\"size\":" + String(flashSize) + ",\"name\":\"" + json_escape(flashName) + "\"}}";
         _webserver->sendHeader("Cache-Control", "no-cache");
@@ -4267,11 +4324,14 @@ namespace WebUI {
             dnsServer.processNextRequest();
         }
 #    endif
-        if (_webserver) {
-            _webserver->handleClient();
-        }
+        // WS 先于 HTTP：handleClient 一旦进入长处理（大文件
+        // 发送/扫卡）就堵住本任务，先把 WS 握手/状态查询
+        // 处理掉，机器状态不被下一个 HTTP 请求拖住
         if (_socket_server && _setupdone) {
             _socket_server->loop();
+        }
+        if (_webserver) {
+            _webserver->handleClient();
         }
         if ((millis() - timeout) > 10000 && _socket_server) {
             String s = "PING:";

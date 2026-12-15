@@ -1408,21 +1408,15 @@
           opts = opts || {};
           const label = opts.label || cmd;
           try {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 15000);
-            let res, text;
-            try {
-              res = await fetch("/command", {
-                method: "POST",
-                headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: new URLSearchParams({ commandText: cmd }).toString(),
-                signal: ctrl.signal,
-              });
-              // 超时覆盖读 body 全程，响应头到了 body 卡住也不挂死
-              text = await res.text().catch(() => "");
-            } finally {
-              clearTimeout(timer);
-            }
+            // 走全局串行队列（见 fetchWithTimeout）：指令优先级
+            // 最高，排队中的大文件传输让它先行
+            const res = await fetchWithTimeout("/command", 15000, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({ commandText: cmd }).toString(),
+              prio: 0,
+            });
+            const text = await res.text().catch(() => "");
             if (!res.ok) throw new Error("HTTP " + res.status);
             // 固件推送失败只回裸 "Error"（无冒号），实时指令与
             // $SD/Run 都靠它判失败，不能只认 "error:" 形式
@@ -1587,19 +1581,14 @@
           // 大小字段排在文件前：固件 START 时据此预检空间/空文件
           form.append(filename + "S", String(blob.size));
           form.append("myfile", blob, filename);
-          const ctrl = new AbortController();
-          // 超时随大小缩放（慢卡约 20KB/s 兜底），大文件不再
-          // 被固定 60 秒误杀、小文件失败也不用久等
-          const timer = setTimeout(() => ctrl.abort(),
-            Math.min(300000, 30000 + blob.size / 20));
           try {
             // dontlist=yes：固件默认回根目录全列表（扫卡+大 JSON），
-            // 上传后还要校验大小，列表纯浪费 SD 读写
-            const res = await fetch("/upload?path=" + encodeURIComponent("/") + "&dontlist=yes", {
-              method: "POST",
-              body: form,
-              signal: ctrl.signal,
-            });
+            // 上传后还要校验大小，列表纯浪费 SD 读写。
+            // 走串行队列、超时随大小缩放（慢卡约 20KB/s 兜底）
+            const res = await fetchWithTimeout(
+              "/upload?path=" + encodeURIComponent("/") + "&dontlist=yes",
+              Math.min(300000, 30000 + blob.size / 20),
+              { method: "POST", body: form, prio: 1 });
             const text = await res.text().catch(() => "");
             if (!res.ok) throw new Error("HTTP " + res.status);
             // 固件上传结果在 JSON 的 status 字段：成功 "Ok"，
@@ -1617,8 +1606,6 @@
             return { ok: true, response: text };
           } catch (err) {
             return { ok: false, reason: err.message };
-          } finally {
-            clearTimeout(timer);
           }
         },
         // 开始书写：先上传 writing.gcode 到 SD 卡，再发 Grbl_ESP32
@@ -2011,7 +1998,9 @@
         /* ---- 字体库管理 + WiFi 配置 ---- */
         async listFontLibs() {
           try {
-            const res = await fetchWithTimeout("/fonts/list", 180000);
+            // 固件字数统计有时间预算、未数完回 glyphsPending，
+            // 网页再轮询续数，不再一个请求堵几分钟
+            const res = await fetchWithTimeout("/fonts/list", 30000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             return { ok: true, data: await res.json() };
           } catch (err) {
@@ -5331,13 +5320,66 @@
       // 启动先 GET /fontdata/status 看 latin.json 与 medians 8 个
       // 分片齐不齐；缺失明确报缺哪个、提示拷 fontdata 到 SD 卡。
       // 演示环境/旧固件无此接口时只警告，仍尝试直接加载分片。
+      // 固件是单线程 HTTP 服务器（Arduino WebServer handleClient，
+      // 一次只处理一个请求，处理期间 WebSocket 也不跑）。网页启动
+      // 时若并发发字体检测/config/文件列表/font.bin/分片，浏览器
+      // 开 6 条连接排队等固件逐个处理，后面的请求在队列里就把
+      // 自己的超时耗完，报 signal aborted，机器状态也连不上。
+      // 所以所有固件请求走一条全局串行队列：一次只发一个，超时
+      // 从真正发出时才开始计；小接口优先于大文件传输，排队中的
+      // font.bin/分片/下载不会堵住 config/状态/指令。
+      // body 在队列内读完再放行下一个（响应头到了 body 还在
+      // 流式发送时固件同样被占着），读完重组 Response 给调用方。
+      let fwHttpRunning = false;
+      const fwHttpQueue = [];  // {prio, run, resolve, reject}
+      function fwHttpPrio(url, opts) {
+        if (opts && opts.prio != null) return opts.prio;
+        if (/^\/fonts\/list/.test(url)) return 1;
+        if (/^\/font\.bin/.test(url) || /^\/fontdata\//.test(url)
+            || /^\/fonts\//.test(url) || /^\/SD\//.test(url)) return 2;
+        return 0;
+      }
+      function fwHttpPump() {
+        if (fwHttpRunning || !fwHttpQueue.length) return;
+        let best = 0;
+        for (let i = 1; i < fwHttpQueue.length; i++) {
+          if (fwHttpQueue[i].prio < fwHttpQueue[best].prio) best = i;
+        }
+        const job = fwHttpQueue.splice(best, 1)[0];
+        fwHttpRunning = true;
+        job.run().then(job.resolve, job.reject).finally(() => {
+          fwHttpRunning = false;
+          fwHttpPump();
+        });
+      }
+      function fwHttpIdle() {
+        return !fwHttpRunning && !fwHttpQueue.length;
+      }
       function fetchWithTimeout(url, ms, opts) {
-        const ctrl = new AbortController();
-        // 不在响应头到达时清 timer：超时要覆盖读 body 全程，
-        // 否则 SD 读一半卡住时 res.json()/text() 永远挂着。
-        // 正常完成后再触发 abort 对已结束的请求无影响。
-        setTimeout(() => ctrl.abort(), ms || 30000);
-        return fetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+        opts = opts || {};
+        const prio = fwHttpPrio(url, opts);
+        return new Promise((resolve, reject) => {
+          fwHttpQueue.push({ prio, resolve, reject, run: async () => {
+            const ctrl = new AbortController();
+            // 超时覆盖读 body 全程，SD 读一半卡住也不挂死；
+            // 计时从队列放行、真正发出请求时开始，排队不算。
+            const timer = setTimeout(() => ctrl.abort(), ms || 30000);
+            try {
+              const res = await fetch(url,
+                Object.assign({}, opts, { signal: ctrl.signal }));
+              if (opts.stream) return res;  // 调用方限量读后取消
+              const buf = await res.arrayBuffer();
+              const headers = new Headers();
+              res.headers.forEach((v, k) => headers.set(k, v));
+              return new Response(
+                (res.status === 204 || res.status === 304) ? null : buf,
+                { status: res.status, statusText: res.statusText, headers });
+            } finally {
+              if (!opts.stream) clearTimeout(timer);
+            }
+          } });
+          fwHttpPump();
+        });
       }
       let fontStatusAt = 0, fontStatusLogKey = "";
       function checkFontLibrary(force) {
@@ -5368,7 +5410,8 @@
         fontStatusPromiseForce = !!force;
         fontStatusPromise = (async () => {
           try {
-            const res = await fetchWithTimeout("/fontdata/status", 20000);
+            const res = await fetchWithTimeout(
+              "/fontdata/status" + (force ? "?force=1" : ""), 20000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             const info = await res.json();
             // 旧固件无 libraries：按原 latin/medians 合成 fontdata 库
@@ -5663,7 +5706,7 @@
       }
 
       // 单个字体源查字：返回 medians / null（该源无此字）/ false（源加载失败）
-      async function lookupInSource(src, ch, isLatin, code) {
+      async function lookupInSource(src, ch, isLatin, code, opts) {
         if (src === "flash") {
           const map = await loadFlashFont();
           if (!map) return false;
@@ -5677,14 +5720,20 @@
           const info = await checkFontLibrary();
           if (info && !info.mounted && src !== fontPrimary) return null;
           if (info && info.busy) return false; // 书写中不抢 SD
+          // noFetch（字体样式预览）：只用已缓存的分片/latin，
+          // 不为装饰性预览在启动时拉几个 MB 的 SD 分片堵死
+          // 单线程固件服务器；真查字缺字时才按需加载。
+          const noFetch = opts && opts.noFetch;
           if (isLatin) {
-            const glyphs = await loadLatin(libPath);
+            const glyphs = noFetch ? latinCache.get(libPath)
+              : await loadLatin(libPath);
             if (!glyphs) return false;
             return latinMediansFrom(glyphs, ch);
           }
           const shardName = (code >> 12).toString(16);
           if (!/^[2-9]$/.test(shardName)) return null;
-          const data = await loadShard(libPath, shardName);
+          const data = noFetch ? shardCache.get(libPath + "|" + shardName)
+            : await loadShard(libPath, shardName);
           if (!data) return false;
           return Array.isArray(data[ch]) ? data[ch] : null;
         }
@@ -8512,7 +8561,8 @@
                 totalSize = v.size || f.size;
               } else {
                 try {
-                  const res = await fetchWithTimeout(fileUrl(src, path), 60000);
+                  const res = await fetchWithTimeout(fileUrl(src, path), 60000,
+                    { stream: true, prio: 2 });
                   if (!res.ok) throw new Error("HTTP " + res.status);
                   const capped = await readTextCapped(res, 65536);
                   text = capped.text;
@@ -8900,6 +8950,7 @@
       }
       let fontLibsToken = 0;
       let fontLibsLoading = false, fontLibsQueued = false;
+      let fontLibsPolls = 0;  // 字数统计续数轮询次数（防无限轮询）
       async function refreshFontLibs() {
         if (fontLibsLoading) { fontLibsQueued = true; return; }
         fontLibsLoading = true;
@@ -8947,7 +8998,16 @@
         }
         const libs = data.libraries || [];
         renderFontFilesBox(data);
-        hint.textContent = "SD 上 " + libs.length + " 个字体库。";
+        hint.textContent = "SD 上 " + libs.length + " 个字体库。"
+          + (data.glyphsPending ? "字数统计中…" : "");
+        if (data.glyphsPending && fontLibsPolls < 90) {
+          // 固件每请求只数一小片（不堵服务器），隔一会儿再问
+          fontLibsPolls++;
+          setTimeout(() => { if (token === fontLibsToken) refreshFontLibs(); },
+            1000);
+        } else {
+          fontLibsPolls = 0;
+        }
         listEl.innerHTML = libs.length ? "" : '<div class="sd-empty">还没有字体库，上传一个。</div>';
         const frag = document.createDocumentFragment();
         for (const lib of libs) {
@@ -9665,7 +9725,16 @@
       window.addEventListener("orientationchange", () => {
         setTimeout(() => updatePreview(), 250);
       });
-      Backend.connectStatus();
+      // WS 握手也要固件 Web 任务处理：等启动小接口跑完再连，
+      // 免得握手排在 font.bin 等大传输后面迟迟连不上；
+      // 最多等 6 秒，队列没空也先连（握手在固件侧排队）。
+      (async () => {
+        const t0 = Date.now();
+        while (!fwHttpIdle() && Date.now() - t0 < 6000) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        Backend.connectStatus();
+      })();
       log("info", "就绪：主要字体 " + fontLibName(fontPrimary)
         + "，次要 " + fontLibName(fontSecondary));
       // 字体选择：选项随 SD 检测结果刷新（Flash + 各 SD 库）
@@ -9693,7 +9762,7 @@
                 && !fontStatusInfo.mounted) return false;
             try {
               return await lookupInSource(row.src, ch, false,
-                ch.codePointAt(0));
+                ch.codePointAt(0), { noFetch: true });
             } catch (e) { return false; }
           })),
         })));

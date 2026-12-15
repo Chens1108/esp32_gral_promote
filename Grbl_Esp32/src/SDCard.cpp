@@ -332,7 +332,7 @@ static uint32_t sd_last_ok_ms    = 0;
 static bool     sd_last_ok_valid = false;  // millis()==0/回绕时不能拿 0 当哨兵
 // 容量缓存：f_getfree 在 FSINFO 失效时要扫整张 FAT（老卡可达
 // 上百 KB、1MHz 下秒级），而 totalBytes/usedBytes 旧代码各扫
-// 一遍。合并成一次计算并缓存 3 秒，上传释放占用时失效。
+// 一遍。合并成一次计算并缓存 15 秒，上传释放占用时失效。
 static uint64_t sd_space_total    = 0;
 static uint64_t sd_space_used     = 0;
 static uint32_t sd_space_ms       = 0;
@@ -625,7 +625,7 @@ static bool sd_space_cached(uint64_t* total, uint64_t* used) {
     if (!sd_mounted) {
         return false;
     }
-    if (sd_space_valid && (uint32_t)(millis() - sd_space_ms) < 3000) {
+    if (sd_space_valid && (uint32_t)(millis() - sd_space_ms) < 15000) {
         *total = sd_space_total;
         *used  = sd_space_used;
         return true;
