@@ -5334,6 +5334,7 @@
       const fwHttpQueue = [];  // {prio, run, resolve, reject}
       function fwHttpPrio(url, opts) {
         if (opts && opts.prio != null) return opts.prio;
+        if (/^\/fontdata\/status/.test(url)) return 0;
         if (/^\/fonts\/list/.test(url)) return 1;
         if (/^\/font\.bin/.test(url) || /^\/fontdata\//.test(url)
             || /^\/fonts\//.test(url) || /^\/SD\//.test(url)) return 2;
@@ -8925,7 +8926,7 @@
         head("Flash 内置");
         const fl = (data && data.flash) || null;
         if (fl) row("font.bin.gz（9574 汉字+英文）", fl.size, !fl.exists);
-        else row("font.bin.gz（9574 汉字+英文）", 0, false);
+        else row("font.bin.gz（9574 汉字+英文）", 0, true);  // 接口未回=未知，按缺失标红别显示 0 B 误导
         const libs = (data && data.libraries) || [];
         if (!libs.length) {
           head("SD 字体库");

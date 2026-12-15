@@ -412,6 +412,29 @@ namespace WebUI {
     // 都只在网页任务串行执行，不会并发重入）。旧代码各处自备
     // 1~8KB static 或栈缓冲，BSS 合计多占十几 KB。
     static uint8_t web_io_buf[8192];
+    // TCP write 可能只写一部分（发送缓冲满）：必须循环补写，
+    // 旧代码把部分写当错误断开连接，大分片必 Failed to fetch。
+    // 连续 10 秒毫无进展才判死（客户端真断开/卡死）。
+    static bool web_write_all(WebServer* srv, const uint8_t* data, size_t len) {
+        size_t   sent     = 0;
+        uint32_t lastProg = millis();
+        while (sent < len) {
+            if (!srv->client().connected()) {
+                return false;
+            }
+            size_t n = srv->client().write(data + sent, len - sent);
+            if (n > 0) {
+                sent += n;
+                lastProg = millis();
+            } else {
+                if ((uint32_t)(millis() - lastProg) > 10000) {
+                    return false;
+                }
+                vTaskDelay(1);
+            }
+        }
+        return true;
+    }
 
     // 上传聚合写：multipart 每块只有 1436 字节，逐块 f.write
     // 要穿过 VFS/stdio/FatFs 三层且扇区不对齐。聚合到 8KB
@@ -682,7 +705,9 @@ namespace WebUI {
         FontLibScan scan;
     };
     // 发现全部字体库，返回个数（<= maxOut）。调用方须已 claim SD。
+    static uint32_t font_discover_deadline = 0;
     static int discover_font_libs(FontLibInfo* out, int maxOut) {
+        font_discover_deadline = millis() + 4000;  // 慢卡扫描上限，防堵死单线程服务器
         // 先扫根目录，收集实际目录名（保留真实大小写）。
         String rootDirs[32];
         int    rootDirCount = 0;
@@ -693,7 +718,7 @@ namespace WebUI {
             // 不能一满 32 个目录就停扫：fontdata/fonts 排在后面时
             // 会被漏掉、字体库报未检测到。规范目录优先占位，
             // 其余目录满了就只继续找规范目录。
-            while (entry && scanned < 512) {
+            while (entry && scanned < 512 && (int32_t)(millis() - font_discover_deadline) < 0) {
                 scanned++;
                 if (entry.isDirectory()) {
                     String base = entry_basename(entry.name());
@@ -934,7 +959,7 @@ namespace WebUI {
                 ioError = true;
                 break;
             }
-            if (_webserver->client().write(web_io_buf, v) != (size_t)v) {
+            if (!web_write_all(_webserver, web_io_buf, (size_t)v)) {
                 ioError = true;
                 break;
             }
@@ -2363,7 +2388,7 @@ namespace WebUI {
                 ioError = true;
                 break;
             }
-            if (_webserver->client().write(web_io_buf, v) != (size_t)v) {
+            if (!web_write_all(_webserver, web_io_buf, (size_t)v)) {
                 ioError = true;
                 break;
             }
