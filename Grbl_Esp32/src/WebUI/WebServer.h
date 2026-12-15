@@ -115,6 +115,7 @@ namespace WebUI {
         static void handle_fonts_upload();
         static void handle_fonts_upload_file();
         static void handle_fonts_delete();
+        static void prescan_tick();  // 后台预扫描快照调度（handle() 调用）
 #endif
         // 写字机：WiFi 配置页（状态 / 保存 / 重启应用）
         static void handle_wifi_status();

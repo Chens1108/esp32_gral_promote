@@ -655,6 +655,9 @@ namespace WebUI {
     // discover_font_libs_cached 据此决定不缓存（见下）。
     static bool font_discover_incomplete = false;
     static bool font_discover_expired(uint32_t deadline) {
+        // 发现扫描每条目都查这里，顺带泵 WS：慢卡扫满 4s 上限
+        // 期间状态通道不被堵断（ws_pump 自带 50ms 节流）。
+        Web_Server::ws_pump();
         return deadline != 0 && (int32_t)(millis() - deadline) >= 0;
     }
     // 扫一个库目录。调用方须已 claim SD。deadline=0 表示无
@@ -986,6 +989,110 @@ namespace WebUI {
         font_libs_cache_valid = !font_discover_incomplete;
         return font_libs_cache_count;
     }
+
+    // ---- 上电预扫描快照缓存 ----
+    // 四个列表接口（/fontdata/status、/fonts/list、/sd/list 根
+    // 目录、/flash/list）的 JSON 快照：后台在 handle() 空闲时预
+    // 扫（开机约 1.5s 首扫、之后每 60s，见 prescan_tick），网页
+    // 打开直接回快照，不再每次现扫堵单线程 HTTP。TTL 60s；未挂
+    // 载结果只缓存 5s，插卡后尽快认；busy 结果不缓存；发现扫描
+    // 不完整（deadline 到期/截断）不缓存，免得半截库表被当真
+    // 60s；fonts 的 glyphsPending=true 时 handler 不回缓存（须
+    // 重扫续数，否则网页轮询永远推进不了字数），后台则继续数
+    // 到完为止。SD 子目录列表不进快照，照常现扫。
+    // 只存 RAM 不落 NVS：列表落盘易陈旧（换卡/拔卡后还报旧目
+    // 录）且每分钟刷新写 NVS 磨损；字数已有 SPIFFS 持久缓存，
+    // 重启后预扫描靠它免重扫几 MB，列表本身现扫一轮即可。
+    struct PrescanSnap {
+        String   json;
+        uint32_t ms            = 0;  // 生成时刻
+        uint32_t gen           = 0;  // 生成时挂载代次，换卡/重挂失效
+        bool     valid         = false;
+        bool     mounted       = true;   // false=未挂载结果，TTL 缩短
+        bool     glyphsPending = false;  // 仅 fonts 快照用
+    };
+    static PrescanSnap snap_fontdata;
+    static PrescanSnap snap_fonts;
+    static PrescanSnap snap_sd_root;
+    static PrescanSnap snap_flash;
+    static const uint32_t SNAP_TTL_MS        = 60000;
+    static const uint32_t SNAP_TTL_NOCARD_MS = 5000;
+    static bool snap_fresh(const PrescanSnap& snap) {
+        return snap.valid && snap.gen == sd_card_generation() &&
+               (uint32_t)(millis() - snap.ms) <
+                   (snap.mounted ? SNAP_TTL_MS : SNAP_TTL_NOCARD_MS);
+    }
+    // builder 结果：busy=true 表示 SD 真忙/解析中（不进快照，
+    // 后台本阶段稍后重试）；cacheable=false 且非 busy 表示结果
+    // 不完整（不进快照但不重试，本轮照常推进）。
+    struct SnapBuild {
+        bool cacheable     = false;
+        bool busy          = false;
+        bool mounted       = true;
+        bool glyphsPending = false;
+    };
+    static void snap_store(PrescanSnap& snap, const String& json, const SnapBuild& b) {
+        if (!b.cacheable) {
+            return;
+        }
+        snap.json          = json;
+        snap.ms            = millis();
+        snap.gen           = sd_card_generation();
+        snap.mounted       = b.mounted;
+        snap.glyphsPending = b.glyphsPending;
+        snap.valid         = true;
+    }
+    // 回缓存时注入标记，实测能看出是快照及年龄。
+    static String snap_cached_json(const PrescanSnap& snap) {
+        String out = snap.json;
+        if (out.endsWith("}")) {
+            out = out.substring(0, out.length() - 1) +
+                  ",\"cached\":true,\"cacheAgeMs\":" +
+                  String((uint32_t)(millis() - snap.ms)) + "}";
+        }
+        return out;
+    }
+    // 失效入口（各 mutation handler 调用）：SD 内容变了根列表
+    // 与字体两表都可能变；Flash 增删只动 flash 表。
+    static void snap_invalidate_sd() {
+        snap_sd_root.valid  = false;
+        snap_fonts.valid    = false;
+        snap_fontdata.valid = false;
+    }
+    static void snap_invalidate_fonts() {
+        snap_fonts.valid    = false;
+        snap_fontdata.valid = false;
+    }
+    static void snap_invalidate_flash() { snap_flash.valid = false; }
+    // builder 共用 claim：waitClaim=true 走等待式 claim（handler
+    // 用，撞上挂载/解析等它完成，不回 busy+空表）；false 只试
+    // 一次（后台用，忙就跳过本阶段下轮再来，绝不堵网页任务等
+    // SD）。get_sd_state(true) 在 Idle/NotPresent 时会探活/试挂
+    // 载——开机预扫描正靠它把卡挂上；Busy* 原样返回不碰卡。
+    static SDState claim_sd_for_build(bool waitClaim, bool& claimed) {
+        if (waitClaim) {
+            return claim_sd_wait(SDState::BusyParsing, claimed);
+        }
+        SDState state = get_sd_state(true);
+        claimed       = state == SDState::Idle && sd_try_claim(SDState::BusyParsing);
+        if (!claimed && state == SDState::Idle) {
+            state = get_sd_state(false);  // claim 输给插队者，按其忙类型报
+        }
+        return state;
+    }
+    // builder 前置声明：定义在各自 handler 段（fonts builder 要
+    // 用字数缓存，定义在其后），handler 与后台预扫描共用同一份
+    // 扫描逻辑，不复制。force 绕过字体发现缓存（换卡重检）。
+    static SnapBuild build_fontdata_json(String& out, bool force, bool waitClaim);
+    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim);
+    static SnapBuild build_flash_json(String& out);
+    // path="/" 为根目录（进快照）；子目录现扫，notDir=true 时
+    // handler 回 404（与旧行为一致），out 无意义。
+    static SnapBuild build_sd_list_json(const String& path, String& out, bool waitClaim, bool& notDir);
+#    endif
+#    ifndef ENABLE_SD_CARD
+    // /files 的 Flash 删/传不在 SD 守卫内，无 SD 构建时失效为空操作
+    static void snap_invalidate_flash() {}
 #    endif
 
 
@@ -1752,6 +1859,7 @@ namespace WebUI {
                         status = filename + " does not exist!";
                     } else if (SPIFFS.remove(full)) {
                         status = "Ok";
+                        snap_invalidate_flash();
                         // 删完目录空了就放一个 /. 占位保持目录存在
                         String ptmp = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
                         File   dir  = SPIFFS.open(ptmp);
@@ -1817,6 +1925,9 @@ namespace WebUI {
                             }
                         }
                         status = !found ? filename + " does not exist!" : failed ? "Cannot delete " + filename : "Ok";
+                        if (found) {
+                            snap_invalidate_flash();  // 删了（或删了一部分）
+                        }
                     }
                 } else {  // createdir
                     String full = path + filename + "/.";
@@ -1829,6 +1940,7 @@ namespace WebUI {
                         } else {
                             r.close();
                             status = "Ok";
+                            snap_invalidate_flash();
                         }
                     }
                 }
@@ -2124,6 +2236,7 @@ namespace WebUI {
             } else if (!spiffs_upload_rejected) {
                 _upload_status = UploadStatusType::FAILED;
             }
+            snap_invalidate_flash();  // 提交/清理半成品后列表已变
             if (_upload_status == UploadStatusType::FAILED) {
                 // 半成品 tmp 不留，旧文件原样保留（直写模式下
                 // 目标本身就是半成品，一并删）。只删本次真打开
@@ -2153,6 +2266,7 @@ namespace WebUI {
                 }
                 upOwned = false;
             }
+            snap_invalidate_flash();
             return;
         }
         COMMANDS::wait(0);
@@ -2392,10 +2506,26 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        // 等待式 claim：撞上开机挂载/别的解析时等它完成，
-        // 不回 busy+空库让网页缓存成"字体未检测到"。
+        bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        if (!force && snap_fresh(snap_fontdata)) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              snap_cached_json(snap_fontdata));
+            return;
+        }
+        String    json;
+        SnapBuild build = build_fontdata_json(json, force, true);
+        snap_store(snap_fontdata, json, build);
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, 200, "application/json", json);
+    }
+
+    static SnapBuild build_fontdata_json(String& out, bool force, bool waitClaim) {
+        // handler 等待式 claim（撞上开机挂载/别的解析等它完成，
+        // 不回 busy+空库让网页缓存成"字体未检测到"）；后台只试
+        // 一次，忙就本阶段稍后重试。
         bool    claimed = false;
-        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
+        SDState state   = claim_sd_for_build(waitClaim, claimed);
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String  json;
@@ -2412,8 +2542,7 @@ namespace WebUI {
             // 见 discover_font_libs），latin/medians 顶层字段取
             // fontdata 库的扫描结果，不再逐文件 open 重复查。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs_cached(
-                _webserver->hasArg("force") && _webserver->arg("force") == "1");
+            int          libCount = discover_font_libs_cached(force);
             FontLibScan fontdataScan;
             for (int i = 0; i < libCount; i++) {
                 if (libs[i].lib == "fontdata") {
@@ -2471,8 +2600,14 @@ namespace WebUI {
             json += ",\"libraries\":[]";
         }
         json += "}";
-        _webserver->sendHeader("Cache-Control", "no-cache");
-        web_send_reliable(_webserver, 200, "application/json", json);
+        out = json;
+        SnapBuild build;
+        build.busy    = busy;
+        build.mounted = mounted;
+        // busy 不缓存；发现不完整（可能漏库漏片）也不缓存，
+        // 下次请求/预扫描重扫，不把半截库表当真 60s。
+        build.cacheable = !busy && (!claimed || !font_discover_incomplete);
+        return build;
     }
 
     // 写字机：校验 SD 卡根目录 G-code 文件名（防路径穿越）。
@@ -2704,6 +2839,21 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
+        bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        if (!force && snap_fresh(snap_flash)) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              snap_cached_json(snap_flash));
+            return;
+        }
+        String    json;
+        SnapBuild build = build_flash_json(json);
+        snap_store(snap_flash, json, build);
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, 200, "application/json", json);
+    }
+
+    static SnapBuild build_flash_json(String& out) {
         String json;
         json.reserve(4096);
         json         = "{\"files\":[";
@@ -2741,8 +2891,9 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                if ((count & 63) == 0) {
+                if ((scanned & 63) == 0) {
                     COMMANDS::wait(0);
+                    Web_Server::ws_pump();
                 }
             }
             dir.close();
@@ -2753,8 +2904,11 @@ namespace WebUI {
         json += truncated ? "true" : "false";
         json += ",\"total\":" + String(flashTotal) + ",\"used\":" + String(flashUsed) +
                 ",\"free\":" + String(flashTotal > flashUsed ? flashTotal - flashUsed : 0) + "}";
-        _webserver->sendHeader("Cache-Control", "no-cache");
-        web_send_reliable(_webserver, 200, "application/json", json);
+        out = json;
+        SnapBuild build;
+        build.cacheable = true;  // Flash 与 SD 忙闲无关，恒可缓存
+        build.mounted   = true;
+        return build;
     }
 
     // 写字机：SD 卡目录全量列表（文件+文件夹）。GET /sd/list?path=/
@@ -2776,8 +2930,35 @@ namespace WebUI {
             return;
         }
         String path = dirPath.length() > 1 ? dirPath.substring(0, dirPath.length() - 1) : dirPath;
+        bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        // 只根目录进快照；子目录照常现扫（目录多、访问少，
+        // 全缓存不划算且易陈旧）。
+        if (path == "/" && !force && snap_fresh(snap_sd_root)) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              snap_cached_json(snap_sd_root));
+            return;
+        }
+        String    json;
+        bool      notDir = false;
+        SnapBuild build  = build_sd_list_json(path, json, true, notDir);
+        if (notDir) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            _webserver->send(404, "application/json", "{\"status\":\"not a directory\"}");
+            return;
+        }
+        if (path == "/") {
+            snap_store(snap_sd_root, json, build);
+        }
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, 200, "application/json", json);
+    }
+
+    static SnapBuild build_sd_list_json(const String& path, String& out,
+                                        bool waitClaim, bool& notDir) {
+        notDir          = false;
         bool    claimed = false;
-        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
+        SDState state   = claim_sd_for_build(waitClaim, claimed);
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         // 容量数值字段（字节）：claimed 时实测并缓存，忙/未挂载
@@ -2808,9 +2989,8 @@ namespace WebUI {
                     dir.close();
                 }
                 set_sd_state(SDState::Idle);
-                _webserver->sendHeader("Cache-Control", "no-cache");
-                _webserver->send(404, "application/json", "{\"status\":\"not a directory\"}");
-                return;
+                notDir = true;  // handler 回 404；后台根目录不该走到这
+                return SnapBuild();
             }
             bool first   = true;
             int  count   = 0;
@@ -2847,8 +3027,9 @@ namespace WebUI {
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                if ((count & 63) == 0) {
+                if ((scanned & 63) == 0) {
                     COMMANDS::wait(0);
+                    Web_Server::ws_pump();  // 后台预扫描时不堵 WS
                 }
             }
             dir.close();
@@ -2857,8 +3038,12 @@ namespace WebUI {
         json += "],\"truncated\":";
         json += truncated ? "true" : "false";
         json += "}";
-        _webserver->sendHeader("Cache-Control", "no-cache");
-        web_send_reliable(_webserver, 200, "application/json", json);
+        out = json;
+        SnapBuild build;
+        build.busy      = busy;
+        build.mounted   = mounted;
+        build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh）
+        return build;
     }
 
     // 写字机：配置文件 /config.yaml（存 SPIFFS，FluidNC 风格键值）。
@@ -2966,6 +3151,7 @@ namespace WebUI {
             SPIFFS.remove(CONFIG_PATH);
             return false;
         }
+        snap_invalidate_flash();
         grbl_send(CLIENT_ALL, "[MSG:config.yaml created with defaults]\r\n");
         return true;
     }
@@ -3065,6 +3251,7 @@ namespace WebUI {
         if (hadOld) {
             SPIFFS.remove(bakPath);
         }
+        snap_invalidate_flash();  // config.yaml 大小已变
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "application/json", "{\"status\":\"Ok\",\"size\":" + String(body.length()) + "}");
     }
@@ -3405,6 +3592,7 @@ namespace WebUI {
         }
         if (SPIFFS.rename("/glyphcache.tmp", "/glyphcache.txt")) {
             glyph_cache_dirty = false;
+            snap_invalidate_flash();  // glyphcache.txt 大小已变
         }
     }
     static void glyph_cache_ensure_loaded() {
@@ -3505,14 +3693,17 @@ namespace WebUI {
                 hit               = true;
             }
         }
+        // SD 文件增删后根目录列表/容量已变，快照恒失效。
+        snap_sd_root.valid = false;
         // 只有真动了字体（命中字数条目，或路径像字体文件/目录）
-        // 才失效发现缓存：脱机每传一次 writing.gcode 都清的话，
-        // 下次查字体状态要全量重扫目录。
+        // 才失效发现缓存与字体快照：脱机每传一次 writing.gcode
+        // 都清的话，下次查字体状态要全量重扫目录。
         String lower = pathPrefix;
         lower.toLowerCase();
         if (hit || lower.indexOf("font") >= 0 ||
             lower.endsWith(".json") || lower.endsWith(".json.gz")) {
             font_libs_cache_valid = false;
+            snap_invalidate_fonts();
         }
         glyph_cache_save();  // 立刻落盘，重启后不吃旧数
     }
@@ -3522,6 +3713,23 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
+        bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
+        // glyphsPending 的快照绝不回：网页靠轮询本接口续数，
+        // 回缓存字数永远不推进。须重扫续数并更新快照。
+        if (!force && snap_fresh(snap_fonts) && !snap_fonts.glyphsPending) {
+            _webserver->sendHeader("Cache-Control", "no-cache");
+            web_send_reliable(_webserver, 200, "application/json",
+                              snap_cached_json(snap_fonts));
+            return;
+        }
+        String    json;
+        SnapBuild build = build_fonts_json(json, force, true);
+        snap_store(snap_fonts, json, build);
+        _webserver->sendHeader("Cache-Control", "no-cache");
+        web_send_reliable(_webserver, 200, "application/json", json);
+    }
+
+    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim) {
         // Flash 内置字体与 SD 无关，忙/未挂载也照常返回
         String   flashName;
         uint32_t flashSize = 0;
@@ -3538,7 +3746,7 @@ namespace WebUI {
             }
         }
         bool    claimed = false;
-        SDState state   = claim_sd_wait(SDState::BusyParsing, claimed);
+        SDState state   = claim_sd_for_build(waitClaim, claimed);
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String  json;
@@ -3558,8 +3766,7 @@ namespace WebUI {
             // 才打开读内容；缓存持久化在 SPIFFS，重启后通常
             // 全部命中，本接口不再扫几 MB 数据。
             FontLibInfo* libs     = font_libs_buf;
-            int          libCount = discover_font_libs_cached(
-                _webserver->hasArg("force") && _webserver->arg("force") == "1");
+            int          libCount = discover_font_libs_cached(force);
             // job 路径失效自愈：正在数的文件被删/改名、库不再
             // 被发现、换卡、大小变了或已有缓存时，旧 job 永远
             // 轮不到被续数，下面的循环又因"正数着别的文件"把
@@ -3683,8 +3890,16 @@ namespace WebUI {
                 ",\"flash\":{\"exists\":";
         json += flashSize > 0 ? "true" : "false";
         json += ",\"size\":" + String(flashSize) + ",\"name\":\"" + json_escape(flashName) + "\"}}";
-        _webserver->sendHeader("Cache-Control", "no-cache");
-        web_send_reliable(_webserver, 200, "application/json", json);
+        out = json;
+        SnapBuild build;
+        build.busy          = busy;
+        build.mounted       = mounted;
+        build.glyphsPending = glyphsPending;
+        // busy/发现不完整不缓存；glyphsPending 的半截字数进
+        // 快照（带标记），handler 不回它、重扫续数，后台也
+        // 继续数到完——快照里最终是完整字数，打开网页直接选。
+        build.cacheable = !busy && (!claimed || !font_discover_incomplete);
+        return build;
     }
 
     // POST /fonts/glyphs?path=/fontdata  body=要查的汉字串（UTF-8）
@@ -4060,6 +4275,7 @@ namespace WebUI {
                         SD.remove(tmpPath);
                     }
                 }
+                snap_invalidate_sd();  // 提交分片/新建库目录后列表已变
                 set_sd_state(SDState::Idle);
                 owned = false;
             } else if (aborted && !font_upload_error.length()) {
@@ -4102,6 +4318,7 @@ namespace WebUI {
         bool ok = SD.exists(path) && deleteRecursive(path);
         if (ok) {
             glyph_cache_invalidate(path + "/");
+            snap_invalidate_sd();  // 根目录库名不含 font 时上面可能漏失效字体表
             sd_space_invalidate();
         }
         set_sd_state(SDState::Idle);
@@ -4192,6 +4409,9 @@ namespace WebUI {
                         sstatus = filename + " already exists!";
                     } else {
                         sstatus = SD.mkdir(full) ? "Ok" : "Cannot create " + filename;
+                        if (sstatus == "Ok") {
+                            snap_invalidate_sd();
+                        }
                     }
                 }
             }
@@ -4486,6 +4706,7 @@ namespace WebUI {
                 _upload_status = UploadStatusType::FAILED;
                 SD.remove(tmpPath);
             }
+            snap_sd_root.valid = false;
             set_sd_state(SDState::Idle);
             uploadOwned = false;
             // 中断也不卸载：文件已关、状态已释放，保持挂载；
@@ -4849,6 +5070,113 @@ namespace WebUI {
     }
 
 
+#    ifdef ENABLE_SD_CARD
+    // 后台预扫描调度（handle() 每轮调用）：开机约 1.5s 首扫、
+    // 之后每 60s 一轮，四阶段 fontdata -> fonts -> SD 根目录
+    // -> Flash（字体优先，数完字数进快照，打开网页就能选字体
+    // 运行）。一次 tick 只跑一个阶段，阶段间回 handle() 正常
+    // 循环服务 WS/HTTP；有 HTTP 客户端连着、或 SD 正在书写/
+    // 上传（BusyPrinting/BusyUploading）时暂停，剩余阶段下轮
+    // tick 续，不抢卡不堵请求。阶段撞上挂载/解析（busy）不推
+    // 进、500ms 后重试本阶段——开机首扫常撞后台挂载，跳过整
+    // 轮要等 60s 才有快照。fonts 字数未数完（glyphsPending）
+    // 时不等 60s，只重跑 fonts 阶段续数（每轮 2.5s 预算 +
+    // ws_pump，见 count_glyphs_slice）直到数完为止，只扫一轮
+    // 就停的话首次开机字数永远 pending、打开网页还要等轮询。
+    // 注：待接入的 HTTP 连接在 handleClient 接受前不可见，阶
+    // 段粒度（发现上限 4s/字数 2.5s）即新请求的最长等待，与
+    // 现扫 handler 同量级；阶段一结束 handle() 先服务它。
+    void Web_Server::prescan_tick() {
+        static uint32_t nextRoundMs       = 1500;  // 开机后约 1.5s 首扫
+        static uint32_t nextStageMs       = 0;     // busy 重试退避
+        static uint32_t roundStartMs      = 0;
+        static int      stage             = 0;     // 0..3，见下
+        static bool     roundActive       = false;
+        static bool     fontsOnly         = false;  // 字数续数轮
+        static bool     roundFontsPending = false;
+        static bool     roundMounted      = true;
+        if (!_setupdone || !_webserver) {
+            return;
+        }
+        uint32_t now = millis();
+        if (!roundActive) {
+            if ((int32_t)(now - nextRoundMs) < 0) {
+                return;
+            }
+            if (_webserver->client().connected()) {
+                return;  // 有客户端在用，下个 tick 再试，不推迟整轮
+            }
+            SDState state = get_sd_state(false);
+            if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
+                return;
+            }
+            roundActive       = true;
+            stage             = fontsOnly ? 1 : 0;
+            roundStartMs      = now;
+            roundFontsPending = false;
+            roundMounted      = true;
+        }
+        if ((int32_t)(now - nextStageMs) < 0 ||
+            _webserver->client().connected()) {
+            return;  // 暂停：stage 不动，下轮 tick 续
+        }
+        SDState state = get_sd_state(false);
+        if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
+            return;
+        }
+        String    json;
+        SnapBuild build;
+        bool      notDir = false;
+        switch (stage) {
+            case 0:
+                build = build_fontdata_json(json, false, false);
+                if (!build.busy) {
+                    snap_store(snap_fontdata, json, build);
+                }
+                break;
+            case 1:
+                build = build_fonts_json(json, false, false);
+                if (!build.busy) {
+                    snap_store(snap_fonts, json, build);
+                    roundFontsPending = build.glyphsPending;
+                }
+                break;
+            case 2:
+                build = build_sd_list_json("/", json, false, notDir);
+                if (!build.busy && !notDir) {
+                    snap_store(snap_sd_root, json, build);
+                }
+                break;
+            default:
+                build = build_flash_json(json);
+                snap_store(snap_flash, json, build);
+                break;
+        }
+        if (build.busy) {
+            nextStageMs = millis() + 500;  // 挂载/解析中，稍后重试本阶段
+            return;
+        }
+        if (stage < 3) {  // Flash 阶段 mounted 恒 true，不算 SD 挂载状态
+            roundMounted = roundMounted && build.mounted;
+        }
+        stage = fontsOnly ? 4 : stage + 1;
+        if (stage < 4) {
+            return;
+        }
+        roundActive = false;
+        // 每轮一行串口日志便于实测确认（续数轮只在数完那轮打，
+        // 免得大库数十轮刷屏）。
+        if (!fontsOnly || !roundFontsPending) {
+            grbl_sendf(CLIENT_SERIAL,
+                       "[MSG:Prescan done %lums mounted=%d glyphsPending=%d]\r\n",
+                       (unsigned long)(millis() - roundStartMs),
+                       roundMounted ? 1 : 0, roundFontsPending ? 1 : 0);
+        }
+        fontsOnly   = roundFontsPending;
+        nextRoundMs = millis() + (roundFontsPending ? 200 : 60000);
+    }
+#    endif
+
     void Web_Server::handle() {
         static uint32_t timeout = millis();
         COMMANDS::wait(0);
@@ -4891,6 +5219,9 @@ namespace WebUI {
                 idleTracking = false;
             }
         }
+#    ifdef ENABLE_SD_CARD
+        prescan_tick();  // 后台预扫描快照（无客户端时跑一阶段，见上）
+#    endif
         if ((millis() - timeout) > 10000 && _socket_server) {
             String s = "PING:";
             s += String(_id_connection);
