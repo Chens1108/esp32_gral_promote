@@ -28,15 +28,191 @@
 #    include <FS.h>
 #    include <SPIFFS.h>
 #    include <cstring>
+#    include <nvs.h>
 #    include "WifiServices.h"
+#    if defined(ENABLE_CAPTIVE_PORTAL) && defined(ENABLE_HTTP)
+#        include <DNSServer.h>
+#    endif
 
 namespace WebUI {
+#    if defined(ENABLE_CAPTIVE_PORTAL) && defined(ENABLE_HTTP)
+    // dnsServer 定义在 WebServer.cpp（同为 WebUI 命名空间、
+    // ENABLE_WIFI+ENABLE_HTTP+ENABLE_CAPTIVE_PORTAL 下），
+    // 这里只引用不定义。旧代码 Web_Server::end() 和
+    // wifi_config.end() 都不停它：AP 关了/切 STA 后 UDP 53
+    // 还绑着旧 AP IP，下次 begin() 里 dnsServer.start()
+    // 重绑失败或继续用旧地址应答，captive portal 失效。
+    extern DNSServer dnsServer;
+#    endif
+
+    // 停 captive portal DNS 并释放 UDP socket；未启动时
+    // DNSServer::stop() 也是安全的，可重复调用。
+    static void stop_captive_dns() {
+#    if defined(ENABLE_CAPTIVE_PORTAL) && defined(ENABLE_HTTP)
+        dnsServer.stop();
+#    endif
+    }
+
     WiFiConfig wifi_config;
 
     String WiFiConfig::_hostname          = "";
     bool   WiFiConfig::_events_registered = false;
 
     WiFiConfig::WiFiConfig() {}
+
+    // ---- WiFi 设置保存的完整快照/回滚 ----
+    // 旧回滚在 WebServer 两个保存接口里各写一半：只回滚
+    // SSID（密码清空已直写 NVS+commit 时留半套）、不回滚
+    // Radio/Mode、回读校验失败干脆不回滚，且旧密码取自
+    // get()——清空密码是直写 NVS 空串，RAM 里还是旧密码，
+    // 快照本身就是错的。这里统一：保存前按 NVS 原始状态
+    // 快照 STA/AP 的 SSID+密码+模式（含"键不存在=默认值"
+    // 与"空串=开放网络"的区别），任一步失败整套恢复。
+    // 键名即 WebSettings 里的 fullName，均 ≤15 字符不走
+    // 哈希名。声明需加到 WifiConfig.h 的 WebUI 命名空间：
+    //   bool wifi_settings_snapshot();
+    //   bool wifi_settings_rollback();
+    //   void wifi_settings_snapshot_clear();
+    namespace {
+        struct WifiSettingsSnapshot {
+            bool   valid = false;
+            String staSsid, staPassword, apSsid, apPassword;
+            bool   staSsidFound = false, staPasswordFound = false;
+            bool   apSsidFound = false, apPasswordFound = false;
+            int8_t radioMode      = 0;
+            bool   radioModeFound = false;
+        };
+        WifiSettingsSnapshot wifi_snapshot;
+
+        void wipe_string(String& s) {
+            for (size_t i = 0; i < s.length(); i++) {
+                s[i] = '\0';
+            }
+            s = "";
+        }
+
+        bool snap_str(const char* key, String& out, bool& found) {
+            size_t    len = 0;
+            esp_err_t err = nvs_get_str(Setting::_handle, key, NULL, &len);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                out   = "";
+                found = false;
+                return true;
+            }
+            if (err != ESP_OK || len == 0 || len > 256) {
+                return false;  // 读不到/长度异常就别假装快照成功
+            }
+            char buf[257];
+            if (nvs_get_str(Setting::_handle, key, buf, &len) != ESP_OK) {
+                return false;
+            }
+            out   = buf;
+            found = true;
+            return true;
+        }
+
+        bool restore_str(const char* key, const String& value, bool found) {
+            if (found) {
+                return nvs_set_str(Setting::_handle, key, value.c_str()) == ESP_OK;
+            }
+            esp_err_t err = nvs_erase_key(Setting::_handle, key);
+            return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
+        }
+
+        bool verify_str(const char* key, const String& value, bool found) {
+            String got;
+            bool   gotFound = false;
+            return snap_str(key, got, gotFound) && gotFound == found && (!found || got == value);
+        }
+    }  // namespace
+
+    void wifi_settings_snapshot_clear() {
+        wipe_string(wifi_snapshot.staPassword);
+        wipe_string(wifi_snapshot.apPassword);
+        wifi_snapshot = WifiSettingsSnapshot();
+    }
+
+    // 保存前调用；返回 false 表示快照不可靠，调用方应中止
+    // 保存（宁可不存，也不能存一半回不去）。
+    bool wifi_settings_snapshot() {
+        wifi_settings_snapshot_clear();
+        if (!Setting::_handle) {
+            return false;
+        }
+        WifiSettingsSnapshot snap;
+        if (!snap_str("Sta/SSID", snap.staSsid, snap.staSsidFound) ||
+            !snap_str("Sta/Password", snap.staPassword, snap.staPasswordFound) ||
+            !snap_str("AP/SSID", snap.apSsid, snap.apSsidFound) ||
+            !snap_str("AP/Password", snap.apPassword, snap.apPasswordFound)) {
+            return false;
+        }
+#    ifdef WIFI_OR_BLUETOOTH
+        esp_err_t err = nvs_get_i8(Setting::_handle, "Radio/Mode", &snap.radioMode);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            snap.radioModeFound = false;
+        } else if (err != ESP_OK) {
+            return false;
+        } else {
+            snap.radioModeFound = true;
+        }
+#    endif
+        snap.valid    = true;
+        wifi_snapshot = snap;
+        return true;
+    }
+
+    // 任一保存/校验步骤失败后调用：整套恢复到快照并 commit，
+    // 再 load() 同步各 Setting 的 RAM 值（_current/_stored），
+    // 否则 _storedValue 与 NVS 不一致，之后设回旧值会被误判
+    // "已存储"跳过写入。直写 NVS 而不用 setStringValue：空
+    // 密码会被最小长度拒、默认值会被改成擦键、机器非 Idle
+    // 时 check() 还会拒写，回滚不能被这些挡住。
+    bool wifi_settings_rollback() {
+        if (!wifi_snapshot.valid || !Setting::_handle) {
+            return false;
+        }
+        bool ok = true;
+        ok &= restore_str("Sta/SSID", wifi_snapshot.staSsid, wifi_snapshot.staSsidFound);
+        ok &= restore_str("Sta/Password", wifi_snapshot.staPassword, wifi_snapshot.staPasswordFound);
+        ok &= restore_str("AP/SSID", wifi_snapshot.apSsid, wifi_snapshot.apSsidFound);
+        ok &= restore_str("AP/Password", wifi_snapshot.apPassword, wifi_snapshot.apPasswordFound);
+#    ifdef WIFI_OR_BLUETOOTH
+        if (wifi_snapshot.radioModeFound) {
+            ok &= nvs_set_i8(Setting::_handle, "Radio/Mode", wifi_snapshot.radioMode) == ESP_OK;
+        } else {
+            esp_err_t err = nvs_erase_key(Setting::_handle, "Radio/Mode");
+            ok &= err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
+        }
+#    endif
+        // 即使个别键恢复失败也 commit，把已暂存的恢复刷盘，
+        // 不能留给下一次无关 commit 顺带生效一半。
+        ok &= nvs_commit(Setting::_handle) == ESP_OK;
+        wifi_sta_ssid->load();
+        wifi_sta_password->load();
+        wifi_ap_ssid->load();
+        wifi_ap_password->load();
+#    ifdef WIFI_OR_BLUETOOTH
+        wifi_radio_mode->load();
+#    endif
+        ok &= verify_str("Sta/SSID", wifi_snapshot.staSsid, wifi_snapshot.staSsidFound);
+        ok &= verify_str("Sta/Password", wifi_snapshot.staPassword, wifi_snapshot.staPasswordFound);
+        ok &= verify_str("AP/SSID", wifi_snapshot.apSsid, wifi_snapshot.apSsidFound);
+        ok &= verify_str("AP/Password", wifi_snapshot.apPassword, wifi_snapshot.apPasswordFound);
+#    ifdef WIFI_OR_BLUETOOTH
+        int8_t    mode = 0;
+        esp_err_t err  = nvs_get_i8(Setting::_handle, "Radio/Mode", &mode);
+        ok &= wifi_snapshot.radioModeFound ? (err == ESP_OK && mode == wifi_snapshot.radioMode)
+                                           : err == ESP_ERR_NVS_NOT_FOUND;
+#    endif
+        if (ok) {
+            wifi_settings_snapshot_clear();
+            grbl_send(CLIENT_ALL, "[MSG:WiFi settings rolled back]\r\n");
+        } else {
+            // 保留快照，调用方可重试；日志明说没回干净。
+            grbl_send(CLIENT_ALL, "[MSG:WiFi settings rollback failed]\r\n");
+        }
+        return ok;
+    }
 
     //just simple helper to convert mac address to string
     char* WiFiConfig::mac2str(uint8_t mac[8]) {
@@ -314,7 +490,9 @@ namespace WebUI {
      */
 
     bool WiFiConfig::StartSTA() {
-        //stop active service
+        //stop active service（DNS 不在 wifi_services 里，
+        //切 STA 必须单独停，否则继续用旧 AP IP 应答）
+        stop_captive_dns();
         wifi_services.end();
         //Sanity check
         if ((WiFi.getMode() == WIFI_STA) || (WiFi.getMode() == WIFI_AP_STA)) {
@@ -367,7 +545,9 @@ namespace WebUI {
      */
 
     bool WiFiConfig::StartAP() {
-        //stop active services
+        //stop active services（先释放旧 DNS socket，
+        //wifi_services.begin() 里才能用新 AP IP 重新 start）
+        stop_captive_dns();
         wifi_services.end();
         //Sanity check
         if ((WiFi.getMode() == WIFI_STA) || (WiFi.getMode() == WIFI_AP_STA)) {
@@ -498,6 +678,7 @@ namespace WebUI {
         if ((WiFi.getMode() == WIFI_AP) || (WiFi.getMode() == WIFI_AP_STA)) {
             WiFi.softAPdisconnect(true);
         }
+        stop_captive_dns();  // end() 走这里：停 DNS 并释放 UDP 53
         wifi_services.end();
         WiFi.enableSTA(false);
         WiFi.enableAP(false);
@@ -509,7 +690,9 @@ namespace WebUI {
      * begin WiFi setup
      */
     void WiFiConfig::begin() {
-        //stop active services
+        //stop active services（含 captive portal DNS，
+        //下面 StartAP/StartSTA 里还会再停一次，幂等）
+        stop_captive_dns();
         wifi_services.end();
         //setup events
         if (!_events_registered) {

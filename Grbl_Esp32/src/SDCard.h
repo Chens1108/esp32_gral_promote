@@ -81,6 +81,14 @@ SDState  get_sd_state(bool refresh);
 // 再 set_sd_state 占用的两步写法中间会被另一任务插队，必须用这个。
 // 成功后由占用方负责 set_sd_state(SDState::Idle) 释放。
 bool     sd_try_claim(SDState busy);
+// 挂载代次：每次成功挂载 +1（卸载不减）。上层缓存（字体库
+// 发现结果等）记下生成时的代次，换卡/重挂后代次变了就失效，
+// 不会拿旧卡的目录当新卡的。0 = 从未挂载成功。
+uint32_t sd_card_generation();
+// 卡身份：CID（厂商/产品名/序列号/日期）+ 容量的哈希，同一张
+// 卡跨重启/重挂不变，换卡就变。持久化缓存（字数）按它区分
+// 卡，避免同路径同大小的另一张卡吃旧数。未挂载为 0。
+uint32_t sd_card_id();
 const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
 // 删文件/删目录后容量缓存失效（上传释放已自动失效，删除走
 // BusyParsing 不失效，3 秒内查剩余空间会低估、误报卡满）。

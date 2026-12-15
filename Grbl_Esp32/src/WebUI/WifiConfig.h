@@ -117,4 +117,10 @@ namespace WebUI {
     };
 
     extern WiFiConfig wifi_config;
+
+    // WiFi 设置保存的完整快照/回滚（实现见 WifiConfig.cpp）：
+    // 保存前 snapshot，任一步失败 rollback，成功 snapshot_clear。
+    bool wifi_settings_snapshot();
+    bool wifi_settings_rollback();
+    void wifi_settings_snapshot_clear();
 }

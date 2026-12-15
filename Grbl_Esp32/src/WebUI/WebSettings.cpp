@@ -1106,12 +1106,28 @@ namespace WebUI {
         if (!probe.fromString(ip) || !probe.fromString(netmask) || !probe.fromString(gateway)) {
             return Error::InvalidValue;
         }
-        Error err = wifi_sta_ip->setStringValue(ip);
+        // getStringValue 返回共享静态缓冲，逐个拷出来再取下一个
+        String oldIp      = wifi_sta_ip->getStringValue();
+        String oldNetmask = wifi_sta_netmask->getStringValue();
+        String oldGateway = wifi_sta_gateway->getStringValue();
+        Error  err        = wifi_sta_ip->setStringValue(ip);
         if (err == Error::Ok) {
             err = wifi_sta_netmask->setStringValue(netmask);
         }
         if (err == Error::Ok) {
             err = wifi_sta_gateway->setStringValue(gateway);
+        }
+        if (err != Error::Ok) {
+            // 中途 NVS 失败不能留半套静态 IP（新 IP+旧掩码/
+            // 网关重启后连不上且无从判断），整套恢复旧值；
+            // 恢复本身失败也返回原始错误，不假报成功。
+            char buf[16];
+            oldGateway.toCharArray(buf, sizeof(buf));
+            wifi_sta_gateway->setStringValue(buf);
+            oldNetmask.toCharArray(buf, sizeof(buf));
+            wifi_sta_netmask->setStringValue(buf);
+            oldIp.toCharArray(buf, sizeof(buf));
+            wifi_sta_ip->setStringValue(buf);
         }
         return err;
     }

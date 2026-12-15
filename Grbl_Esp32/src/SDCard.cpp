@@ -36,6 +36,7 @@ WebUI::AuthenticationLevel SD_auth_level = WebUI::AuthenticationLevel::LEVEL_GUE
 uint32_t                   sd_current_line_number;     // stores the most recent line number read from the SD
 static char                comment[LINE_BUFFER_SIZE];  // Line to be executed. Zero-terminated.
 extern volatile SDState    sd_state;  // 定义在文件后部，closeFile 需提前引用
+static bool                sd_release_claim(SDState expected);  // 定义在 sd_mux 处
 
 // attempt to mount the SD card
 /*bool sd_mount()
@@ -149,14 +150,22 @@ void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
     listDirBudget(fs, dirname, levels, client, budget);
 }
 
+// BusyPrinting 占用是不是 openFile 这边拿的。closeFile 靠它
+// 判断"释放的是不是自己那份"：只看 sd_state 不够，占用被
+// 释放后别人重新 claim 成别的 Busy 状态时，旧 closeFile 无
+// 条件 set Idle 会把别人的占用踩掉、放第三个任务进来并发碰卡。
+static bool sd_print_claim_owned = false;
+
 boolean openFile(fs::FS& fs, const char* path) {
     // 先原子占用再开文件：调用方查完 Idle 到这里之间，网页任务
     // 可能已经占用 SD 在读/写，不能两边同时用。
     if (!sd_try_claim(SDState::BusyPrinting)) {
         return false;
     }
+    sd_print_claim_owned = true;
     if (sd_path_bad(path)) {
-        set_sd_state(SDState::Idle);
+        sd_print_claim_owned = false;
+        sd_release_claim(SDState::BusyPrinting);
         return false;
     }
     myFile = fs.open(path);
@@ -166,7 +175,8 @@ boolean openFile(fs::FS& fs, const char* path) {
         if (myFile) {
             myFile.close();
         }
-        set_sd_state(SDState::Idle);
+        sd_print_claim_owned = false;
+        sd_release_claim(SDState::BusyPrinting);
         //report_status_message(Error::FsFailedRead, CLIENT_SERIAL);
         return false;
     }
@@ -178,23 +188,25 @@ boolean openFile(fs::FS& fs, const char* path) {
 }
 
 boolean closeFile() {
-    if (!myFile) {
-        // 句柄已失效但状态还占着 BusyPrinting 时必须释放，
-        // 否则 SD 永久忙、网页所有 SD 接口都进不来。
-        if (sd_state == SDState::BusyPrinting) {
-            SD_ready_next          = false;
-            sd_current_line_number = 0;
-            sd_line_reset();
-            set_sd_state(SDState::Idle);
-            return true;
-        }
-        return false;
+    if (!sd_print_claim_owned && !myFile) {
+        return false;  // 没占过/已关过：别人的占用绝不碰
     }
+    bool owned             = sd_print_claim_owned;
+    sd_print_claim_owned   = false;
     SD_ready_next          = false;
     sd_current_line_number = 0;
     sd_line_reset();
-    myFile.close();  // 状态还是 BusyPrinting 时关，别人抢不进来
-    set_sd_state(SDState::Idle);
+    if (myFile) {
+        myFile.close();
+    }
+    // 只释放自己那份占用，且仅当状态仍是 BusyPrinting（原子
+    // 查-改，见 sd_release_claim）。句柄已失效但占用还在时
+    // 同样走这里释放，不会永久忙；占用已被释放、状态变成
+    // 别人的 BusyUploading/BusyParsing/BusyReading 或
+    // Idle/NotPresent 时不踩，别人继续独占。
+    if (owned) {
+        sd_release_claim(SDState::BusyPrinting);
+    }
     // 不卸载：保持挂载，下次访问免重挂（见 SDCard.h end() 说明）。
     // 拔卡由 get_sd_state 探活发现后真卸载。
     return true;
@@ -308,6 +320,9 @@ const char* sd_last_mount_error() {
 // -> 注册 VFS /sd。每次 begin() 都是一套全新初始化，和 FluidNC 一样。
 static sdmmc_card_t* sd_card             = NULL;
 static volatile bool sd_mounted          = false;
+// 挂载代次与卡身份，见 SDCard.h sd_card_generation/sd_card_id。
+static volatile uint32_t sd_card_gen    = 0;
+static volatile uint32_t sd_card_id_val = 0;
 // 挂载/卸载进行中标志。网页处理跑在 clientCheckTask、$SD/Run 等
 // 命令跑在主任务，两个核真并发：不互斥的话两边同时 begin()，
 // 输的一方拿到 INVALID_STATE 后调 unmount 清理，会把赢家刚挂好
@@ -395,6 +410,52 @@ bool sd_try_claim(SDState busy) {
     }
     portEXIT_CRITICAL(&sd_mux);
     return ok;
+}
+
+// 原子地"状态还是我占的那个 Busy 才释放回 Idle"。closeFile
+// 用：占用已被释放并被别人重新 claim 时状态对不上，不踩
+// 别人的占用。分开查 sd_state 再 set_sd_state 中间有窗口。
+static bool sd_release_claim(SDState expected) {
+    bool ok = false;
+    portENTER_CRITICAL(&sd_mux);
+    if (sd_state == expected) {
+        sd_state = SDState::Idle;
+        ok       = true;
+    }
+    portEXIT_CRITICAL(&sd_mux);
+    return ok;
+}
+
+uint32_t sd_card_generation() {
+    return sd_card_gen;
+}
+
+uint32_t sd_card_id() {
+    return sd_mounted ? sd_card_id_val : 0;
+}
+
+// CID+容量哈希出卡身份。压到 31 位：字数缓存落盘用十进制
+// 文本、读回走 String::toInt()（有符号 32 位），超了会溢出。
+static uint32_t sd_compute_card_id(const sdmmc_card_t* card) {
+    uint32_t hash = 2166136261u;
+    auto     mix  = [&hash](uint32_t v) {
+        for (int i = 0; i < 4; i++) {
+            hash = (hash ^ (v & 0xff)) * 16777619u;
+            v >>= 8;
+        }
+    };
+    mix((uint32_t)card->cid.mfg_id);
+    mix((uint32_t)card->cid.oem_id);
+    for (int i = 0; i < 8; i++) {  // name[8] 不保证 NUL 结尾
+        hash = (hash ^ (uint8_t)card->cid.name[i]) * 16777619u;
+    }
+    mix((uint32_t)card->cid.revision);
+    mix((uint32_t)card->cid.serial);
+    mix((uint32_t)card->cid.date);
+    mix((uint32_t)card->csd.capacity);
+    mix((uint32_t)card->csd.sector_size);
+    hash &= 0x7fffffffu;
+    return hash ? hash : 1;
 }
 
 SdMmcFS::SdMmcFS() : ::fs::FS(std::shared_ptr<::fs::FSImpl>(new VFSImpl())) {}
@@ -559,6 +620,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         // 此时它只会回 INVALID_STATE，无副作用。
         esp_vfs_fat_sdmmc_unmount();
         sd_card           = NULL;
+        sd_card_id_val    = 0;
         sd_last_mount_err = err;
         snprintf(sd_mount_error, sizeof(sd_mount_error),
                  "sdmmc mount failed: %s (0x%x) at %lu kHz", esp_err_to_name(err),
@@ -573,6 +635,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         _impl->mountpoint(NULL);
         esp_vfs_fat_sdmmc_unmount();
         sd_card           = NULL;
+        sd_card_id_val    = 0;
         sd_last_mount_err = ESP_ERR_INVALID_RESPONSE;  // 非超时：继续降频阶梯
         snprintf(sd_mount_error, sizeof(sd_mount_error),
                  "SD read verify failed at %lu kHz", (unsigned long)freq_khz);
@@ -580,6 +643,13 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         return false;
     }
     sd_mounted            = true;
+    // 新挂载 = 新代次（哪怕同一张卡重挂）：上层发现缓存据此
+    // 失效重扫，不会把拔卡前的目录当现在的。卡身份同卡不变，
+    // 字数持久缓存重插同卡仍可命中、换卡自动对不上。
+    sd_card_id_val        = sd_compute_card_id(sd_card);
+    if (++sd_card_gen == 0) {
+        sd_card_gen = 1;  // 回绕跳过 0（0 表示从未挂载）
+    }
     sd_mounted_freq_khz   = freq_khz;
     sd_last_good_freq_khz = freq_khz;
     sd_suspect_freq_khz   = 0;
@@ -602,6 +672,7 @@ void SdMmcFS::unmountBody() {
     _impl->mountpoint(NULL);
     esp_vfs_fat_sdmmc_unmount();
     sd_card             = NULL;
+    sd_card_id_val      = 0;  // 代次不减，下次挂载再 +1
     sd_mounted          = false;
     sd_mounted_freq_khz = 0;
     sd_last_ok_ms       = 0;

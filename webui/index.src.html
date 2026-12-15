@@ -1998,11 +1998,14 @@
           }
         },
         /* ---- 字体库管理 + WiFi 配置 ---- */
-        async listFontLibs() {
+        async listFontLibs(poll) {
           try {
             // 固件字数统计有时间预算、未数完回 glyphsPending，
-            // 网页再轮询续数，不再一个请求堵几分钟
-            const res = await fetchWithTimeout("/fonts/list", 30000);
+            // 网页再轮询续数，不再一个请求堵几分钟。轮询降到
+            // 与分片同级（prio 2）：手动刷新仍优先，但续数
+            // 轮询不能一直插队饿死排队中的字体分片加载
+            const res = await fetchWithTimeout("/fonts/list", 30000,
+              poll ? { prio: 2 } : undefined);
             if (!res.ok) throw new Error("HTTP " + res.status);
             return { ok: true, data: await res.json() };
           } catch (err) {
@@ -5038,6 +5041,11 @@
       function clearFontCaches(clearStrokes) {
         fontGen++;
         shardCache.clear(); latinCache.clear(); clearFontFailures();
+        // 在途任务不取消（shardQueue 仍串行收尾），但从 pending
+        // 摘掉：切换/刷新后的新查字不能再吃旧源的在途结果，
+        // 旧任务靠 fontGen 代次丢弃回填（loadShard/loadLatin）；
+        // 代价是同分片可能重复拉一次，正确性优先
+        strokePending.clear(); shardPending.clear(); latinPending.clear();
         builtinCache.clear(); advanceCache.clear(); layoutStale = true;
         if (clearStrokes) { strokeCache.clear(); strokeVersion++; }
         else {
@@ -5281,13 +5289,19 @@
         const el = $("fontStatus");
         if (!el) return;
         clearTimeout(el._hideTimer);
-        if (!text) { el.hidden = true; el.textContent = ""; return; }
+        if (!text) {
+          el.hidden = true; el.textContent = ""; el._statusText = "";
+          return;
+        }
+        // 非阻塞横幅：同一提示关掉后不再循环弹出（SD 未插等）
+        if (isError && dismissedFontStatus.has(text)) {
+          el.hidden = true; el._statusText = ""; return;
+        }
+        el._statusText = text; // 供加载提示按文案认领/清除，防误清新提示
         // 错误提醒显示 5 秒自动消失，不常驻挡纸面（日志里有详情）
         if (isError) {
           el._hideTimer = setTimeout(() => { el.hidden = true; }, 5000);
         }
-        // 非阻塞横幅：同一提示关掉后不再循环弹出（SD 未插等）
-        if (isError && dismissedFontStatus.has(text)) { el.hidden = true; return; }
         el.hidden = false;
         el.classList.toggle("error", !!isError);
         if (!showRetry) { el.textContent = text; return; }
@@ -5298,8 +5312,8 @@
         btn.type = "button";
         btn.textContent = "重试";
         btn.addEventListener("click", () => {
-          // 清掉失败标记后重新走完整加载 + 排版（不清 pending，
-          // 在途请求靠代次/identity 收尾，清掉会重复发请求）
+          // 清掉失败标记后重新走完整加载 + 排版（pending 一并
+          // 摘掉，在途旧请求靠代次丢弃结果，不回填缓存）
           clearFontCaches(false);
           flashFontFailAt = 0;
           fontStatusInfo = null;
@@ -5373,17 +5387,57 @@
             // 计时从队列放行、真正发出请求时开始，排队不算。
             const timer = setTimeout(() => ctrl.abort(), ms || 30000);
             try {
-              const res = await fetch(url,
-                Object.assign({}, opts, { signal: ctrl.signal }));
-              if (opts.stream) return res;  // 调用方限量读后取消
-              const buf = await res.arrayBuffer();
+              const fetchOpts = Object.assign({}, opts,
+                { signal: ctrl.signal });
+              delete fetchOpts.prio; delete fetchOpts.stream;
+              delete fetchOpts.streamCap;
+              const res = await fetch(url, fetchOpts);
               const headers = new Headers();
               res.headers.forEach((v, k) => headers.set(k, v));
+              if (opts.stream) {
+                // 限量读也必须在队列内读完才放行：旧写法拿到
+                // 响应头就释放队列，body 还在流式发送时下一个
+                // 请求已发出，在单线程固件上排队白耗自己的超时。
+                // 读满上限即取消，截断标记放响应头给调用方
+                const cap = opts.streamCap || 65536;
+                let buf, truncated = false;
+                if (res.body && res.body.getReader) {
+                  const reader = res.body.getReader();
+                  const chunks = [];
+                  let total = 0;
+                  for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    total += value.length;
+                    if (total > cap) {
+                      chunks.push(value.subarray(0,
+                        value.length - (total - cap)));
+                      truncated = true;
+                      try { await reader.cancel(); } catch (e) { /* 忽略 */ }
+                      break;
+                    }
+                    chunks.push(value);
+                  }
+                  buf = new Uint8Array(Math.min(total, cap));
+                  let off = 0;
+                  for (const c of chunks) { buf.set(c, off); off += c.length; }
+                } else {
+                  buf = new Uint8Array(await res.arrayBuffer());
+                  if (buf.length > cap) {
+                    buf = buf.subarray(0, cap); truncated = true;
+                  }
+                }
+                headers.set("X-WM-Truncated", truncated ? "1" : "0");
+                return new Response(
+                  (res.status === 204 || res.status === 304) ? null : buf,
+                  { status: res.status, statusText: res.statusText, headers });
+              }
+              const buf = await res.arrayBuffer();
               return new Response(
                 (res.status === 204 || res.status === 304) ? null : buf,
                 { status: res.status, statusText: res.statusText, headers });
             } finally {
-              if (!opts.stream) clearTimeout(timer);
+              clearTimeout(timer);
             }
           } });
           fwHttpPump();
@@ -5593,6 +5647,7 @@
         if (fontRecentlyFailed("latin|" + libPath)) {
           return Promise.resolve(null);
         }
+        const gen = fontGen;
         // 与分片共用串行队列：latin 与 medians 并发拉取时
         // 固件 SD claim 只能进一个，另一个等 4 秒超时误报失败
         const task = shardQueue.then(async () => {
@@ -5605,6 +5660,8 @@
           if (!res.ok) throw new Error("latin.json HTTP " + res.status);
           const data = await res.json();
           if (!data || typeof data !== "object") throw new Error("latin.json 格式不对");
+          // 加载期间切库/刷新过：旧卡数据不回填缓存、不动全局表
+          if (gen !== fontGen) return data;
           latinCache.set(libPath, data);
           while (latinCache.size > 8) {
             latinCache.delete(latinCache.keys().next().value);
@@ -5615,8 +5672,9 @@
           }
           return data;
         }).catch((err) => {
-          // 忙/未挂载是暂时状态，不进 60 秒负缓存
-          if (!(fontStatusInfo && (fontStatusInfo.busy
+          // 忙/未挂载是暂时状态，不进 60 秒负缓存；代次已变
+          // （切库/刷新清过负缓存）也不回填，免得新源被旧失败压住
+          if (gen === fontGen && !(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             fontFailAt.set("latin|" + libPath, Date.now());
           }
@@ -5658,6 +5716,12 @@
         if (fontRecentlyFailed("shard|" + key)) {
           return Promise.resolve(null);
         }
+        const gen = fontGen;
+        const loadingText = "加载笔画分片 medians/" + name + ".json…";
+        const clearLoading = () => {
+          const el = $("fontStatus");
+          if (el && el._statusText === loadingText) setFontStatus(null);
+        };
         const task = shardQueue.then(async () => {
           if (shardCache.has(key)) return shardCache.get(key);
           const isPrimary = fontLibPath(fontPrimary) === libPath;
@@ -5673,7 +5737,7 @@
             throw new Error("缺分片 medians/" + name + ".json");
           }
           if (fontLibPath(fontPrimary) === libPath) {
-            setFontStatus("加载笔画分片 medians/" + name + ".json…");
+            setFontStatus(loadingText);
           }
           const res = await fetchWithTimeout(
             fontLibUrl(libPath, "medians/" + name + ".json"), 120000);
@@ -5682,24 +5746,33 @@
           if (!data || typeof data !== "object" || Array.isArray(data)) {
             throw new Error("medians/" + name + ".json 格式不对");
           }
-          shardCache.set(key, data);
-          // 上限约两个库的分片：多库来回切换时旧分片 JSON
-          // 全驻留会吃掉手机内存，淘汰最旧的（笔画缓存里
-          // 已查到的字形引用不受影响）
-          while (shardCache.size > 18) {
-            shardCache.delete(shardCache.keys().next().value);
+          // 加载期间切库/换卡刷新过：旧分片不回填缓存
+          if (gen === fontGen) {
+            shardCache.set(key, data);
+            // 上限约两个库的分片：多库来回切换时旧分片 JSON
+            // 全驻留会吃掉手机内存，淘汰最旧的（笔画缓存里
+            // 已查到的字形引用不受影响）
+            while (shardCache.size > 18) {
+              shardCache.delete(shardCache.keys().next().value);
+            }
           }
-          if (fontLibPath(fontPrimary) === libPath) setFontStatus(null);
+          // 按文案认领清除：切到次要库后成功也要清掉加载提示，
+          // 旧写法只在仍是主要库时清，提示会常驻纸面
+          clearLoading();
           return data;
         }).catch((err) => {
-          if (!(fontStatusInfo && (fontStatusInfo.busy
+          if (gen === fontGen && !(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             fontFailAt.set("shard|" + key, Date.now());
           }
           if (fontStatusInfo && (fontStatusInfo.busy
-              || !fontStatusInfo.mounted)) return null; // 暂时状态静默
+              || !fontStatusInfo.mounted)) {
+            clearLoading();
+            return null; // 暂时状态静默
+          }
           // 次要库失败只记日志不弹横幅；主要库失败弹重试
           if (fontLibPath(fontPrimary) !== libPath) {
+            clearLoading();
             log("warn", fontLibName("sd:" + libPath) + " 分片失败："
               + err.message);
             return null;
@@ -6981,6 +7054,11 @@
         if (token !== strokeRefreshToken) return;
         reportMissingSummary(text);
         drawPreview();
+        // SD 分片刚加载完：字体样式预览此前按未加载渲染
+        // （noFetch 只用缓存），补刷一次免得一直显示「未加载」
+        if (typeof refreshFontPreview === "function") {
+          refreshFontPreview().catch(() => {});
+        }
       }
 
       /* ---------------- 前端生成 G-code ---------------- */
@@ -7600,7 +7678,10 @@
       }
       function scheduleStrokeRefresh() {
         clearTimeout(writeTextTimer);
-        writeTextTimer = setTimeout(refreshStrokes, 200);
+        writeTextTimer = setTimeout(() => {
+          refreshStrokes().catch((err) => log("err",
+            "笔画加载失败：" + (err && err.message ? err.message : err)));
+        }, 200);
       }
       // 文档解析等外部来源把文字填入纸面（同样可继续编辑）。
       // 带富文本格式（.docx/.doc）时文字原样填入（空格/空段落
@@ -8122,10 +8203,10 @@
       }
 
       $("btnGeneratePage").addEventListener("click", () => {
-        generateGcode({ scope: "page" });
+        generateGcode({ scope: "page" }).catch(() => {});
       });
       $("btnGenerateAll").addEventListener("click", () => {
-        generateGcode({ scope: "all" });
+        generateGcode({ scope: "all" }).catch(() => {});
       });
       // 页内确认弹窗（不用 window.confirm：iframe/部分浏览器会
       // 静默拦截原生弹窗直接返回 false，看起来像「不弹窗」）。
@@ -8275,6 +8356,11 @@
           }
           btn.textContent = "上传并启动中…";
           const result = await Backend.sendJob(gcode, filename);
+          // writing.gcode 已落 SD 根目录：文件列表缓存作废，
+          // 切到机器页能看到新文件，不用手动刷新
+          if (typeof fileListCache !== "undefined") {
+            fileListCache.delete("sd|/");
+          }
           if (result.ok) {
             setMachineStatus("书写中");
             setProgress(0, "书写中：" + filename);
@@ -8382,6 +8468,12 @@
 
       // 流式读文本，上限 cap 字节，超限取消剩余下载
       async function readTextCapped(res, cap) {
+        // fetchWithTimeout 的 stream 模式已在队列内限量读完，
+        // 截断与否看响应头，body 已是截断后的完整内容
+        const wmTrunc = res.headers && res.headers.get("X-WM-Truncated");
+        if (wmTrunc != null) {
+          return { text: await res.text(), truncated: wmTrunc === "1" };
+        }
         if (!res.body || !res.body.getReader) {
           const t = await res.text();
           return { text: t.slice(0, cap), truncated: t.length > cap };
@@ -8428,6 +8520,9 @@
         fileListLoading = true;
         try {
           await refreshFileListInner(force);
+        } catch (err) {
+          log("warn", "文件列表刷新失败："
+            + (err && err.message ? err.message : err));
         } finally {
           fileListLoading = false;
           if (fileListQueued) {
@@ -8602,7 +8697,7 @@
               } else {
                 try {
                   const res = await fetchWithTimeout(fileUrl(src, path), 60000,
-                    { stream: true, prio: 2 });
+                    { stream: true, streamCap: 65536, prio: 2 });
                   if (!res.ok) throw new Error("HTTP " + res.status);
                   const capped = await readTextCapped(res, 65536);
                   text = capped.text;
@@ -8997,7 +9092,7 @@
       // 轮询续数到完成为止，完成后只用缓存
       let fontLibsCache = null;
       let fontLibsRendered = false;
-      async function refreshFontLibs(force) {
+      async function refreshFontLibs(force, poll) {
         if (fontLibsLoading) {
           fontLibsQueued = true;
           if (force) fontLibsQueuedForce = true;
@@ -9005,7 +9100,10 @@
         }
         fontLibsLoading = true;
         try {
-          await refreshFontLibsInner(force);
+          await refreshFontLibsInner(force, poll);
+        } catch (err) {
+          log("warn", "字体库列表刷新失败："
+            + (err && err.message ? err.message : err));
         } finally {
           fontLibsLoading = false;
           if (fontLibsQueued) {
@@ -9016,21 +9114,25 @@
           }
         }
       }
-      async function refreshFontLibsInner(force) {
+      async function refreshFontLibsInner(force, poll) {
         const token = ++fontLibsToken;
         const listEl = $("fontLibList"), hint = $("fontLibHint");
         if (!force && fontLibsCache) {
           renderFontLibs(fontLibsCache, token);
           return;
         }
+        // 强制刷新（含字数轮询）先作废旧缓存：刷新途中切页签
+        // 回来走非强制路径时不能渲染旧的完整列表，还把轮询
+        // 的 token 顶掉导致字数停在半截
+        if (force) fontLibsCache = null;
         // 已有列表时刷新/轮询不清空，避免闪烁成「正在读取」
         if (!fontLibsRendered) {
           listEl.innerHTML = '<div class="sd-empty">正在读取（统计字数需扫分片，稍等）…</div>';
         }
-        const r = await Backend.listFontLibs();
+        const r = await Backend.listFontLibs(poll);
         if (token !== fontLibsToken) return;
         if (!r.ok) {
-          if (force) fontLibsCache = null;
+          fontLibsCache = null;
           listEl.textContent = "";
           const empty = document.createElement("div");
           empty.className = "sd-empty";
@@ -9040,6 +9142,17 @@
           fontLibsRendered = true;
           renderFontFilesBox(null);
           log("warn", "字体库列表失败：" + r.reason);
+          // 字数统计轮询中途一次失败不该把轮询打死、字数
+          // 永远停在「统计中」：无进展上限内隔 2 秒续轮询
+          if (fontLibsLastGlyphs >= 0 && fontLibsPolls < 120) {
+            fontLibsPolls++;
+            setTimeout(() => {
+              if (token === fontLibsToken) refreshFontLibs(true, true);
+            }, 2000);
+          } else {
+            fontLibsPolls = 0;
+            fontLibsLastGlyphs = -1;
+          }
           return;
         }
         const data = r.data || {};
@@ -9056,12 +9169,16 @@
         fontLibSdMounted = data.mounted !== false;
         syncFontUploadState();
         if (data.mounted === false) {
+          fontLibsPolls = 0; fontLibsLastGlyphs = -1;
           listEl.innerHTML = '<div class="sd-empty">未插 SD 卡，插卡后刷新。</div>';
           hint.textContent = "未插 SD 卡，字体库不能上传。";
           renderFontFilesBox(data);
           return;
         }
         if (data.busy) {
+          // 忙/未挂载中断轮询时清无进展计数，恢复后重新计，
+          // 别带着旧计数一回来就触顶停轮询
+          fontLibsPolls = 0; fontLibsLastGlyphs = -1;
           listEl.innerHTML = '<div class="sd-empty">SD 忙（书写进行中），结束后刷新。</div>';
           hint.textContent = "忙，稍后刷新。";
           renderFontFilesBox(data);
@@ -9079,7 +9196,7 @@
           fontLibsPolls = glyphTotal !== fontLibsLastGlyphs ? 0 : fontLibsPolls + 1;
           fontLibsLastGlyphs = glyphTotal;
           setTimeout(() => {
-            if (token === fontLibsToken) refreshFontLibs(true);
+            if (token === fontLibsToken) refreshFontLibs(true, true);
           }, 300);
         } else {
           fontLibsPolls = 0;
@@ -9116,12 +9233,13 @@
             if (!await confirmInPage("删除字体库 " + lib.name + "（" + lib.path
                 + "）？整库删除，无法恢复。", "删除")) return;
             del.disabled = true;
-            const d = await Backend.deleteFontLib(lib.lib);
+            const d = await Backend.deleteFontLib(lib.lib || lib.name);
             if (d.ok) {
               log("ok", "已删除字体库 " + lib.name);
               clearFontCaches(true);
               fontStatusInfo = null;
-              checkFontLibrary(true).then(() => refreshFontOptions());
+              checkFontLibrary(true).then(() => refreshFontOptions())
+                .catch(() => {});
               refreshFontLibs(true);
               refreshStrokes().catch(() => {});
             } else {
@@ -9230,7 +9348,8 @@
         if (done > 0) clearFontCaches(true);
         if (failed && done > 0) {
           fontStatusInfo = null;
-          checkFontLibrary(true).then(() => refreshFontOptions());
+          checkFontLibrary(true).then(() => refreshFontOptions())
+            .catch(() => {});
           refreshStrokes().catch(() => {});
         }
         if (!failed) {
@@ -9261,11 +9380,13 @@
         if (first && first.webkitRelativePath && !$("fontLibName").value.trim()) {
           $("fontLibName").value = first.webkitRelativePath.split("/")[0];
         }
-        uploadFontLib(e.target.files);
+        uploadFontLib(e.target.files).catch((err) =>
+          log("err", "字体库上传失败：" + (err && err.message ? err.message : err)));
         e.target.value = "";
       });
       $("fontLibFilesInput").addEventListener("change", (e) => {
-        uploadFontLib(e.target.files);
+        uploadFontLib(e.target.files).catch((err) =>
+          log("err", "字体库上传失败：" + (err && err.message ? err.message : err)));
         e.target.value = "";
       });
 
@@ -9526,7 +9647,8 @@
         } catch (err) { log("err", "图片解析失败：" + err.message); }
       }
       $("imgFileInput").addEventListener("change", (e) => {
-        insertImageFile(e.target.files && e.target.files[0]); e.target.value = "";
+        insertImageFile(e.target.files && e.target.files[0])
+          .catch(() => {}); e.target.value = "";
       });
       ["dragenter", "dragover"].forEach((ev) =>
         $("imgDropzone").addEventListener(ev, (e) => {
@@ -9538,7 +9660,7 @@
         }));
       $("imgDropzone").addEventListener("drop", (e) => {
         if (soloImg) { log("warn", "已有一张图片，删除后可再上传"); return; }
-        insertImageFile(e.dataTransfer.files[0]);
+        insertImageFile(e.dataTransfer.files[0]).catch(() => {});
       });
       // 尺寸锁定长宽比
       $("soloW").addEventListener("change", () => {
@@ -9805,16 +9927,6 @@
       window.addEventListener("orientationchange", () => {
         setTimeout(() => updatePreview(), 250);
       });
-      // WS 握手也要固件 Web 任务处理：等启动小接口跑完再连，
-      // 免得握手排在 font.bin 等大传输后面迟迟连不上；
-      // 最多等 6 秒，队列没空也先连（握手在固件侧排队）。
-      (async () => {
-        const t0 = Date.now();
-        while (!fwHttpIdle() && Date.now() - t0 < 6000) {
-          await new Promise((r) => setTimeout(r, 200));
-        }
-        Backend.connectStatus();
-      })();
       log("info", "就绪：主要字体 " + fontLibName(fontPrimary)
         + "，次要 " + fontLibName(fontSecondary));
       // 字体选择：选项随 SD 检测结果刷新（Flash + 各 SD 库）
@@ -9933,7 +10045,8 @@
         const pri = $("fontPrimary"), sec = $("fontSecondary");
         if (!pri || !sec) return;
         const libs = ((fontStatusInfo && fontStatusInfo.libraries) || [])
-          .slice().sort((a, b) => a.path.localeCompare(b.path));
+          .slice().sort((a, b) =>
+            String(a.path || "").localeCompare(String(b.path || "")));
         const build = (sel, allowNone) => {
           sel.innerHTML = "";
           const add = (value, label) => {
@@ -9986,9 +10099,11 @@
           // 主要库是 SD 时先加载其 latin（字宽以它为准）再重排；
           // 切回 Flash 恢复内置 latin 表，不残留 SD 库字宽
           const libPath = fontLibPath(fontPrimary);
-          if (libPath) await loadLatin(libPath);
-          else LATIN_GLYPHS = flashLatinGlyphs;
+          const latin = libPath ? await loadLatin(libPath) : null;
           if (token !== applyToken) return; // 已有更新的一次切换
+          // SD latin 加载失败时退回 Flash 表算字宽/字形，
+          // 不能残留上一个库的表（字宽全错）或空表（英文全缺）
+          if (!libPath || !latin) LATIN_GLYPHS = flashLatinGlyphs;
           builtinCache.clear(); advanceCache.clear(); layoutStale = true;
           log("info", "字体：主要 " + fontLibName(fontPrimary)
             + "，次要 " + fontLibName(fontSecondary));
@@ -10006,12 +10121,20 @@
           refreshFontOptions();
           refreshStrokes().catch(() => {});
         });
-        checkFontLibrary().then(() => refreshFontOptions());
+        checkFontLibrary().then(() => refreshFontOptions())
+          .catch(() => {});
       })();
-      loadFlashFont().then(() => {
+      loadFlashFont().then(async () => {
         const libPath = fontLibPath(fontPrimary);
-        if (libPath) return loadLatin(libPath).then(() => updatePreview());
-      });
+        if (!libPath) return;
+        const latin = await loadLatin(libPath);
+        // SD latin 失败退回 Flash 表，英文/数字不全缺
+        if (!latin) {
+          LATIN_GLYPHS = flashLatinGlyphs;
+          builtinCache.clear(); advanceCache.clear(); layoutStale = true;
+        }
+        updatePreview();
+      }).catch(() => {});
       refreshStrokes().catch((err) => {
         log("err", "笔画数据加载失败：" + (err && err.message ? err.message : err));
         setFontStatus("笔画加载失败，检查 SD 字体后重试", true, true);
@@ -10026,6 +10149,19 @@
           log("ok", "笔画就绪（" + loaded + " 字）");
         }
       });
+      // WS 握手也要固件 Web 任务处理：等启动小接口跑完再连，
+      // 免得握手排在 font.bin 等大传输后面迟迟连不上；最多等
+      // 6 秒，队列没空也先连（握手在固件侧排队）。必须放在
+      // 脚本末尾：启动请求（字体检测/font.bin/分片）都在上方
+      // 同步入队，放前面时队列还是空的、等待形同虚设，握手
+      // 会与启动接口并发抢单线程固件
+      (async () => {
+        const t0 = Date.now();
+        while (!fwHttpIdle() && Date.now() - t0 < 6000) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        Backend.connectStatus();
+      })();
     </script>
   </body>
 </html>
