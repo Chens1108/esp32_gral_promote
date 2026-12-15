@@ -592,6 +592,7 @@ namespace WebUI {
                 channel = DEFAULT_AP_CHANNEL;
             }
             WiFi.scanDelete();
+            WiFi.mode(WIFI_OFF);
         }
         WiFi.enableSTA(false);
         WiFi.mode(WIFI_AP);
@@ -626,34 +627,9 @@ namespace WebUI {
         }
         //Start AP（最大连接数 IDF3.2 上限就是 4，显式传满）
         if (WiFi.softAP(SSID.c_str(), (password.length() > 0) ? password.c_str() : NULL, channel, 0, 4)) {
-            // 回读后明确设 WPA2（IDF3.2 的 AP 配置无
-            // pairwise_cipher 字段，WPA2 即 AES/CCMP）、
-            // beacon 100ms、最大连接 4 再写回，确保不是
-            // WPA/WPA2 混合模式（Windows 对混合模式易掉线）。
-            // 此时还没有客户端连入，AP 内部重启无影响。
-            wifi_config_t conf;
-            if (esp_wifi_get_config(WIFI_IF_AP, &conf) == ESP_OK) {
-                conf.ap.max_connection  = 4;
-                conf.ap.beacon_interval = 100;
-                if (password.length() > 0) {
-                    conf.ap.authmode = WIFI_AUTH_WPA2_PSK;
-                }
-                esp_wifi_set_config(WIFI_IF_AP, &conf);
-            }
-            // 关 WiFi 休眠：AP 不省电，beacon/响应不迟到；
-            // 带宽锁 HT20，避免 HT40 占两个信道加重干扰；
-            // 功率 17dBm（默认 19.5）：近距离足够，减小发射
-            // 电流尖峰对 5V 供电的冲击和发热，掉线更少。
+            // 不在 softAP 启动后改 authmode/DHCP：3668c2f 后
+            // 热点可见但 Windows 无法连接，回退到原始启动方式。
             esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-            WiFi.setTxPower(WIFI_POWER_17dBm);
-            // DHCP 租期默认约 2 小时，续租失败/冲突时电脑会
-            // 掉线重连。延长到 24 小时（单位分钟），一次
-            // 书写任务内不会触发续租。须停 dhcps 改选项再启。
-            tcpip_adapter_dhcps_stop(TCPIP_ADAPTER_IF_AP);
-            uint32_t leaseMinutes = 24 * 60;
-            tcpip_adapter_dhcps_option(TCPIP_ADAPTER_OP_SET, TCPIP_ADAPTER_IP_ADDRESS_LEASE_TIME, &leaseMinutes, sizeof(leaseMinutes));
-            tcpip_adapter_dhcps_start(TCPIP_ADAPTER_IF_AP);
             grbl_sendf(CLIENT_ALL,
                        "\n[MSG:Local access point %s started, %s, channel %d]\r\n",
                        SSID.c_str(),
