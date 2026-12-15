@@ -55,6 +55,11 @@ enum class SDState : uint8_t {
     BusyPrinting  = 2,
     BusyUploading = 3,
     BusyParsing   = 4,
+    // 只读发送（字体分片/G-code 查看）：与 BusyUploading 分开，
+    // 否则每次读完释放都按"上传过"失效容量缓存，下次列表要
+    // 重扫 FAT 算空间；也避免状态语义误导。值 5 保证
+    // Serial.cpp 的 get_sd_state(false) < Busy 判断仍成立。
+    BusyReading   = 5,
 };
 
 extern bool                       SD_ready_next;  // Grbl has processed a line and is waiting for another
@@ -69,6 +74,11 @@ SDState  get_sd_state(bool refresh);
 // 成功后由占用方负责 set_sd_state(SDState::Idle) 释放。
 bool     sd_try_claim(SDState busy);
 const char* sd_last_mount_error();  // last mount failure reason, "" if mounted ok
+// 删文件/删目录后容量缓存失效（上传释放已自动失效，删除走
+// BusyParsing 不失效，3 秒内查剩余空间会低估、误报卡满）。
+void     sd_space_invalidate();
+// 脱机读是否因读错误/超长行停机（区别于正常 EOF）
+bool     sd_read_failed();
 // 开机后台挂载：System 初始化（user_outputs 已置高）后调用，
 // 先把 CS 拉高防误选，延时等电源稳定再在低优先级任务里挂载，
 // 用户打开网页时卡通常已挂好，不用在请求里现挂现等。

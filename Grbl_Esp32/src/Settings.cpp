@@ -2,6 +2,7 @@
 #include "WebUI/JSONEncoder.h"
 #include <map>
 #include <nvs.h>
+#include <errno.h>
 
 bool anyState() {
     return false;
@@ -13,7 +14,7 @@ bool idleOrAlarm() {
     return sys.state != State::Idle && sys.state != State::Alarm;
 }
 bool notCycleOrHold() {
-    return sys.state == State::Cycle && sys.state == State::Hold;
+    return sys.state == State::Cycle || sys.state == State::Hold;  // 原 && 恒假，Cycle/Hold 中也能列设置刷屏
 }
 
 Word::Word(type_t type, permissions_t permissions, const char* description, const char* grblName, const char* fullName) :
@@ -46,6 +47,10 @@ Setting::Setting(
     } else {
         // This is Donald Knuth's hash function from Vol 3, chapter 6.4
         char*    hashName = (char*)malloc(16);
+        if (!hashName) {  // 分配失败不能 sprintf 空指针；退回全名（NVS 可能拒，至少不崩）
+            _keyName = _fullName;
+            return;
+        }
         uint32_t hash     = len;
         for (const char* s = fullName; *s; s++) {
             hash = ((hash << 5) ^ (hash >> 27)) ^ (*s);
@@ -136,14 +141,18 @@ Error IntSetting::setStringValue(char* s) {
     if (err != Error::Ok) {
         return err;
     }
-    char*   endptr;
-    int32_t convertedValue = strtol(s, &endptr, 10);
-    if (endptr == s || *endptr != '\0') {
+    char* endptr;
+    errno                = 0;
+    long parsed          = strtol(s, &endptr, 10);
+    if (errno == ERANGE || endptr == s || *endptr != '\0') {
         return Error::BadNumberFormat;
     }
-    if (convertedValue < _minValue || convertedValue > _maxValue) {
+    if (parsed < _minValue || parsed > _maxValue) {
         return Error::NumberRange;
     }
+    int32_t convertedValue = (int32_t)parsed;
+    int32_t prevCurrent    = _currentValue;
+    int32_t prevStored     = _storedValue;
 
     // If we don't see the NVM state, we have to make this the live value:
     if (!_currentIsNvm) {
@@ -156,11 +165,15 @@ Error IntSetting::setStringValue(char* s) {
             _storedValue = _currentIsNvm ? std::numeric_limits<int32_t>::min() : convertedValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, convertedValue)) {
+                _currentValue = prevCurrent;  // 写失败不假装已生效，重试同值也不能被"已存储"跳过
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = convertedValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -207,12 +220,12 @@ AxisMaskSetting::AxisMaskSetting(const char*   description,
                                  int32_t       defVal,
                                  bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker),
-    _defaultValue(defVal), _currentValue(defVal) {}
+    _defaultValue(defVal), _currentValue(defVal), _storedValue(-1) {}
 
 void AxisMaskSetting::load() {
     esp_err_t err = nvs_get_i32(_handle, _keyName, &_storedValue);
-    if (err) {
-        _storedValue  = -1;
+    if (err || _storedValue < 0 || _storedValue >= (1 << MAX_N_AXIS)) {
+        _storedValue  = -1;  // 越界掩码（NVS 损坏）回落默认，防方向/回零掩码乱位
         _currentValue = _defaultValue;
     } else {
         _currentValue = _storedValue;
@@ -239,7 +252,12 @@ Error AxisMaskSetting::setStringValue(char* s) {
     if (*s == '\0') {
         convertedValue = 0;
     } else {
-        convertedValue = strtol(s, &endptr, 10);
+        errno          = 0;
+        long parsed    = strtol(s, &endptr, 10);
+        if (errno == ERANGE) {
+            return Error::BadNumberFormat;
+        }
+        convertedValue = (int32_t)parsed;
         if (endptr == s || *endptr != '\0') {
             // Try to convert as an axis list
             convertedValue = 0;
@@ -253,18 +271,27 @@ Error AxisMaskSetting::setStringValue(char* s) {
             }
         }
     }
-    _currentValue = convertedValue;
+    if (convertedValue < 0 || convertedValue >= (1 << MAX_N_AXIS)) {
+        return Error::NumberRange;  // 负数/超轴数掩码以前直接落盘
+    }
+    int32_t prevCurrent = _currentValue;
+    int32_t prevStored  = _storedValue;
+    _currentValue       = convertedValue;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
             _storedValue = _currentValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, _currentValue)) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -316,7 +343,7 @@ FloatSetting::FloatSetting(const char*   description,
                            float         maxVal,
                            bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker),
-    _defaultValue(defVal), _currentValue(defVal), _minValue(minVal), _maxValue(maxVal) {}
+    _defaultValue(defVal), _currentValue(defVal), _storedValue(defVal), _minValue(minVal), _maxValue(maxVal) {}
 
 void FloatSetting::load() {
     union {
@@ -352,15 +379,17 @@ Error FloatSetting::setStringValue(char* s) {
     }
 
     float   convertedValue;
-    uint8_t len    = strlen(s);
+    size_t  len    = strlen(s);  // uint8_t 时 >255 字符长度回绕，可能误判格式正确
     uint8_t retlen = 0;
     if (!read_float(s, &retlen, &convertedValue) || retlen != len) {
         return Error::BadNumberFormat;
     }
-    if (convertedValue < _minValue || convertedValue > _maxValue) {
-        return Error::NumberRange;
+    if (!(convertedValue >= _minValue) || convertedValue > _maxValue) {
+        return Error::NumberRange;  // !(>=) 同时挡 NaN
     }
-    _currentValue = convertedValue;
+    float prevCurrent = _currentValue;
+    float prevStored  = _storedValue;
+    _currentValue     = convertedValue;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
@@ -372,11 +401,15 @@ Error FloatSetting::setStringValue(char* s) {
             } v;
             v.fval = _currentValue;
             if (nvs_set_i32(_handle, _keyName, v.ival)) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -432,7 +465,7 @@ void StringSetting::load() {
         _currentValue = _defaultValue;
         return;
     }
-    if (len == 0 || len > 256) {
+    if (len == 0 || len > 256 || (_maxLength > 0 && len - 1 > (size_t)_maxLength)) {
         // 长度异常（NVS 损坏）不能拿去开 VLA 栈缓冲
         _storedValue  = _defaultValue;
         _currentValue = _defaultValue;
@@ -459,25 +492,33 @@ void StringSetting::setDefault() {
 }
 
 Error StringSetting::setStringValue(char* s) {
-    if (_minLength && _maxLength && (strlen(s) < _minLength || strlen(s) > _maxLength)) {
+    // min/max 独立生效：旧写法任一为 0 就全不查，超长 SSID/密码能落盘
+    if ((_minLength > 0 && (int)strlen(s) < _minLength) ||
+        (_maxLength > 0 && (int)strlen(s) > _maxLength)) {
         return Error::BadNumberFormat;
     }
     Error err = check(s);
     if (err != Error::Ok) {
         return err;
     }
-    _currentValue = s;
+    String prevCurrent = _currentValue;
+    String prevStored  = _storedValue;
+    _currentValue      = s;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
             _storedValue = _defaultValue;
         } else {
             if (nvs_set_str(_handle, _keyName, _currentValue.c_str())) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -521,7 +562,7 @@ EnumSetting::EnumSetting(const char*   description,
                          enum_opt_t*   opts,
                          bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker),
-    _defaultValue(defVal), _options(opts) {}
+    _defaultValue(defVal), _storedValue(-1), _currentValue(defVal), _options(opts) {}
 
 void EnumSetting::load() {
     esp_err_t err = nvs_get_i8(_handle, _keyName, &_storedValue);
@@ -571,10 +612,10 @@ Error EnumSetting::setStringValue(char* s) {
         if (!s || !*s) {
             return Error::BadNumberFormat;
         }
-        char*   endptr;
-        uint8_t num = strtol(s, &endptr, 10);
-        // Disallow non-numeric characters in string
-        if (*endptr) {
+        char* endptr;
+        errno    = 0;
+        long num = strtol(s, &endptr, 10);  // 不能截 uint8_t："256" 会回绕成选项 0 落盘
+        if (errno == ERANGE || endptr == s || *endptr) {
             return Error::BadNumberFormat;
         }
         for (it = _options->begin(); it != _options->end(); it++) {
@@ -586,7 +627,9 @@ Error EnumSetting::setStringValue(char* s) {
             return Error::BadNumberFormat;
         }
     }
-    _currentValue = it->second;
+    int8_t prevCurrent = _currentValue;
+    int8_t prevStored  = _storedValue;
+    _currentValue      = it->second;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
@@ -597,11 +640,15 @@ Error EnumSetting::setStringValue(char* s) {
             _storedValue = _currentValue;
         } else {
             if (nvs_set_i8(_handle, _keyName, _currentValue)) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -647,11 +694,11 @@ FlagSetting::FlagSetting(const char*   description,
                          bool          defVal,
                          bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker),
-    _defaultValue(defVal) {}
+    _defaultValue(defVal), _storedValue(-1), _currentValue(defVal) {}
 
 void FlagSetting::load() {
     esp_err_t err = nvs_get_i8(_handle, _keyName, &_storedValue);
-    if (err) {
+    if (err || (_storedValue != 0 && _storedValue != 1)) {
         _storedValue  = -1;  // Neither well-formed false (0) nor true (1)
         _currentValue = _defaultValue;
     } else {
@@ -673,7 +720,9 @@ Error FlagSetting::setStringValue(char* s) {
     if (err != Error::Ok) {
         return err;
     }
-    _currentValue = (strcasecmp(s, "on") == 0) || (strcasecmp(s, "true") == 0) || (strcasecmp(s, "enabled") == 0) ||
+    bool   prevCurrent = _currentValue;
+    int8_t prevStored  = _storedValue;
+    _currentValue      = (strcasecmp(s, "on") == 0) || (strcasecmp(s, "true") == 0) || (strcasecmp(s, "enabled") == 0) ||
                     (strcasecmp(s, "yes") == 0) || (strcasecmp(s, "1") == 0);
     // _storedValue is -1, 0, or 1
     // _currentValue is 0 or 1
@@ -683,11 +732,15 @@ Error FlagSetting::setStringValue(char* s) {
             _storedValue = _currentValue;
         } else {
             if (nvs_set_i8(_handle, _keyName, _currentValue)) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -715,7 +768,7 @@ IPaddrSetting::IPaddrSetting(const char*   description,
                              bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker)  // There are no GRBL IP settings.
     ,
-    _defaultValue(defVal), _currentValue(defVal) {}
+    _defaultValue(defVal), _currentValue(defVal), _storedValue(0x000000ff) {}
 
 IPaddrSetting::IPaddrSetting(const char*   description,
                              type_t        type,
@@ -726,6 +779,7 @@ IPaddrSetting::IPaddrSetting(const char*   description,
                              bool (*checker)(char*) = NULL) :
     Setting(description, type, permissions, grblName, name, checker) {
     IPAddress ipaddr;
+    _storedValue = 0x000000ff;
     if (ipaddr.fromString(defVal)) {
         _defaultValue = ipaddr;
         _currentValue = _defaultValue;
@@ -763,18 +817,24 @@ Error IPaddrSetting::setStringValue(char* s) {
     if (!ipaddr.fromString(s)) {
         return Error::InvalidValue;
     }
-    _currentValue = ipaddr;
+    uint32_t prevCurrent = _currentValue;
+    uint32_t prevStored  = _storedValue;
+    _currentValue        = ipaddr;
     if (_storedValue != _currentValue) {
         if (_currentValue == _defaultValue) {
             nvs_erase_key(_handle, _keyName);
             _storedValue = _currentValue;
         } else {
             if (nvs_set_i32(_handle, _keyName, (int32_t)_currentValue)) {
+                _currentValue = prevCurrent;
+                _storedValue  = prevStored;
                 return Error::NvsSetFailed;
             }
             _storedValue = _currentValue;
         }
         if (!setting_commit_ok()) {
+            _currentValue = prevCurrent;
+            _storedValue  = prevStored;
             return Error::NvsSetFailed;
         }
     }
@@ -811,7 +871,10 @@ Error GrblCommand::action(char* value, WebUI::AuthenticationLevel auth_level, We
 Coordinates* coords[CoordIndex::End];
 
 bool Coordinates::load() {
-    size_t len;
+    // nvs_get_blob 的 len 是入参（缓冲大小）：旧代码传未初始化值，
+    // 偶然偏小时读不到坐标却返回 true，偏移变成未初始化内存。
+    size_t len = sizeof(_currentValue);
+    memset(_currentValue, 0, sizeof(_currentValue));
     switch (nvs_get_blob(Setting::_handle, _name, _currentValue, &len)) {
         case ESP_OK:
             return true;
@@ -821,6 +884,7 @@ bool Coordinates::load() {
             // It would indicate that we have decreased MAX_N_AXIS since the
             // value was stored.  We don't flag it as an error, but rather
             // accept the initial coordinates and ignore the residue.
+            memset(_currentValue, 0, sizeof(_currentValue));  // 长度不符时不留半截数据
             // We could issue a warning message if we were so inclined.
             return true;
         case ESP_ERR_NVS_INVALID_NAME:

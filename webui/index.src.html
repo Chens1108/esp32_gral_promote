@@ -1410,7 +1410,7 @@
           try {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 15000);
-            let res;
+            let res, text;
             try {
               res = await fetch("/command", {
                 method: "POST",
@@ -1418,10 +1418,11 @@
                 body: new URLSearchParams({ commandText: cmd }).toString(),
                 signal: ctrl.signal,
               });
+              // 超时覆盖读 body 全程，响应头到了 body 卡住也不挂死
+              text = await res.text().catch(() => "");
             } finally {
               clearTimeout(timer);
             }
-            const text = await res.text().catch(() => "");
             if (!res.ok) throw new Error("HTTP " + res.status);
             // 固件推送失败只回裸 "Error"（无冒号），实时指令与
             // $SD/Run 都靠它判失败，不能只认 "error:" 形式
@@ -1440,26 +1441,37 @@
 
         /* ---- 手动控制（真指令） ---- */
         // 回原点：无限位开关、归位关闭，$H 只会报错，改 G0 X0 Y0
+        _manualBusy: false,
         _manualGuard(what) {
+          if (this._manualBusy) { log("warn", "上一条手动指令未完成"); return "manual-busy"; }
           if (this._streamActive) { log("warn", "直连中不能" + what); return "streaming"; }
           if (this._lastState && this._lastState !== "Idle") {
             log("warn", "机器" + this._lastState + "中，不能" + what); return "busy";
           }
           return null;
         },
+        async _manual(cmd, label) {
+          this._manualBusy = true;
+          try { return await this.sendCommand(cmd, { label }); }
+          finally { this._manualBusy = false; }
+        },
         home() {
           const g = this._manualGuard("回原点");
           if (g) return Promise.resolve({ ok: false, reason: g });
-          return this.sendCommand("G0 X0 Y0", { label: "回原点" });
+          return this._manual("G0 X0 Y0", "回原点");
         },
         // 点动：Grbl $J= 增量点动，G91 相对坐标，F1000 mm/min；
         // distanceMm 带符号表示方向，步长由界面步长选择决定
         jog(axis, distanceMm) {
           const g = this._manualGuard("点动");
           if (g) return Promise.resolve({ ok: false, reason: g });
+          if (!"XYZ".includes(axis) || !Number.isFinite(distanceMm)
+              || distanceMm === 0 || Math.abs(distanceMm) > 50) {
+            return Promise.resolve({ ok: false, reason: "bad jog" });
+          }
           const cmd = "$J=G91 " + axis
             + (distanceMm > 0 ? "+" : "") + distanceMm + " F1000";
-          return this.sendCommand(cmd, { label: "点动 " + cmd });
+          return this._manual(cmd, "点动 " + cmd);
         },
         // 抬笔/落笔：暂按 Z 轴方案（与生成 G-code 内的 PEN_UP_Z /
         // PEN_DOWN_Z 一致：抬笔 G0 Z8、落笔 G1 Z0 F600）。
@@ -1469,12 +1481,12 @@
         penUp() {
           const g = this._manualGuard("手动抬笔");
           if (g) return Promise.resolve({ ok: false, reason: g });
-          return this.sendCommand("G0 Z" + PEN_UP_Z, { label: "抬笔" });
+          return this._manual("G0 Z" + PEN_UP_Z, "抬笔");
         },
         penDown() {
           const g = this._manualGuard("手动落笔");
           if (g) return Promise.resolve({ ok: false, reason: g });
-          return this.sendCommand("G1 Z" + PEN_DOWN_Z + " F600", { label: "落笔" });
+          return this._manual("G1 Z" + PEN_DOWN_Z + " F600", "落笔");
         },
         // 急停：Grbl 软复位实时字符 0x18（表单编码后即 %18）；
         // 若固件 /command 不接受控制字符，退而发 M112。
@@ -1487,8 +1499,8 @@
             log("ok", "急停已发送，确认安全后手动抬笔回零");
             return r;
           }
-          log("warn", "急停未送达，改发 M112");
-          return this.sendCommand("M112", { label: "急停 M112" });
+          log("err", "急停未送达，请断电停机");
+          return r;
         },
         // 暂停：! 进给保持，停稳后抬笔防洇纸；继续：先 ~ 恢复，
         // 规划缓冲里下一条落笔指令会把笔落回原位衔接（暂停时
@@ -1496,6 +1508,11 @@
         // 抬笔指令排队进缓冲，继续后按序执行。
         _penLiftedForPause: false,
         async pause() {
+          if (this._lastState && this._lastState !== "Run"
+              && this._lastState !== "Jog") {
+            log("warn", "机器" + this._lastState + "中，无需暂停");
+            return { ok: false, reason: "not running" };
+          }
           // 只发 !：抬笔行会排在规划缓冲笔画之后，继续后可能
           // 悬空跳过当前笔画后半段，故不抬笔（笔停在纸上）
           const r = await this.sendCommand("!", { label: "暂停", quiet: true });
@@ -1504,6 +1521,11 @@
           return r;
         },
         async resume() {
+          if (this._lastState && this._lastState !== "Hold"
+              && this._lastState !== "Door") {
+            log("warn", "机器未暂停，无需继续");
+            return { ok: false, reason: "not held" };
+          }
           const r = await this.sendCommand("~", { label: "继续", quiet: true });
           if (r.ok) {
             log("info", "已继续" + (this._penLiftedForPause
@@ -1529,8 +1551,10 @@
           // 等固件复位完成（状态回 Idle 或超时 3 秒）再发抬笔/回原点，
           // 复位瞬间发的指令会被固件丢弃
           const t0 = Date.now();
+          // 复位前本就是 Idle 时状态不会变，至少等 700ms 让固件
+          // 复位完成，否则紧跟的抬笔/回原点会被复位吞掉
           while (Date.now() - t0 < 3000) {
-            if (this._lastState === "Idle") break;
+            if (Date.now() - t0 >= 700 && this._lastState === "Idle") break;
             await new Promise((res) => setTimeout(res, 200));
           }
           const up = await this.sendCommand("G0 Z" + PEN_UP_Z,
@@ -1569,7 +1593,9 @@
           const timer = setTimeout(() => ctrl.abort(),
             Math.min(300000, 30000 + blob.size / 20));
           try {
-            const res = await fetch("/upload?path=" + encodeURIComponent("/"), {
+            // dontlist=yes：固件默认回根目录全列表（扫卡+大 JSON），
+            // 上传后还要校验大小，列表纯浪费 SD 读写
+            const res = await fetch("/upload?path=" + encodeURIComponent("/") + "&dontlist=yes", {
               method: "POST",
               body: form,
               signal: ctrl.signal,
@@ -1600,25 +1626,38 @@
         // 明确报错并返回 { ok:false, stage }，调用方据此弹窗问
         // 是否改直连（upload/verify 阶段机器未开始）；开始书写
         // 不自动下载到电脑，保存文件只走下载按钮。
-        async sendJob(gcode) {
+        async sendJob(gcode, filename) {
+          filename = /^[\w.-]{1,64}\.(gcode|nc)$/i.test(filename || "")
+            ? filename : "writing.gcode";
           // 脱机书写流程：生成 G-code → 上传到 SD 卡 → 校验大小
           // → $SD/Run 启动，机器从 SD 卡读文件执行。启动后关
           // 网页/断 WiFi 都不影响书写，网页只做状态监控。
           const lines = gcode ? gcode.split("\n").length - 1 : 0;
           const bytes = new Blob([gcode]).size;
           log("info", "上传 SD（" + lines + " 行）…");
-          const up = await this.uploadGcode(gcode, "writing.gcode");
+          let up = await this.uploadGcode(gcode, filename);
+          if (!up.ok && /busy/i.test(up.reason || "")) {
+            // 撞上字体分片/列表等短暂 SD 占用：等一下重试一次，
+            // 别误报无卡改直连（tmp+改名提交，重传安全）
+            log("warn", "SD 忙，1.5 秒后重试上传…");
+            await new Promise((r) => setTimeout(r, 1500));
+            up = await this.uploadGcode(gcode, filename);
+          }
           if (!up.ok) {
             log("err", "上传 SD 失败：" + up.reason);
             return { ok: false, stage: "upload", reason: up.reason };
           }
           log("info", "校验文件大小…");
-          const list = await this.listSdGcode();
-          const entry = list.ok && list.data && Array.isArray(list.data.files)
-            ? list.data.files.find((f) => f.name === "writing.gcode")
-            : null;
-          if (!entry || entry.size !== bytes) {
-            log("err", "SD 校验失败：期望 " + bytes + " 字节，卡上 " + (entry ? entry.size : "无文件"));
+          // 只读 1 字节拿 X-File-Size 校验：旧法列根目录全部
+          // G-code 再找文件，文件多时慢、超 512 个还会被截断误报
+          let view = await this.viewSdGcode(filename, 1);
+          if (!view.ok) {
+            await new Promise((r) => setTimeout(r, 800));
+            view = await this.viewSdGcode(filename, 1);
+          }
+          if (!view.ok || view.size !== bytes) {
+            log("err", "SD 校验失败：期望 " + bytes + " 字节，卡上 "
+              + (view.ok ? view.size : "读不到（" + view.reason + "）"));
             return { ok: false, stage: "verify", reason: "size mismatch" };
           }
           log("ok", "校验通过（" + bytes + " 字节）");
@@ -1627,8 +1666,8 @@
           // 回 error，HTTP 响应看不到：先挂 ack 等待再下发，
           // 收到 error 才算启动失败，不误报「已启动」
           const ack = this._beginAck();
-          const run = await this.sendCommand("$SD/Run=/writing.gcode",
-            { label: "启动书写 $SD/Run=/writing.gcode", quiet: true });
+          const run = await this.sendCommand("$SD/Run=/" + filename,
+            { label: "启动书写 $SD/Run=/" + filename, quiet: true });
           if (!run.ok) {
             this._cancelAck(ack);
             log("err", "启动失败：" + run.reason + "（文件已在 SD）");
@@ -1749,7 +1788,7 @@
           const lines = gcode.split(/\r?\n/)
             .map((l) => l.trim())
             .filter((l) => l && !l.startsWith(";") && !l.startsWith("("));
-          if (this._streamActive) {
+          if (this._streamActive || this._streamWaiter) {
             log("warn", "直连书写进行中");
             return { ok: false, stage: "stream", reason: "already streaming" };
           }
@@ -1790,7 +1829,7 @@
                   log("err", "直连中断：等本页写完超时");
                   return { ok: false, stage: "stream", reason: "timeout" };
                 }
-                const go = window.confirm("一页写完，换纸后点确定继续。");
+                const go = await confirmInPage("一页写完，换纸后点确定继续。");
                 if (!go) {
                   log("warn", "已在换纸处停止");
                   return { ok: false, stage: "stream", reason: "cancelled at M0" };
@@ -1844,7 +1883,7 @@
         // 运行走指令通道 $SD/Run=/名。文件名只允许根目录基名。
         async listSdGcode() {
           try {
-            const res = await fetchWithTimeout("/sd/gcode/list", 15000);
+            const res = await fetchWithTimeout("/sd/gcode/list", 30000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
             return { ok: true, data };
@@ -1852,10 +1891,10 @@
             return { ok: false, reason: err.message };
           }
         },
-        async viewSdGcode(name) {
+        async viewSdGcode(name, maxBytes) {
           try {
             const res = await fetchWithTimeout("/sd/gcode/view?file="
-              + encodeURIComponent(name) + "&max=65536", 30000);
+              + encodeURIComponent(name) + "&max=" + (maxBytes || 65536), 30000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             return {
               ok: true,
@@ -1891,10 +1930,12 @@
         // POST /config/apply 使配置生效。接口不存在（404/网络
         // 失败）统一回 {ok:false, reason}，界面提示旧固件/未连接，
         // 不抛错、不中断本地排版功能。
-        async listFiles(src) {
-          const url = src === "sd" ? "/sd/list" : "/flash/list";
+        async listFiles(src, dirPath) {
+          const url = src === "sd"
+            ? "/sd/list?path=" + encodeURIComponent(dirPath || "/")
+            : "/flash/list";
           try {
-            const res = await fetchWithTimeout(url, 15000);
+            const res = await fetchWithTimeout(url, 30000);
             if (!res.ok) throw new Error("HTTP " + res.status);
             const data = await res.json();
             return { ok: true, data };
@@ -1958,7 +1999,10 @@
             const res = await fetchWithTimeout("/config/apply", 30000,
               { method: "POST" });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.status || ("HTTP " + res.status));
+            if (!res.ok || (data.status && data.status !== "Ok"
+                && data.status !== "partial")) {
+              throw new Error(data.status || ("HTTP " + res.status));
+            }
             return { ok: true, data };
           } catch (err) {
             return { ok: false, reason: "/config/apply " + err.message };
@@ -2049,7 +2093,12 @@
           try {
             const res = await fetchWithTimeout("/wifi/apply", 15000,
               { method: "POST" });
-            if (!res.ok) throw new Error("HTTP " + res.status);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || (data.status && data.status !== "restarting"
+                && data.status !== "Ok")) {
+              throw new Error("HTTP " + res.status
+                + (data.status ? " " + data.status : ""));
+            }
             return { ok: true };
           } catch (err) {
             // 只有网络断开（重启瞬间）算已触发；HTTP 错误是真失败
@@ -2181,8 +2230,9 @@
             this._wsLineBuf = "";
             // 直连书写中通道断开：立刻中断等待，不要等满
             // 120 秒超时才发现（重连后 ok 也对不上原行了）
-            if (this._streamActive && this._streamWaiter) {
-              this._streamWaiter("ws-closed");
+            if (this._streamWaiter) {
+              // 直连或 $SD/Run ack 等待都立刻结束，不等超时
+              this._streamWaiter(this._streamActive ? "ws-closed" : "cancelled");
             }
             this._wsScheduleReconnect();
           };
@@ -2237,7 +2287,7 @@
           // 发出），立即处理，别等下一条消息粘连错位
           const tail = this._wsLineBuf;
           if (/<[^>]+>/.test(tail) || tail.trim() === "ok"
-              || /^\s*(?:error[:\s]|ALARM)/i.test(tail)) {
+              || /^\s*(?:error:\d+|ALARM:\d+)\s*$/i.test(tail)) {
             this._wsLineBuf = "";
             handleLine(tail);
           } else if (this._wsLineBuf.length > 4096) {
@@ -2296,6 +2346,11 @@
         async parseDocument(file) {
           const ext = (file.name.split(".").pop() || "").toLowerCase();
           try {
+            const cap = ["png","jpg","jpeg","bmp","gif","webp"].includes(ext)
+              ? 8 * 1024 * 1024 : 32 * 1024 * 1024;
+            if (file.size > cap) {
+              throw new Error("文件超过 " + (cap / 1048576) + "MB 上限");
+            }
             if (ext === "txt") return { ok: true, text: await this._readTextFile(file) };
             if (["png","jpg","jpeg","bmp","gif","webp"].includes(ext)) {
               return await this._readImageFile(file, ext);
@@ -2324,10 +2379,10 @@
         // 直接导入图片文件（雕刻软件式）：按像素 96dpi 换算显示
         // 尺寸，宽超过版心 170mm 等比缩小，整图占一行排版
         async _readImageFile(file, ext) {
-          const bytes = new Uint8Array(await file.arrayBuffer());
-          if (bytes.length > 8 * 1024 * 1024) {
+          if (file.size > 8 * 1024 * 1024) {
             throw new Error("图片超过 8MB 上限");
           }
+          const bytes = new Uint8Array(await file.arrayBuffer());
           const mime = { png: "image/png", jpg: "image/jpeg",
             jpeg: "image/jpeg", bmp: "image/bmp", gif: "image/gif",
             webp: "image/webp" }[ext];
@@ -4200,6 +4255,7 @@
                 index.set(name, {
                   method: view.getUint16(offset + 10, true),
                   compSize: view.getUint32(offset + 20, true),
+                  rawSize: view.getUint32(offset + 24, true),
                   localOffset: view.getUint32(offset + 42, true),
                 });
               }
@@ -4209,7 +4265,11 @@
           }
           const entry = index.get(entryName);
           if (entry) {
-            const { method, compSize, localOffset } = entry;
+            const { method, compSize, rawSize, localOffset } = entry;
+            if (rawSize > 64 * 1024 * 1024 || compSize > buf.byteLength
+                || localOffset + 30 > buf.byteLength) {
+              throw new Error("zip 条目大小异常：" + entryName);
+            }
             {
               if (view.getUint32(localOffset, true) !== 0x04034b50) {
                 throw new Error("zip 本地文件头损坏");
@@ -4220,8 +4280,8 @@
               const comp = bytes.subarray(dataStart, dataStart + compSize);
               if (method === 0) return comp.slice();
               if (method === 8) {
-                // 纯 JS inflate 主路径（原生在手机 Edge 曾挂起），失败才试原生
-                const { data } = await decompressBytes(comp, "deflate-raw");
+                const { data } = await decompressBytes(comp, "deflate-raw",
+                  null, rawSize || 64 * 1024 * 1024);
                 return data;
               }
               throw new Error("不支持的 zip 压缩方式（method=" + method + "）");
@@ -4797,7 +4857,8 @@
         }
         return pts;
       };
-      let LATIN_GLYPHS = {};  // 启动时从 SD 卡 /fontdata/latin.json 加载（见 loadLatin）
+      let LATIN_GLYPHS = {};  // 当前主要字体的 latin 表（SD 库或 Flash 内置）
+      let flashLatinGlyphs = {}; // Flash 内置 latin，切回 Flash 时恢复
       // 中文标点 / 数学符号 / 希腊字母（手写折线，字格 0..100）
       const BUILTIN_GLYPHS = {
         "×": [[[23, 27], [77, 73]], [[77, 27], [23, 73]]],
@@ -4893,7 +4954,7 @@
       // 小写 x-height 0.667 自然矮一截。
       function latinMedians(ch) {
         const g = latinGlyph(ch);
-        if (!g) return null;
+        if (!g || !(g.o > 0) || !Array.isArray(g.s)) return null;
         const w = 2 * g.o;
         return g.s.map((stroke) => stroke.map(([x, y]) => [
           Math.round(x / w * GLYPH_GRID),
@@ -4961,8 +5022,10 @@
         return "SD·" + (path.split("/").pop() || path);
       };
       // 库路径 -> fetch URL（字体名段编码，固件 urlDecode 还原）
-      const fontLibUrl = (path, rel) => path.split("/").map(encodeURIComponent).join("/")
-        + "/" + rel;
+      // 统一走 /SD 前缀：固件只映射 /fontdata、/fonts、/webui、/SD，
+      // 根目录库 /<名>/latin.json 直拼会落到 SPIFFS 404
+      const fontLibUrl = (path, rel) => "/SD"
+        + path.split("/").map(encodeURIComponent).join("/") + "/" + rel;
       const latinCache = new Map();    // 库路径 -> latin 字形表
       const latinPending = new Map();  // 库路径 -> Promise
       const fontFailAt = new Map();    // 请求键 -> 失败时刻（负缓存）
@@ -4976,6 +5039,22 @@
       let flashFontPromise = null;
       let flashFontFailed = false;
       let fontStatusPromise = null;
+      let fontStatusPromiseForce = false;
+      let fontStatusForceChain = null;
+      let fontStatusFailAt = 0;
+      let flashFontFailAt = 0;
+      let fontGen = 0; // 字体源变更代次，在途查字结果按代次丢弃
+      function clearFontCaches(clearStrokes) {
+        fontGen++;
+        shardCache.clear(); latinCache.clear(); clearFontFailures();
+        builtinCache.clear(); advanceCache.clear(); layoutStale = true;
+        if (clearStrokes) { strokeCache.clear(); strokeVersion++; }
+        else {
+          for (const [ch, v] of strokeCache) {
+            if (v === false) strokeCache.delete(ch);
+          }
+        }
+      }
 
       /* ---------------- 解压（纯 JS 主路径，原生仅兜底） ----------------
          docx 条目是 deflate-raw。主路径直接用下方
@@ -4987,7 +5066,8 @@
       // 生成器版 inflate：每解约 40ms 主动 yield 一次进度（0..1），
       // 驱动方 await 让出主线程，手机上解 6.5MB 字体库不假死、
       // 进度提示能刷新；同步版直接把生成器跑完。
-      function* inflateRawGen(input, startOffset, expectedSize) {
+      function* inflateRawGen(input, startOffset, expectedSize, maxOut) {
+        const outCap = maxOut > 0 ? maxOut : 64 * 1024 * 1024;
         let pos = startOffset || 0;
         let bitBuf = 0, bitCnt = 0;
         // 位缓冲：bits(n) 后 bitCnt<8，缓冲位只属于最后一个字节，
@@ -5029,6 +5109,7 @@
           ? expectedSize : 0;
         let out = new Uint8Array(Math.max(1 << 16, hint)), outLen = 0;
         const ensure = (n) => {
+          if (outLen + n > outCap) throw new Error("解压后超过大小上限");
           if (outLen + n > out.length) {
             const cap = Math.max(out.length * 2, outLen + n);
             const next = new Uint8Array(cap); next.set(out); out = next;
@@ -5112,14 +5193,14 @@
         }
         return out.slice(0, outLen);
       }
-      function inflateRawBytes(input, startOffset, expectedSize) {
-        const gen = inflateRawGen(input, startOffset, expectedSize);
+      function inflateRawBytes(input, startOffset, expectedSize, maxOut) {
+        const gen = inflateRawGen(input, startOffset, expectedSize, maxOut);
         let r = gen.next();
         while (!r.done) r = gen.next();
         return r.value;
       }
-      async function inflateRawBytesAsync(input, startOffset, expectedSize, onProgress) {
-        const gen = inflateRawGen(input, startOffset, expectedSize);
+      async function inflateRawBytesAsync(input, startOffset, expectedSize, onProgress, maxOut) {
+        const gen = inflateRawGen(input, startOffset, expectedSize, maxOut);
         let r = gen.next();
         while (!r.done) {
           if (onProgress) onProgress(Math.min(1, Math.max(0, r.value || 0)));
@@ -5153,9 +5234,10 @@
         const info = gunzipInfo(input);
         return inflateRawBytes(input, info.offset, info.isize);
       }
-      function gunzipBytesAsync(input, onProgress) {
+      function gunzipBytesAsync(input, onProgress, maxOut) {
         const info = gunzipInfo(input);
-        return inflateRawBytesAsync(input, info.offset, info.isize, onProgress);
+        return inflateRawBytesAsync(input, info.offset, info.isize,
+          onProgress, maxOut);
       }
 
       // 原生解压仅作兜底：3 秒超时竞速，挂起永不 resolve 也能脱身
@@ -5176,11 +5258,11 @@
       }
       // 返回 { data: Uint8Array, via: "js" | "native" }
       // 主路径纯 JS 分片异步 inflate（确定性完成）；JS 失败才试原生。
-      async function decompressBytes(bytes, format, onProgress) {
+      async function decompressBytes(bytes, format, onProgress, maxOut) {
         try {
           const data = format === "gzip"
-            ? await gunzipBytesAsync(bytes, onProgress)
-            : await inflateRawBytesAsync(bytes, 0, 0, onProgress);
+            ? await gunzipBytesAsync(bytes, onProgress, maxOut)
+            : await inflateRawBytesAsync(bytes, 0, 0, onProgress, maxOut);
           return { data, via: "js" };
         } catch (jsErr) {
           if (!("DecompressionStream" in window)
@@ -5190,6 +5272,9 @@
           log("warn", "解压失败：" + jsErr.message + "，改原生解压");
           try {
             const data = await decompressNative(bytes, format);
+            if (maxOut > 0 && data.length > maxOut) {
+              throw new Error("解压后超过大小上限");
+            }
             return { data, via: "native" };
           } catch (nativeErr) {
             throw new Error("纯 JS 解压失败（" + jsErr.message
@@ -5217,13 +5302,10 @@
         btn.type = "button";
         btn.textContent = "重试";
         btn.addEventListener("click", () => {
-          // 清掉失败标记后重新走完整加载 + 排版
-          for (const [ch, v] of strokeCache) {
-            if (v === false) strokeCache.delete(ch);
-          }
-          shardPending.clear();
-          latinPending.clear();
-          clearFontFailures();
+          // 清掉失败标记后重新走完整加载 + 排版（不清 pending，
+          // 在途请求靠代次/identity 收尾，清掉会重复发请求）
+          clearFontCaches(false);
+          flashFontFailAt = 0;
           fontStatusInfo = null;
           log("info", "重试加载笔画…");
           checkFontLibrary(true);
@@ -5259,14 +5341,31 @@
       }
       let fontStatusAt = 0, fontStatusLogKey = "";
       function checkFontLibrary(force) {
-        if (fontStatusPromise) return fontStatusPromise; // 并发只发一次
-        // 非强制 30 秒内用缓存（查字路径会反复调用）；强制
-        // 必须真查——旧逻辑强制也吃 1.5 秒缓存，删库/拔卡后
-        // 立刻刷新拿到的是旧状态，忙状态也迟迟不更新。
+        if (fontStatusPromise) {
+          if (!force || fontStatusPromiseForce) return fontStatusPromise;
+          // 在途的是非强制检测，强制刷新不能吃它的旧结果：
+          // 等它结束再真查一次（多次强制共用同一条链）
+          if (!fontStatusForceChain) {
+            fontStatusForceChain = fontStatusPromise
+              .catch(() => null)
+              .then(() => { fontStatusForceChain = null; return checkFontLibrary(true); });
+          }
+          return fontStatusForceChain;
+        }
+        // 正常结果缓存 30 秒；忙/未挂载只缓存 3 秒（书写结束/
+        // 插卡后尽快恢复，别把 busy+空库钉死半分钟）
+        const ttl = fontStatusInfo && fontStatusInfo.mounted
+          && !fontStatusInfo.busy ? 30000 : 3000;
         if (fontStatusInfo && !force
-            && Date.now() - fontStatusAt < 30000) {
+            && Date.now() - fontStatusAt < ttl) {
           return Promise.resolve(fontStatusInfo);
         }
+        // 检测失败 5 秒内不重发（查字路径逐字调用，失败时
+        // 否则每字一次请求+一条日志，把 SD/日志打爆）
+        if (!force && Date.now() - fontStatusFailAt < 5000) {
+          return Promise.resolve(fontStatusInfo);
+        }
+        fontStatusPromiseForce = !!force;
         fontStatusPromise = (async () => {
           try {
             const res = await fetchWithTimeout("/fontdata/status", 20000);
@@ -5287,8 +5386,16 @@
                   complete: !missing.length, missing });
               }
             }
+            // 忙时固件回 libraries=[]，保留上次已知库列表，
+            // 免得字体选项/库名在书写期间全变「未检测到」
+            if (info.busy && fontStatusInfo
+                && Array.isArray(fontStatusInfo.libraries)
+                && fontStatusInfo.libraries.length) {
+              info.libraries = fontStatusInfo.libraries;
+            }
             fontStatusInfo = info;
             fontStatusAt = Date.now();
+            fontStatusFailAt = 0;
             const primaryIsSd = !!fontLibPath(fontPrimary);
             // 结果没变不重复记日志（开始书写探测/刷新会反复检测）
             const logKey = [info.mounted, info.busy,
@@ -5318,10 +5425,14 @@
             if (typeof refreshFontOptions === "function") refreshFontOptions();
             return info;
           } catch (err) {
-            log("warn", "字体库检测失败：" + err.message);
-            return null;
+            if (Date.now() - fontStatusFailAt >= 5000) {
+              log("warn", "字体库检测失败：" + err.message);
+            }
+            fontStatusFailAt = Date.now();
+            return fontStatusInfo; // 保留旧状态，不把已知库清掉
           } finally {
             fontStatusPromise = null;
+            fontStatusPromiseForce = false;
           }
         })();
         return fontStatusPromise;
@@ -5348,13 +5459,18 @@
         const magic = String.fromCharCode(...bytes.subarray(0, 4)); pos = 4;
         if (magic !== "WMF1") throw new Error("内置字体格式不对");
         const scale = u8();
+        if (!(scale > 0) || bytes.length < 13) {
+          throw new Error("内置字体数据损坏");
+        }
         const yOff = (bytes[pos] | (bytes[pos + 1] << 8)) << 16 >> 16; pos += 2;
         const hanziCount = bytes[pos] | (bytes[pos+1] << 8) | (bytes[pos+2] << 16) | (bytes[pos+3] << 24); pos += 4;
         const latinCount = bytes[pos] | (bytes[pos + 1] << 8); pos += 2;
         const readStrokes = (deq) => {
           const n = varint(), strokes = [];
+          if (n > 64) throw new Error("内置字体数据损坏");
           for (let i = 0; i < n; i++) {
             const m = varint(), pts = [];
+            if (m > 4096) throw new Error("内置字体数据损坏");
             let x = 0, y = 0;
             for (let j = 0; j < m; j++) {
               x += unzz(varint()); y += unzz(varint());
@@ -5372,23 +5488,30 @@
         let cp = 0;
         for (let i = 0; i < hanziCount; i++) {
           cp += varint();
+          if (cp > 0x10ffff) throw new Error("内置字体数据损坏");
           map.set(String.fromCodePoint(cp),
             readStrokes((x, y) => [x * scale, y * scale + yOff]));
         }
         cp = 0;
         for (let i = 0; i < latinCount; i++) {
           cp += varint();
+          if (cp > 0x10ffff) throw new Error("内置字体数据损坏");
           const w = varint() / 1000;
           const strokes = readStrokes((x, y) => [x / 1000, y / 1000]);
           const ch = String.fromCodePoint(cp);
-          if (!LATIN_GLYPHS[ch]) LATIN_GLYPHS[ch] = { o: w, s: strokes };
+          flashLatinGlyphs[ch] = { o: w, s: strokes };
         }
+        if (!fontLibPath(fontPrimary)) LATIN_GLYPHS = flashLatinGlyphs;
         builtinCache.clear(); advanceCache.clear(); layoutStale = true;
         return map;
       }
       function loadFlashFont() {
         if (flashFontMap) return Promise.resolve(flashFontMap);
         if (flashFontPromise) return flashFontPromise;
+        // 失败后 60 秒内不重拉（749KB，每字重试会打爆 Flash 读）
+        if (Date.now() - flashFontFailAt < 60000) {
+          return Promise.resolve(null);
+        }
         flashFontPromise = (async () => {
           const res = await fetchWithTimeout("/font.bin", 60000);
           if (!res.ok) throw new Error("font.bin HTTP " + res.status);
@@ -5403,6 +5526,7 @@
         })().catch((err) => {
           flashFontPromise = null;
           flashFontFailed = true;
+          flashFontFailAt = Date.now();
           log("warn", "Flash 字体加载失败：" + err.message + "，确认已烧 font.bin.gz");
           return null;
         });
@@ -5420,7 +5544,11 @@
         // 固件 SD claim 只能进一个，另一个等 4 秒超时误报失败
         const task = shardQueue.then(async () => {
           if (latinCache.has(libPath)) return latinCache.get(libPath);
-          const res = await fetchWithTimeout(fontLibUrl(libPath, "latin.json"), 30000);
+          if (fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted)) {
+            throw new Error("SD 忙/未挂载，稍后再试");
+          }
+          const res = await fetchWithTimeout(fontLibUrl(libPath, "latin.json"), 120000);
           if (!res.ok) throw new Error("latin.json HTTP " + res.status);
           const data = await res.json();
           if (!data || typeof data !== "object") throw new Error("latin.json 格式不对");
@@ -5434,11 +5562,20 @@
           }
           return data;
         })().catch((err) => {
-          fontFailAt.set("latin|" + libPath, Date.now());
-          log("warn", fontLibName("sd:" + libPath)
-            + " 英文字体加载失败：" + err.message + "，插卡后点重新检测");
+          // 忙/未挂载是暂时状态，不进 60 秒负缓存
+          if (!(fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted))) {
+            fontFailAt.set("latin|" + libPath, Date.now());
+          }
+          if (!(fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted))) {
+            log("warn", fontLibName("sd:" + libPath)
+              + " 英文字体加载失败：" + err.message + "，插卡后点重新检测");
+          }
           return null;
-        }).finally(() => latinPending.delete(libPath));
+        }).finally(() => {
+          if (latinPending.get(libPath) === task) latinPending.delete(libPath);
+        });
         shardQueue = task.catch(() => null);
         latinPending.set(libPath, task);
         return task;
@@ -5452,7 +5589,7 @@
             g = glyphs[String.fromCharCode(code - 0xfee0)];
           }
         }
-        if (!g) return null;
+        if (!g || !(g.o > 0) || !Array.isArray(g.s)) return null;
         const w = 2 * g.o;
         return g.s.map((stroke) => stroke.map(([x, y]) => [
           Math.round(x / w * GLYPH_GRID),
@@ -5468,20 +5605,25 @@
         if (fontRecentlyFailed("shard|" + key)) {
           return Promise.resolve(null);
         }
-        const isPrimary = fontLibPath(fontPrimary) === libPath;
         const task = shardQueue.then(async () => {
           if (shardCache.has(key)) return shardCache.get(key);
+          const isPrimary = fontLibPath(fontPrimary) === libPath;
           if (fontStatusInfo && !fontStatusInfo.mounted && !isPrimary) {
             return null;  // SD 未挂载且非主要库：静默跳过
+          }
+          if (fontStatusInfo && fontStatusInfo.busy) {
+            throw new Error("SD 忙，稍后再试");
           }
           const lib = ((fontStatusInfo && fontStatusInfo.libraries) || [])
             .find((l) => l.path === libPath);
           if (lib && (lib.missing || []).includes("medians/" + name + ".json")) {
             throw new Error("缺分片 medians/" + name + ".json");
           }
-          if (isPrimary) setFontStatus("加载笔画分片 medians/" + name + ".json…");
+          if (fontLibPath(fontPrimary) === libPath) {
+            setFontStatus("加载笔画分片 medians/" + name + ".json…");
+          }
           const res = await fetchWithTimeout(
-            fontLibUrl(libPath, "medians/" + name + ".json"), 60000);
+            fontLibUrl(libPath, "medians/" + name + ".json"), 120000);
           if (!res.ok) throw new Error("medians/" + name + ".json HTTP " + res.status);
           const data = await res.json();
           if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -5494,12 +5636,17 @@
           while (shardCache.size > 18) {
             shardCache.delete(shardCache.keys().next().value);
           }
-          if (isPrimary) setFontStatus(null);
+          if (fontLibPath(fontPrimary) === libPath) setFontStatus(null);
           return data;
         })().catch((err) => {
-          fontFailAt.set("shard|" + key, Date.now());
+          if (!(fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted))) {
+            fontFailAt.set("shard|" + key, Date.now());
+          }
+          if (fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted)) return null; // 暂时状态静默
           // 次要库失败只记日志不弹横幅；主要库失败弹重试
-          if (!isPrimary) {
+          if (fontLibPath(fontPrimary) !== libPath) {
             log("warn", fontLibName("sd:" + libPath) + " 分片失败："
               + err.message);
             return null;
@@ -5507,7 +5654,9 @@
           log("err", "笔画分片加载失败：" + err.message);
           setFontStatus("笔画加载失败：" + err.message, true, true);
           return null;
-        }).finally(() => shardPending.delete(key));
+        }).finally(() => {
+          if (shardPending.get(key) === task) shardPending.delete(key);
+        });
         shardQueue = task.catch(() => null);
         shardPending.set(key, task);
         return task;
@@ -5527,6 +5676,7 @@
           // 先等检测完成再判断
           const info = await checkFontLibrary();
           if (info && !info.mounted && src !== fontPrimary) return null;
+          if (info && info.busy) return false; // 书写中不抢 SD
           if (isLatin) {
             const glyphs = await loadLatin(libPath);
             if (!glyphs) return false;
@@ -5556,17 +5706,26 @@
         const isLatin = code < 0x3000 || (code >= 0xff01 && code <= 0xff5e);
         const order = [fontPrimary, fontSecondary]
           .filter((v, i, a) => v !== "none" && a.indexOf(v) === i);
+        const gen = fontGen;
         const p = (async () => {
           let anyFailed = false;
           for (const src of order) {
             const r = await lookupInSource(src, ch, isLatin, code);
-            if (r) { strokeCache.set(ch, r); strokeVersion++; return r; }
+            if (r) {
+              // 字体源已切换：旧源结果不回填缓存污染新源
+              if (gen === fontGen) { strokeCache.set(ch, r); strokeVersion++; }
+              return r;
+            }
             if (r === false) anyFailed = true;
           }
           // 任一源失败且没查到：记 false 可重试，不误报缺字
-          strokeCache.set(ch, anyFailed ? false : null); strokeVersion++;
+          if (gen === fontGen) {
+            strokeCache.set(ch, anyFailed ? false : null); strokeVersion++;
+          }
           return null;
-        })().finally(() => strokePending.delete(ch));
+        })().finally(() => {
+          if (strokePending.get(ch) === p) strokePending.delete(ch);
+        });
         strokePending.set(ch, p);
         return p;
       }
@@ -5619,7 +5778,7 @@
         // 排版/折行/光标/选区/预览/G-code 共用此宽，不再一律半角
         if (!BUILTIN_GLYPHS[ch]) {
           const g = latinGlyph(ch);
-          if (g) return 2 * g.o * LATIN_SCALE;
+          if (g && g.o > 0) return 2 * g.o * LATIN_SCALE;
         }
         return ch.codePointAt(0) > 0x2e7f ? 1 : 0.5;
       }
@@ -6364,24 +6523,34 @@
       function imageScanLines(img, wMm, hMm, spacingMm) {
         const bin = imageBinary(img, wMm, hMm, spacingMm);
         if (!bin) return [];
-        const { cols, rows, dark, spacing } = bin;
-        const data = null;
+        const { cols, rows, dark } = bin;
         const lines = [];
         for (let r = 0; r < rows; r++) {
+          const rowLines = [];
           let runStart = -1;
           for (let c = 0; c <= cols; c++) {
             const isDark = c < cols && dark[r * cols + c];
             if (isDark && runStart < 0) runStart = c;
             if (!isDark && runStart >= 0) {
-              lines.push({
+              rowLines.push({
                 x1: runStart / cols * wMm, x2: c / cols * wMm,
-                y: (r + 0.5) * spacing,
+                // 按实际行数缩放：像素封顶时 rows< hMm/spacing，
+                // 用 spacing 算 y 会把图压到上半截
+                y: (r + 0.5) / rows * hMm,
               });
               runStart = -1;
-              if (lines.length >= 20000) {
-                log("warn", "扫描线超 20000 条，已截断，调大线距");
-                return lines;
-              }
+            }
+          }
+          // 蛇形走线：奇数行反向，行间空走从整幅宽降到行距
+          if (r % 2 === 1) {
+            rowLines.reverse();
+            for (const ln of rowLines) { const t = ln.x1; ln.x1 = ln.x2; ln.x2 = t; }
+          }
+          for (const ln of rowLines) {
+            lines.push(ln);
+            if (lines.length >= 20000) {
+              log("warn", "扫描线超 20000 条，已截断，调大线距");
+              return lines;
             }
           }
         }
@@ -6913,6 +7082,7 @@
         const btn = $(opts.triggerId
           || (scopePage ? "btnGeneratePage" : "btnGenerateAll"));
         const busyBtns = [$("btnGeneratePage"), $("btnGenerateAll"), $("btnStart")];
+        const prevDisabled = busyBtns.map((b) => b.disabled);
         const originalText = btn.textContent;
         for (const b of busyBtns) b.disabled = true;
         btn.textContent = "正在生成…";
@@ -6948,18 +7118,19 @@
             }
             // 快照用未缩放的 getSettings()+适配状态比对（layout.settings
             // 已含整页适配缩放，不能直接与 getSettings 比）
-            const snapshot = $("writeText").value + JSON.stringify(getSettings())
+            const snapOf = () => $("writeText").value
+              + JSON.stringify(getSettings())
               + JSON.stringify(state.fit)
               + JSON.stringify(state.styleRuns)
               + JSON.stringify(state.paraStyles)
-              + JSON.stringify(state.docBase);
+              + JSON.stringify(state.docBase)
+              + fontPrimary + "|" + fontSecondary
+              + $("imgMode").value + $("imgThreshold").value
+              + $("imgLineSpacing").value;
+            const snapshot = snapOf();
             btn.textContent = "正在加载笔画数据…";
             await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
-            if (snapshot === $("writeText").value + JSON.stringify(getSettings())
-              + JSON.stringify(state.fit)
-              + JSON.stringify(state.styleRuns)
-              + JSON.stringify(state.paraStyles)
-              + JSON.stringify(state.docBase)) break;
+            if (snapshot === snapOf()) break;
             if (attempt === 2) {
               layout = computeLayout();
               allPlacements = pickPlacements(layout);
@@ -6987,12 +7158,35 @@
             : "writing.gcode";
           const f = (v) => v.toFixed(2);
           const body = [];
+          // 模态进给：F 只在变化时写，每行省约 6 字节，上传/
+          // 直连/固件解析都更快；坐标抽稀去掉 0.03mm 内冗余点
+          let curFeed = null;
+          const feed = (v) => {
+            if (curFeed === v) return "";
+            curFeed = v; return " F" + v;
+          };
+          const simplify = (pts) => {
+            if (pts.length <= 2) return pts;
+            const out = [pts[0]];
+            for (let i = 1; i < pts.length - 1; i++) {
+              const a = out[out.length - 1], b = pts[i], c = pts[i + 1];
+              const d = Math.hypot(b.x - a.x, b.y - a.y);
+              if (d < 0.03) continue;
+              const cross = Math.abs((b.x - a.x) * (c.y - a.y)
+                - (b.y - a.y) * (c.x - a.x));
+              if (cross / Math.max(d, 0.001) < 0.02
+                  && d < 1.5) continue; // 近共线中间点
+              out.push(b);
+            }
+            out.push(pts[pts.length - 1]);
+            return out;
+          };
           let writtenChars = 0;
           let strokeCount = 0;
           const missing = []; // 无笔画数据（含加载失败）被跳过的字符
           const failed = [];  // 其中因加载失败被跳过的字符
           let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
-          const imgByIndex = docImageOrdinals(allPlacements);
+          const imgByIndex = docImageOrdinals(layout.placements);
           const byPage = new Map();
           for (const p of allPlacements) {
             if (!byPage.has(p.page)) byPage.set(p.page, []);
@@ -7022,14 +7216,16 @@
                 + "：" + p.cellW.toFixed(0) + "x" + p.fontMm.toFixed(0)
                 + "mm，线距 " + spacing + "mm，" + segs.length + " 条线段");
               for (const ln of segs) {
+                if (Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1) < 0.02) continue;
                 strokeCount += 1;
                 const x1 = p.cellLeft + ln.x1, x2 = p.cellLeft + ln.x2;
                 const y1 = s.paperHeightMm - (p.cellTop + ln.y1);
                 const y2 = s.paperHeightMm - (p.cellTop + ln.y2);
-                body.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
-                body.push("G1 Z" + PEN_DOWN_Z + " F600");
-                body.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);
-                body.push("G1 X" + f(x2) + " Y" + f(y2) + " F" + WRITE_FEED);
+                minX = Math.min(minX, x1, x2); maxX = Math.max(maxX, x1, x2);
+                minY = Math.min(minY, y1, y2); maxY = Math.max(maxY, y1, y2);
+                body.push("G0 X" + f(x1) + " Y" + f(y1) + feed(TRAVEL_FEED));
+                body.push("G1 Z" + PEN_DOWN_Z + feed(600));
+                body.push("G1 X" + f(x2) + " Y" + f(y2) + feed(WRITE_FEED));
                 body.push("G0 Z" + PEN_UP_Z);
               }
               writtenChars += 1;
@@ -7052,8 +7248,8 @@
             const passes = p.bold ? [0, boldOffsetMm(p.fontMm)] : [0];
             for (const dx of passes) {
             for (const stroke of medians) {
-              const pts = strokePointsMm(p, stroke, s.paperHeightMm)
-                .map((pt) => ({ x: pt.x + dx, y: pt.y }));
+              const pts = simplify(strokePointsMm(p, stroke, s.paperHeightMm)
+                .map((pt) => ({ x: pt.x + dx, y: pt.y })));
               if (!pts.length) continue;
               strokeCount += 1;
               for (const pt of pts) {
@@ -7062,16 +7258,16 @@
                 if (pt.y < minY) minY = pt.y;
                 if (pt.y > maxY) maxY = pt.y;
               }
-              body.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + TRAVEL_FEED);
-              body.push("G1 Z" + PEN_DOWN_Z + " F600");
+              body.push("G0 X" + f(pts[0].x) + " Y" + f(pts[0].y) + feed(TRAVEL_FEED));
+              body.push("G1 Z" + PEN_DOWN_Z + feed(600));
               // 落笔后把笔画起点再以 G1 发一遍：不少 G-code 查看器只记录
               // G1 的点列、把 G0 当作断笔，起点若只出现在 G0 里，第一段
               // 就被丢掉（「-」整段消失、「7」只剩斜线、「a/b」只剩圆圈
               // 没竖线、「t/l」只剩小脚）。重复起点是零长移动，机器无感，
               // 查看器与实际书写都能画全第一段；单点笔画也能落成一个点。
-              body.push("G1 X" + f(pts[0].x) + " Y" + f(pts[0].y) + " F" + WRITE_FEED);
+              body.push("G1 X" + f(pts[0].x) + " Y" + f(pts[0].y) + feed(WRITE_FEED));
               for (let i = 1; i < pts.length; i++) {
-                body.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + " F" + WRITE_FEED);
+                body.push("G1 X" + f(pts[i].x) + " Y" + f(pts[i].y) + feed(WRITE_FEED));
               }
               body.push("G0 Z" + PEN_UP_Z);
             }
@@ -7085,10 +7281,9 @@
               if (seg.x2 > maxX) maxX = seg.x2;
               if (y < minY) minY = y;
               if (y > maxY) maxY = y;
-              body.push("G0 X" + f(seg.x1) + " Y" + f(y) + " F" + TRAVEL_FEED);
-              body.push("G1 Z" + PEN_DOWN_Z + " F600");
-              body.push("G1 X" + f(seg.x1) + " Y" + f(y) + " F" + WRITE_FEED);
-              body.push("G1 X" + f(seg.x2) + " Y" + f(y) + " F" + WRITE_FEED);
+              body.push("G0 X" + f(seg.x1) + " Y" + f(y) + feed(TRAVEL_FEED));
+              body.push("G1 Z" + PEN_DOWN_Z + feed(600));
+              body.push("G1 X" + f(seg.x2) + " Y" + f(y) + feed(WRITE_FEED));
               body.push("G0 Z" + PEN_UP_Z);
             }
           }
@@ -7135,8 +7330,9 @@
               + "pt, letter spacing " + s.letterSpacingMm
               + "mm, line height " + s.lineHeight,
             "; Origin: bottom-left corner of paper; unit: mm",
-            "; Writing range: X " + f(minX) + ".." + f(maxX)
-              + "mm, Y " + f(minY) + ".." + f(maxY) + "mm",
+            "; Writing range: X " + f(Number.isFinite(minX) ? minX : 0)
+              + ".." + f(maxX) + "mm, Y "
+              + f(Number.isFinite(minY) ? minY : 0) + ".." + f(maxY) + "mm",
             "; Pen up/down via Z axis (Z" + PEN_UP_Z + " / Z" + PEN_DOWN_Z
               + "); replace with servo command if hardware uses a servo",
             ...(state.fit.enabled && layout.fitScale < 0.999
@@ -7201,7 +7397,7 @@
           log("err", "生成失败：" + (err && err.message ? err.message : err));
           return undefined;
         } finally {
-          for (const b of busyBtns) b.disabled = false;
+          busyBtns.forEach((b, i) => { b.disabled = prevDisabled[i]; });
           btn.textContent = originalText;
         }
       }
@@ -7292,10 +7488,29 @@
       let blinkTimer = null;
       let prevEditorText = editorEl.value;
 
+      let cpOffsetCache = { text: null, offsets: null };
+      function cpOffsets() {
+        const text = editorEl.value;
+        if (cpOffsetCache.text === text) return cpOffsetCache.offsets;
+        const offsets = [0];
+        let u = 0;
+        for (const ch of text) { u += ch.length; offsets.push(u); }
+        cpOffsetCache = { text, offsets };
+        return offsets;
+      }
+      function cpIndexAtUtf16(u16) {
+        const offs = cpOffsets();
+        let lo = 0, hi = offs.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (offs[mid] <= u16) lo = mid; else hi = mid - 1;
+        }
+        return lo;
+      }
       function syncCursorFromEditor() {
         const sel = editorEl.selectionStart;
         if (sel == null) return;
-        cursorIndex = Array.from(editorEl.value.slice(0, sel)).length;
+        cursorIndex = cpIndexAtUtf16(sel);
       }
       // 把 textarea 原生选区同步到 state.selRange（码点下标），
       // 并让滑杆/作用范围提示跟随选区
@@ -7303,10 +7518,7 @@
         const s = editorEl.selectionStart, e = editorEl.selectionEnd;
         let range = null;
         if (s != null && e != null && e > s) {
-          range = {
-            start: Array.from(editorEl.value.slice(0, s)).length,
-            end: Array.from(editorEl.value.slice(0, e)).length,
-          };
+          range = { start: cpIndexAtUtf16(s), end: cpIndexAtUtf16(e) };
           if (range.end <= range.start) range = null;
         }
         const prev = state.selRange;
@@ -7366,11 +7578,17 @@
             const url = URL.createObjectURL(
               new Blob([im.bytes], { type: im.mime }));
             const img = new Image();
-            img.onload = () => updatePreview();
-            img.onerror = () => log("warn", "第 " + (idx + 1)
-              + " 张图片解码失败，生成时跳过");
+            const entry = { wMm: im.wMm, hMm: im.hMm, url, img, source: "doc" };
+            img.onload = () => {
+              if (state.docImages.includes(entry)) updatePreview();
+            };
+            img.onerror = () => {
+              if (state.docImages.includes(entry)) {
+                log("warn", "第 " + (idx + 1) + " 张图片解码失败，生成时跳过");
+              }
+            };
             img.src = url;
-            return { wMm: im.wMm, hMm: im.hMm, url, img, source: "doc" };
+            return entry;
           });
           const okImages = state.docImages.filter((i) => i.img).length;
           if (okImages) {
@@ -7451,8 +7669,13 @@
         clearInterval(blinkTimer);
         drawPreview();
       });
+      let lastSelKey = "";
       document.addEventListener("selectionchange", () => {
         if (document.activeElement !== editorEl) return;
+        const key = editorEl.selectionStart + ":" + editorEl.selectionEnd
+          + ":" + editorEl.value.length;
+        if (key === lastSelKey) return;
+        lastSelKey = key;
         syncCursorFromEditor();
         syncSelectionFromEditor();
         restartBlink();
@@ -7467,8 +7690,10 @@
       // 点在文字下方空白处时最近点即本页末尾
       let pendingTap = null;
       let dragSelect = null;
-      const utf16Index = (cpIndex) =>
-        Array.from(editorEl.value).slice(0, cpIndex).join("").length;
+      const utf16Index = (cpIndex) => {
+        const offs = cpOffsets();
+        return offs[clamp(cpIndex, 0, offs.length - 1)];
+      };
       function nearestIndexAt(e, layout) {
         const rect = $("paper").getBoundingClientRect();
         const xMm = (e.clientX - rect.left) / rect.width * layout.settings.paperWidthMm;
@@ -7510,7 +7735,7 @@
         const layout = lastLayout || computeLayout();
         const best = nearestIndexAt(e, layout);
         const anchorCp = editorEl.selectionStart == null ? null
-          : Array.from(editorEl.value.slice(0, editorEl.selectionStart)).length;
+          : cpIndexAtUtf16(editorEl.selectionStart);
         if (e.pointerType === "touch") {
           // 触摸不拦截默认行为，保证点按能唤起软键盘，定位在 click 时补上
           pendingTap = { best, shiftKey: e.shiftKey, anchorCp };
@@ -7909,11 +8134,17 @@
       // 未插卡不弹窗+误下载就是这么来的。现在未知/忙/无卡一律
       // 先弹窗问直连；字体接口无响应时再用 /sd/list 复核一次。
       async function probeSdState() {
+        // 本页已有 SD 列表/字体统计在途时不叠请求，直接报忙等它结束
+        if ((typeof fontLibsLoading !== "undefined" && fontLibsLoading)
+            || (typeof fileListLoading !== "undefined" && fileListLoading)) {
+          return "busy";
+        }
         const info = await checkFontLibrary(true).catch(() => null);
         if (info && typeof info.mounted === "boolean") {
           if (!info.mounted) return "absent";
           return info.busy ? "busy" : "ready";
         }
+        // 字体检测无结果才用文件列表复核；已知忙时不再叠请求抢 SD
         const list = await Backend.listFiles("sd").catch(() => null);
         const data = list && list.ok ? list.data : null;
         if (data && typeof data.mounted === "boolean") {
@@ -7934,6 +8165,9 @@
         }
       }
       async function startJobInner(gcode, btn, filename) {
+        if (typeof fontLibUploading !== "undefined" && fontLibUploading) {
+          log("warn", "字体库上传中，等完成再开始书写"); return;
+        }
         if (Backend._streamActive) { log("warn", "直连书写进行中"); return; }
         if (Backend._lastState && Backend._lastState !== "Idle") {
           log("warn", "机器" + Backend._lastState + "中，不能开始新任务");
@@ -7967,17 +8201,21 @@
           let sdState = await probeSdState();
           // busy 多半是字体检测/上传的短暂占用，等一下再判，
           // 别一忙就误报无卡；持续忙则弹窗让用户选直连
-          for (let i = 0; sdState === "busy" && i < 3; i++) {
+          // 字体库统计/分片加载等短暂占用可能持续数秒，多等几轮
+          for (let i = 0; sdState === "busy" && i < 8; i++) {
+            btn.textContent = "SD 忙，等待中…";
             await new Promise((r) => setTimeout(r, 1000));
             sdState = await probeSdState();
           }
           if (sdState !== "ready") {
-            const why = sdState === "busy" ? "SD 卡忙" : "未检测到 SD 卡";
+            const why = sdState === "busy" ? "SD 卡忙"
+              : sdState === "unknown" ? "SD 状态未知（固件无响应）"
+              : "未检测到 SD 卡";
             await offerDirect(why + "，改直连书写？不可脱机，不能关网页。");
             return;
           }
           btn.textContent = "上传并启动中…";
-          const result = await Backend.sendJob(gcode);
+          const result = await Backend.sendJob(gcode, filename);
           if (result.ok) {
             setMachineStatus("书写中");
             setProgress(0, "书写中：" + filename);
@@ -8066,6 +8304,8 @@
         return (n / 1073741824).toFixed(2) + " GB";
       }
       let fileSrc = "sd";
+      let fileDir = "/"; // SD 当前目录（Flash 扁平不用）
+      let fileOpToken = 0;
       let fileListToken = 0;
       let fileListLoading = false, fileListQueued = false;
       const FILE_TEXT_EXT = /\.(gcode|nc|txt|json|ya?ml|md|log|cfg|ini|html?|css|js)$/i;
@@ -8131,11 +8371,12 @@
       async function refreshFileListInner() {
         const token = ++fileListToken;
         const src = fileSrc;
+        const dir = fileDir;
         const listEl = $("fileList");
         const hint = $("fileHint");
         listEl.innerHTML = '<div class="sd-empty">正在读取…</div>';
-        const r = await Backend.listFiles(src);
-        if (token !== fileListToken || src !== fileSrc) return;
+        const r = await Backend.listFiles(src, dir);
+        if (token !== fileListToken || src !== fileSrc || dir !== fileDir) return;
         $("capWrap").hidden = true;
         if (!r.ok) {
           listEl.textContent = "";
@@ -8178,16 +8419,39 @@
           .slice()
           .sort((a, b) => (!!b.dir - !!a.dir)
             || String(a.path || a.name).localeCompare(String(b.path || b.name)));
-        hint.textContent = r.legacy
+        hint.textContent = (r.legacy
           ? "旧固件：仅列根目录 G-code（/sd/list 不可用）。"
-          : (src === "sd" ? "SD 卡" : "Flash") + " 共 " + files.length + " 项。";
-        if (!files.length) {
-          listEl.innerHTML = '<div class="sd-empty">没有文件。</div>';
-          return;
-        }
+          : (src === "sd" ? "SD 卡 " + dir : "Flash")
+            + " 共 " + files.length + " 项。")
+          + (data.truncated ? " 超 512 项已截断。" : "");
         listEl.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        if (src === "sd" && dir !== "/") {
+          const upRow = document.createElement("div");
+          upRow.className = "sd-file-row";
+          const upBtn = document.createElement("button");
+          upBtn.type = "button"; upBtn.className = "btn";
+          upBtn.textContent = "← 上级目录 " + dir;
+          upBtn.addEventListener("click", () => {
+            const parts = dir.replace(/\/$/, "").split("/").filter(Boolean);
+            parts.pop();
+            fileDir = parts.length ? "/" + parts.join("/") + "/" : "/";
+            $("fileViewer").hidden = true;
+            refreshFileList();
+          });
+          upRow.appendChild(upBtn);
+          frag.appendChild(upRow);
+        }
+        if (!files.length) {
+          const empty = document.createElement("div");
+          empty.className = "sd-empty";
+          empty.textContent = "没有文件。";
+          frag.appendChild(empty);
+        }
         for (const f of files) {
-          const path = String(f.path || f.name || "").replace(/^\//, "");
+          const rel = String(f.path || f.name || "").replace(/^\//, "");
+          const path = src === "sd" && dir !== "/" && !rel.includes("/")
+            ? dir.replace(/^\//, "") + rel : rel;
           const base = path.split("/").pop();
           const row = document.createElement("div");
           row.className = "sd-file-row";
@@ -8201,6 +8465,20 @@
           size.textContent = f.dir ? "文件夹" : formatFileSize(f.size);
           meta.append(name, size);
           row.appendChild(meta);
+          if (f.dir && src === "sd") {
+            const ops = document.createElement("span");
+            ops.className = "file-ops";
+            const enter = document.createElement("button");
+            enter.type = "button"; enter.className = "btn";
+            enter.textContent = "进入";
+            enter.addEventListener("click", () => {
+              fileDir = "/" + path.replace(/\/$/, "") + "/";
+              $("fileViewer").hidden = true;
+              refreshFileList();
+            });
+            ops.appendChild(enter);
+            row.appendChild(ops);
+          }
           if (!f.dir) {
             const ops = document.createElement("span");
             ops.className = "file-ops";
@@ -8213,10 +8491,16 @@
               ops.appendChild(b);
             };
             mkBtn("查看", async () => {
+              if (src === "sd" && Backend._lastState
+                  && Backend._lastState !== "Idle") {
+                log("warn", "机器" + Backend._lastState + "中，结束后再读 SD 文件");
+                return;
+              }
               if (!FILE_TEXT_EXT.test(base)) {
                 log("warn", base + " 非文本文件，不预览，请下载");
                 return;
               }
+              const opToken = ++fileOpToken;
               log("info", "读取 " + path + " …");
               let text, truncated = false, totalSize = f.size;
               // SD 根目录 G-code 走已有流式查看接口（带截断标记）
@@ -8238,6 +8522,7 @@
                   return;
                 }
               }
+              if (opToken !== fileOpToken) return; // 已点更新的文件
               $("fileViewer").hidden = false;
               $("fileViewerTitle").textContent = path;
               $("fileViewerMeta").textContent = formatFileSize(totalSize)
@@ -8248,6 +8533,11 @@
               log("ok", "已加载 " + path + " 预览");
             });
             mkBtn("下载", async () => {
+              if (src === "sd" && Backend._lastState
+                  && Backend._lastState !== "Idle") {
+                log("warn", "机器" + Backend._lastState + "中，结束后再下载 SD 文件");
+                return;
+              }
               // 大文件走浏览器直下（流式落盘），不整份读进内存
               if (Number(f.size) > 4194304) {
                 const a = document.createElement("a");
@@ -8273,18 +8563,24 @@
             });
             if (src === "sd" && /\.(gcode|nc)$/i.test(base)) {
               mkBtn("运行", async () => {
-                if (!window.confirm("在写字机上运行 /" + path
-                    + "？确认纸张与笔已就位。")) return;
+                if (!await confirmInPage("在写字机上运行 /" + path
+                    + "？确认纸张与笔已就位。", "运行")) return;
                 await Backend.runSdGcode(path);
               });
             }
-            mkBtn("删除", async () => {
-              const critical = src === "flash" && FLASH_CRITICAL.test(base);
-              if (!window.confirm((critical
+            mkBtn("删除", async (ev) => {
+              if (src === "sd" && Backend._lastState
+                  && Backend._lastState !== "Idle") {
+                log("warn", "机器" + Backend._lastState + "中，不能删 SD 文件");
+                return;
+              }
+              const critical = src === "flash" && FLASH_CRITICAL.test(path);
+              if (!await confirmInPage((critical
                     ? "⚠️ " + base + " 是机器必需文件，删了可能开不了机/没字体！\n"
                     : "")
                   + "删除 " + (src === "sd" ? "SD 卡" : "Flash")
-                  + " 上的 " + path + "？无法恢复。")) return;
+                  + " 上的 " + path + "？无法恢复。", "删除")) return;
+              if (ev && ev.currentTarget) ev.currentTarget.disabled = true;
               const d = src === "sd"
                 ? await Backend.deleteSdGcode(path)
                 : await Backend.deleteFlashFile(path);
@@ -8297,12 +8593,14 @@
             }, true);
             row.appendChild(ops);
           }
-          listEl.appendChild(row);
+          frag.appendChild(row);
         }
+        listEl.appendChild(frag);
         log("ok", (src === "sd" ? "SD" : "Flash") + " 文件 " + files.length + " 项");
       }
       bindSeg("fileSrcSeg", "src", (v) => {
         fileSrc = v;
+        fileDir = "/";
         $("fileViewer").hidden = true;
         refreshFileList();
       });
@@ -8318,6 +8616,8 @@
       // 规范键名并提示确认。未成功读取配置前表单不回写文本，
       // 防止拿半截配置覆盖固件。
       let configLoaded = false;
+      let configDirty = false;
+      let configApplying = false;
       const CFG_FIELDS = [
         { id: "cfgXSpeed", label: "X 速度", appendKey: "x_max_rate",
           test: (full, key) => /(^|\.)x\.(max_rate|max_rate_mm_per_min|speed)$/.test(full)
@@ -8397,16 +8697,23 @@
         $(field.id).addEventListener("change", () => {
           const v = $(field.id).value.trim();
           if (!v) return;
+          if (!Number.isFinite(parseFloat(v))) {
+            log("warn", field.label + " 不是数字，未同步");
+            syncConfigForm();
+            return;
+          }
           if (!configLoaded) {
             $("configHint").textContent = "未读到配置，先点「重新读取」。";
             return;
           }
           applyConfigField(field, v);
+          configDirty = true;
           log("info", "配置表单：" + field.label + " = " + v + "（已同步文本，未应用）");
         });
       }
       let configSyncTimer = null;
       $("configText").addEventListener("input", () => {
+        configDirty = true;
         clearTimeout(configSyncTimer);
         configSyncTimer = setTimeout(syncConfigForm, 300);
       });
@@ -8444,10 +8751,18 @@
       ].join("\n");
       let loadConfigToken = 0;
       async function loadConfig() {
+        if (configDirty && configLoaded
+            && !await confirmInPage("配置有未应用修改，重新读取会覆盖。继续？",
+              "重新读取")) return;
         const token = ++loadConfigToken;
         const r = await Backend.getConfig();
         if (token !== loadConfigToken) return;
         if (!r.ok) {
+          if (configLoaded || configDirty) {
+            $("configHint").textContent = "读取失败（" + r.reason + "），保留当前文本。";
+            log("warn", "配置读取失败，保留当前文本：" + r.reason);
+            return;
+          }
           configLoaded = false;
           $("configText").value = CONFIG_SAMPLE;
           syncConfigForm();
@@ -8456,6 +8771,7 @@
           return;
         }
         configLoaded = true;
+        configDirty = false;
         $("configText").value = r.text;
         syncConfigForm();
         $("configHint").textContent = "已读取，改完点「应用」生效。";
@@ -8463,7 +8779,17 @@
       }
       $("btnConfigLoad").addEventListener("click", loadConfig);
       $("btnConfigApply").addEventListener("click", async () => {
+        if (configApplying) return;
+        if (Backend._lastState && Backend._lastState !== "Idle") {
+          log("warn", "机器" + Backend._lastState + "中，不能应用配置");
+          return;
+        }
         const text = $("configText").value;
+        if (new Blob([text]).size > 8192) {
+          log("err", "配置超过 8192 字节上限，先精简");
+          $("configHint").textContent = "配置超过 8192 字节，已阻止。";
+          return;
+        }
         if (!text.trim()) {
           log("warn", "配置文本为空，不应用");
           $("configHint").textContent = "文本为空，已阻止。";
@@ -8474,7 +8800,11 @@
           $("configHint").textContent = "未读到机器配置，已阻止应用示例。";
           return;
         }
-        if (!window.confirm("应用配置？写入 Flash 并生效，确认机器空闲。")) return;
+        if (!await confirmInPage("应用配置？写入 Flash 并生效，确认机器空闲。",
+          "应用")) return;
+        configApplying = true;
+        $("btnConfigApply").disabled = true;
+        try {
         const sv = await Backend.saveConfig(text);
         if (!sv.ok) {
           $("configHint").textContent = "写入失败：" + sv.reason + "，确认已连机器。";
@@ -8498,6 +8828,11 @@
         } else {
           $("configHint").textContent = "已写入，应用失败：" + r.reason + "，重启后生效。";
           log("err", "配置应用失败：" + r.reason);
+        }
+        if (r.ok) configDirty = false;
+        } finally {
+          configApplying = false;
+          $("btnConfigApply").disabled = false;
         }
       });
 
@@ -8607,12 +8942,14 @@
         if (data.busy) {
           listEl.innerHTML = '<div class="sd-empty">SD 忙（书写进行中），结束后刷新。</div>';
           hint.textContent = "忙，稍后刷新。";
+          renderFontFilesBox(data);
           return;
         }
         const libs = data.libraries || [];
         renderFontFilesBox(data);
         hint.textContent = "SD 上 " + libs.length + " 个字体库。";
         listEl.innerHTML = libs.length ? "" : '<div class="sd-empty">还没有字体库，上传一个。</div>';
+        const frag = document.createDocumentFragment();
         for (const lib of libs) {
           const row = document.createElement("div");
           row.className = "sd-file-row";
@@ -8635,27 +8972,38 @@
           del.className = "btn danger";
           del.textContent = "删除";
           del.addEventListener("click", async () => {
-            if (!window.confirm("删除字体库 " + lib.name + "（" + lib.path
-                + "）？整库删除，无法恢复。")) return;
+            if (Backend._lastState && Backend._lastState !== "Idle") {
+              log("warn", "机器" + Backend._lastState + "中，不能删字体库");
+              return;
+            }
+            if (!await confirmInPage("删除字体库 " + lib.name + "（" + lib.path
+                + "）？整库删除，无法恢复。", "删除")) return;
+            del.disabled = true;
             const d = await Backend.deleteFontLib(lib.lib);
             if (d.ok) {
               log("ok", "已删除字体库 " + lib.name);
+              clearFontCaches(true);
               fontStatusInfo = null;
               checkFontLibrary(true).then(() => refreshFontOptions());
               refreshFontLibs();
+              refreshStrokes().catch(() => {});
             } else {
+              del.disabled = false;
               log("err", "删除字体库失败：" + d.reason);
             }
           });
           ops.appendChild(del);
           row.appendChild(ops);
-          listEl.appendChild(row);
+          frag.appendChild(row);
         }
+        listEl.appendChild(frag);
       }
       // 从所选文件里挑字体库文件：latin.json + medians/2~9.json。
       // 文件夹上传带 webkitRelativePath，多选文件只有文件名——
       // medians 分片靠父目录名或文件名 2~9.json 识别。
+      let pickFontDup = 0, pickFontGz = 0;
       function pickFontFiles(fileList) {
+        pickFontDup = 0; pickFontGz = 0;
         const picked = new Map();
         for (const f of fileList) {
           const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
@@ -8667,7 +9015,9 @@
               && (parts.length < 2 || parts[parts.length - 2] === "medians")) {
             target = "medians/" + base;
           }
-          if (target && !picked.has(target)) picked.set(target, f);
+          if (/\.json\.gz$/i.test(base)) pickFontGz++;
+          if (target && picked.has(target)) pickFontDup++;
+          else if (target) picked.set(target, f);
         }
         return picked;
       }
@@ -8678,13 +9028,21 @@
           return;
         }
         if (fontLibUploading) { log("warn", "字体库上传进行中"); return; }
+        if (Backend._lastState && Backend._lastState !== "Idle") {
+          log("err", "机器" + Backend._lastState + "中，等空闲再传字体库");
+          return;
+        }
         const lib = $("fontLibName").value.trim();
-        if (!lib || lib.length > 48 || /[/\\":]/.test(lib) || lib.startsWith(".")) {
-          log("err", "先填新库名（不含 / \\ \" :，不以 . 开头）");
+        if (!lib || new TextEncoder().encode(lib).length > 48
+            || /[/\\":]/.test(lib) || lib.startsWith(".")
+            || lib.includes("..")) {
+          log("err", "先填新库名（≤48 字节，不含 / \\ \" :，不以 . 开头）");
           $("fontLibName").focus();
           return;
         }
         const picked = pickFontFiles(fileList);
+        if (pickFontGz) log("warn", "忽略 " + pickFontGz + " 个 .json.gz，上传只认 .json");
+        if (pickFontDup) log("warn", "有 " + pickFontDup + " 个重名分片，只取第一个");
         if (!picked.size) {
           log("err", "没找到字体文件，选字体库文件夹或 9 个 json");
           return;
@@ -8699,8 +9057,9 @@
         const missing = ["latin.json", ..."23456789".split("")
           .map((n) => "medians/" + n + ".json")]
           .filter((rel) => !picked.has(rel));
-        if (missing.length && !window.confirm("缺 " + missing.join("、")
-            + "，库将不完整。仍上传已选的 " + picked.size + " 个文件？")) return;
+        if (missing.length && !await confirmInPage("缺 " + missing.join("、")
+            + "，库将不完整。仍上传已选的 " + picked.size + " 个文件？",
+          "仍上传")) return;
         fontLibUploading = true;
         const wrap = $("fontUpWrap"), fill = $("fontUpFill"), text = $("fontUpText");
         wrap.hidden = false;
@@ -8731,15 +9090,18 @@
           fontLibUploading = false;
         }
         text.textContent = failed ? "上传中断，看日志。" : "上传完成。";
+        if (done > 0) clearFontCaches(true);
         if (failed && done > 0) {
           fontStatusInfo = null;
           checkFontLibrary(true).then(() => refreshFontOptions());
+          refreshStrokes().catch(() => {});
         }
         if (!failed) {
           log("ok", "字体库 " + lib + " 上传完成（" + entries.length + " 个文件）");
           fontStatusInfo = null;
           await checkFontLibrary(true);
           refreshFontOptions();
+          refreshStrokes().catch(() => {});
         }
         refreshFontLibs();
       }
@@ -8778,8 +9140,12 @@
         $("wifiModeSeg").querySelectorAll("button").forEach((b) =>
           b.setAttribute("aria-pressed", String(b.dataset.wifimode === mode)));
       }
-      bindSeg("wifiModeSeg", "wifimode", setWifiMode);
+      bindSeg("wifiModeSeg", "wifimode", (m) => {
+        wifiModeTouched = true; setWifiMode(m);
+      });
       let refreshWifiToken = 0;
+      let wifiModeTouched = false;
+      let wifiSaving = false;
       async function refreshWifi() {
         const token = ++refreshWifiToken;
         const r = await Backend.wifiStatus();
@@ -8794,20 +9160,34 @@
           ? "当前：连路由器 " + (d.connectedSsid || d.ssid || "—")
             + (d.connected ? "，IP " + d.ip : "，未连上")
           : "当前：热点 " + (d.apSsid || "GRBL_ESP") + "，IP " + (d.apIp || "192.168.0.1");
-        if (d.ssid) $("wifiSsid").value = d.ssid;
-        if (d.apSsid) $("apSsid").value = d.apSsid;
-        setWifiMode(d.radioMode === "STA" ? "sta" : "ap");
+        if (d.ssid && document.activeElement !== $("wifiSsid")) {
+          $("wifiSsid").value = d.ssid;
+        }
+        if (d.apSsid && document.activeElement !== $("apSsid")) {
+          $("apSsid").value = d.apSsid;
+        }
+        if (!wifiModeTouched) setWifiMode(d.radioMode === "STA" ? "sta" : "ap");
         log("ok", "WiFi 状态已读取");
       }
       $("btnWifiRefresh").addEventListener("click", refreshWifi);
       $("btnWifiSave").addEventListener("click", async () => {
+        if (wifiSaving) return;
+        wifiSaving = true;
+        $("btnWifiSave").disabled = true;
+        try { await wifiSaveInner(); }
+        finally { wifiSaving = false; $("btnWifiSave").disabled = false; }
+      });
+      async function wifiSaveInner() {
         if (wifiMode === "ap") {
           const apSsid = $("apSsid").value.trim();
           const apPw = $("apPassword").value;
           const admin = $("apAdmin").value;
           if (!apSsid) { log("err", "填热点名称"); $("apSsid").focus(); return; }
-          if (apPw && (apPw.length < 8 || apPw.length > 63)) {
-            log("err", "热点密码须 8–63 位（留空不改已存密码）"); return;
+          if (apPw && apPw !== "-" && (apPw.length < 8 || apPw.length > 63)) {
+            log("err", "热点密码须 8–63 位（留空不改，- 清空）"); return;
+          }
+          if (new TextEncoder().encode(apSsid).length > 32) {
+            log("err", "热点名称超过 32 字节（中文约 10 字）"); return;
           }
           if (!admin) { log("err", "输入管理员密码"); $("apAdmin").focus(); return; }
           const r = await Backend.wifiApSave(apSsid, apPw, admin);
@@ -8828,8 +9208,12 @@
           $("wifiSsid").focus();
           return;
         }
-        if (pw && (pw.length < 8 || pw.length > 63)) {
-          log("err", "WiFi 密码须 8–63 位（留空不改已存密码）");
+        if (pw && pw !== "-" && (pw.length < 8 || pw.length > 63)) {
+          log("err", "WiFi 密码须 8–63 位（留空不改，- 清空）");
+          return;
+        }
+        if (new TextEncoder().encode(ssid).length > 32) {
+          log("err", "WiFi 名称超过 32 字节（中文约 10 字）");
           return;
         }
         const r = await Backend.wifiSave(wifiMode, ssid, pw);
@@ -8841,9 +9225,15 @@
           $("wifiHint").textContent = "保存失败（" + r.reason + "）。";
           log("err", "WiFi 保存失败：" + r.reason);
         }
-      });
+      }
       $("btnWifiApply").addEventListener("click", async () => {
-        if (!window.confirm("重启应用 WiFi 设置？连不上自动回热点 192.168.0.1。")) return;
+        if (Backend._streamActive || (Backend._lastState
+            && Backend._lastState !== "Idle")) {
+          log("err", "书写中不能重启应用 WiFi，先停止任务");
+          return;
+        }
+        if (!await confirmInPage("重启应用 WiFi 设置？连不上自动回热点 192.168.0.1。",
+          "重启")) return;
         log("info", "重启中…稍后按新地址打开网页");
         $("wifiHint").textContent = "重启中…用局域网 IP 或热点 192.168.0.1 打开。";
         const r = await Backend.wifiApply();
@@ -8977,14 +9367,21 @@
           const url = URL.createObjectURL(new Blob([im.bytes], { type: im.mime }));
           const img = new Image();
           const entry = { img, url, name: file.name,
-            wMm: im.wMm, hMm: im.hMm, ratio: im.wMm / im.hMm };
+            wMm: im.wMm, hMm: im.hMm,
+            ratio: im.hMm > 0 ? im.wMm / im.hMm : 1 };
           soloImg = entry;
           img.onload = () => {
             if (soloImg !== entry) return; // 已删除/换图
             entry.ratio = img.naturalWidth / img.naturalHeight;
             soloFitSize(); renderImgList();
           };
-          img.onerror = () => log("warn", "图片解码失败：" + file.name);
+          img.onerror = () => {
+            if (soloImg !== entry) return;
+            URL.revokeObjectURL(url);
+            soloImg = null;
+            renderImgList();
+            log("err", "图片解码失败：" + file.name);
+          };
           img.src = url;
           soloFitSize(); renderImgList();
           log("ok", "已上传图片 " + file.name);
@@ -9026,7 +9423,7 @@
           + Math.round(soloImg.wMm) + "×" + Math.round(soloImg.hMm) + "mm");
       });
       function generateSoloGcode() {
-        if (!soloImg || !soloImg.img.complete) {
+        if (!soloImg || !soloImg.img.complete || !soloImg.img.naturalWidth) {
           log("warn", "先上传图片"); return null;
         }
         const segs = imageSegments(soloImg, soloImg.wMm, soloImg.hMm) || [];
@@ -9038,16 +9435,21 @@
           "; Origin at image top-left; Y up (same as document page),"
             + " image extends to Y-" + Math.round(soloImg.hMm),
           "G21 ; mm", "G90 ; absolute", "G0 Z" + PEN_UP_Z + " ; pen up"];
+        let curFeed = null;
+        const feed = (v) => curFeed === v ? "" : (curFeed = v, " F" + v);
         for (const ln of segs) {
+          if (Math.hypot(ln.x2 - ln.x1, ln.y2 - ln.y1) < 0.02) continue;
           const x1 = ln.x1, x2 = ln.x2;
           // 左上角原点：机器 Y 向上与文档页一致，图片往下 Y 为负
           const y1 = -ln.y1;
           const y2 = -ln.y2;
-          lines.push("G0 X" + f(x1) + " Y" + f(y1) + " F" + TRAVEL_FEED);
-          lines.push("G1 Z" + PEN_DOWN_Z + " F600");
-          lines.push("G1 X" + f(x1) + " Y" + f(y1) + " F" + WRITE_FEED);
-          lines.push("G1 X" + f(x2) + " Y" + f(y2) + " F" + WRITE_FEED);
+          lines.push("G0 X" + f(x1) + " Y" + f(y1) + feed(TRAVEL_FEED));
+          lines.push("G1 Z" + PEN_DOWN_Z + feed(600));
+          lines.push("G1 X" + f(x2) + " Y" + f(y2) + feed(WRITE_FEED));
           lines.push("G0 Z" + PEN_UP_Z);
+        }
+        if (soloImg.wMm > 300 || soloImg.hMm > 200) {
+          log("warn", "图片超出机器行程 300×200mm，确认原点位置");
         }
         lines.push("G0 X0 Y0 ; return to origin", "M2");
         return lines.join("\n") + "\n";
@@ -9077,9 +9479,7 @@
       /* ---------------- 预设 / 设置记忆 / 模板 ---------------- */
       const UI_SETTINGS_KEY = "wm-ui-settings";
       let saveUiTimer = null;
-      function saveUiSettings() {
-        clearTimeout(saveUiTimer);
-        saveUiTimer = setTimeout(() => {
+      function writeUiSettings() {
           try {
             localStorage.setItem(UI_SETTINGS_KEY, JSON.stringify({
               paper: state.paper, orientation: state.orientation,
@@ -9092,8 +9492,12 @@
               imgLineSpacing: $("imgLineSpacing").value,
             }));
           } catch (e) { /* 忽略 */ }
-        }, 300);
       }
+      function saveUiSettings() {
+        clearTimeout(saveUiTimer);
+        saveUiTimer = setTimeout(writeUiSettings, 300);
+      }
+      window.addEventListener("pagehide", writeUiSettings);
       function restoreUiSettings() {
         try {
           const saved = JSON.parse(localStorage.getItem(UI_SETTINGS_KEY) || "null");
@@ -9421,17 +9825,21 @@
         const pri = $("fontPrimary"), sec = $("fontSecondary");
         if (!pri || !sec) return;
         refreshFontOptions();
+        let applyToken = 0;
         const apply = async () => {
+          const token = ++applyToken;
           fontPrimary = pri.value; fontSecondary = sec.value;
           try {
             localStorage.setItem("wm-font-src",
               JSON.stringify({ primary: fontPrimary, secondary: fontSecondary }));
           } catch (e) { /* 忽略 */ }
-          strokeCache.clear(); strokeVersion++;
-          // 主要库是 SD 时先加载其 latin（字宽以它为准）再重排
+          clearFontCaches(true);
+          // 主要库是 SD 时先加载其 latin（字宽以它为准）再重排；
+          // 切回 Flash 恢复内置 latin 表，不残留 SD 库字宽
           const libPath = fontLibPath(fontPrimary);
           if (libPath) await loadLatin(libPath);
-          else if (flashFontMap) { /* Flash latin 已在 LATIN_GLYPHS */ }
+          else LATIN_GLYPHS = flashLatinGlyphs;
+          if (token !== applyToken) return; // 已有更新的一次切换
           builtinCache.clear(); advanceCache.clear(); layoutStale = true;
           log("info", "字体：主要 " + fontLibName(fontPrimary)
             + "，次要 " + fontLibName(fontSecondary));
@@ -9443,7 +9851,8 @@
         sec.addEventListener("change", apply);
         $("btnFontRefresh").addEventListener("click", async () => {
           fontStatusInfo = null;
-          clearFontFailures();
+          flashFontFailAt = 0;
+          clearFontCaches(true); // 换卡/换库后不吃旧分片缓存
           await checkFontLibrary(true);
           refreshFontOptions();
           refreshStrokes().catch(() => {});

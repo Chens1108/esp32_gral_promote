@@ -112,9 +112,15 @@ namespace WebUI {
 
     static keyval_t params[10];
     bool            split_params(char* parameter) {
+        if (!parameter) {
+            return false;
+        }
         int i = 0;
         for (char* s = parameter; *s; s++) {
             if (*s == '=') {
+                if (i >= 9) {
+                    return false;  // params[10] 还要留一格给结尾 NULL，超了以前直接越界写
+                }
                 params[i].value = s + 1;
                 *s              = '\0';
                 // Search backward looking for the start of the key,
@@ -170,8 +176,14 @@ Error WebCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Web
     if (!value) {
         value = &empty;
     }
-    WebUI::espresponse = out;
-    return _action(value, auth_level);
+    // 保存/恢复：runLocalFile 里 execute_line 可能嵌套触发另一个
+    // WebCommand，旧写法把全局 espresponse 覆盖掉，外层后续输出
+    // 打到内层（可能已销毁）的响应流上。
+    WebUI::ESPResponseStream* prevResponse = WebUI::espresponse;
+    WebUI::espresponse      = out;
+    Error              err  = _action(value, auth_level);
+    WebUI::espresponse      = prevResponse;
+    return err;
 };
 
 namespace WebUI {
@@ -297,31 +309,63 @@ namespace WebUI {
             return Error::IdleError;
         }
         String path = trim(parameter);
-        if ((path.length() > 0) && (path[0] != '/')) {
+        if (path.length() == 0) {
+            return Error::InvalidValue;
+        }
+        if (path[0] != '/') {
             path = "/" + path;
         }
-        if (!SPIFFS.exists(path)) {
+        File currentfile = SPIFFS.open(path, FILE_READ);
+        if (!currentfile || currentfile.isDirectory()) {
+            if (currentfile) {
+                currentfile.close();
+            }
             webPrintln("Error: No such file!");
             return Error::FsFileNotFound;
         }
-        File currentfile = SPIFFS.open(path, FILE_READ);
-        if (!currentfile) {  //if file open success
-            return Error::FsFailedOpenFile;
-        }
-        //until no line in file
-        Error   err;
+        // 分块拼行：readStringUntil 对无换行的二进制文件会把整文件
+        // 读进 String 爆堆；超 254 字节的行以前静默截断后执行，
+        // 半条指令可能做出错误动作，现在明确报错停。
         Error   accumErr = Error::Ok;
         uint8_t client   = (espresponse) ? espresponse->client() : CLIENT_ALL;
-        while (currentfile.available()) {
-            String currentline = currentfile.readStringUntil('\n');
-            if (currentline.length() > 0) {
-                byte line[256];
-                currentline.getBytes(line, 255);
-                err = execute_line((char*)line, client, auth_level);
-                if (err != Error::Ok) {
-                    accumErr = err;
+        char    line[256];
+        int     len = 0;
+        uint8_t buf[512];
+        bool    stop = false;
+        while (!stop) {
+            int v = currentfile.read(buf, sizeof(buf));
+            if (v < 0) {
+                accumErr = Error::FsFailedRead;
+                break;
+            }
+            if (v == 0) {
+                break;  // EOF
+            }
+            for (int i = 0; i < v && !stop; i++) {
+                char c = (char)buf[i];
+                if (c == '\n' || c == '\r') {
+                    if (len > 0) {
+                        line[len] = '\0';
+                        Error err = execute_line(line, client, auth_level);
+                        if (err != Error::Ok) {
+                            accumErr = err;
+                        }
+                        len = 0;
+                        COMMANDS::wait(1);
+                    }
+                } else if (len >= 254) {
+                    accumErr = Error::FsFailedRead;
+                    stop     = true;
+                } else {
+                    line[len++] = c;
                 }
-                COMMANDS::wait(1);
+            }
+        }
+        if (!stop && len > 0) {
+            line[len] = '\0';
+            Error err = execute_line(line, client, auth_level);
+            if (err != Error::Ok) {
+                accumErr = err;
             }
         }
         currentfile.close();
@@ -333,24 +377,29 @@ namespace WebUI {
             return Error::IdleError;
         }
         String path = trim(parameter);
-        if ((path.length() > 0) && (path[0] != '/')) {
+        if (path.length() == 0) {
+            return Error::InvalidValue;
+        }
+        if (path[0] != '/') {
             path = "/" + path;
         }
-        if (!SPIFFS.exists(path)) {
+        File currentfile = SPIFFS.open(path, FILE_READ);
+        if (!currentfile || currentfile.isDirectory()) {
+            if (currentfile) {
+                currentfile.close();
+            }
             webPrintln("Error: No such file!");
             return Error::FsFileNotFound;
         }
-        File currentfile = SPIFFS.open(path, FILE_READ);
-        if (!currentfile) {
-            return Error::FsFailedOpenFile;
+        // 512B 分块输出：旧 readStringUntil 对无换行文件整文件进
+        // String（font.bin.gz 之类直接爆堆），且每行多加一个换行。
+        char buf[513];
+        int  v;
+        while ((v = currentfile.read((uint8_t*)buf, 512)) > 0) {
+            buf[v] = '\0';
+            webPrint(buf);
         }
-        while (currentfile.available()) {
-            // String currentline = currentfile.readStringUntil('\n');
-            //            if (currentline.length() > 0) {
-            //                webPrintln(currentline);
-            //            }
-            webPrintln(currentfile.readStringUntil('\n'));
-        }
+        webPrintln("");
         currentfile.close();
         return Error::Ok;
     }
@@ -502,7 +551,13 @@ namespace WebUI {
 
                 wifi_config_t conf;
                 esp_wifi_get_config(WIFI_IF_AP, &conf);
-                webPrintln("SSID: ", (const char*)conf.ap.ssid);
+                {  // ssid 定长数组满 32 字节时无结尾 \0，按 ssid_len 有界构造
+                    char    ssidBuf[33];
+                    uint8_t ssidLen = conf.ap.ssid_len > 32 ? 32 : conf.ap.ssid_len;
+                    memcpy(ssidBuf, conf.ap.ssid, ssidLen);
+                    ssidBuf[ssidLen] = '\0';
+                    webPrintln("SSID: ", ssidBuf);
+                }
                 webPrintln("Visible: ", (conf.ap.ssid_hidden == 0) ? "Yes" : "No");
 
                 const char* mode;
@@ -543,9 +598,12 @@ namespace WebUI {
                 tcpip_adapter_get_sta_list(&station, &tcpip_sta_list);
                 webPrintln("Connected clients: ", String(station.num));
 
-                for (int i = 0; i < station.num; i++) {
-                    webPrint(wifi_config.mac2str(tcpip_sta_list.sta[i].mac));
-                    webPrintln(" ", IPAddress(tcpip_sta_list.sta[i].ip.addr));
+                {  // 两次查询之间客户端可能增减，取小者防越界读 sta 数组
+                    int staCount = station.num < tcpip_sta_list.num ? station.num : tcpip_sta_list.num;
+                    for (int i = 0; i < staCount; i++) {
+                        webPrint(wifi_config.mac2str(tcpip_sta_list.sta[i].mac));
+                        webPrintln(" ", IPAddress(tcpip_sta_list.sta[i].ip.addr));
+                    }
                 }
                 webPrint("Disabled Mode: ");
                 print_mac("STA", WiFi.macAddress());
@@ -603,7 +661,7 @@ namespace WebUI {
 
 #ifdef ENABLE_WIFI
     static Error listAPs(char* parameter, AuthenticationLevel auth_level) {  // ESP410
-        JSONencoder j(espresponse->client() != CLIENT_WEBUI);
+        JSONencoder j(!espresponse || espresponse->client() != CLIENT_WEBUI);
         j.begin();
         j.begin_array("AP_LIST");
         // An initial async scanNetworks was issued at startup, so there
@@ -635,7 +693,7 @@ namespace WebUI {
         }
         j.end_array();
         webPrint(j.end());
-        if (espresponse->client() != CLIENT_WEBUI) {
+        if (espresponse && espresponse->client() != CLIENT_WEBUI) {
             espresponse->println("");
         }
         return Error::Ok;
@@ -659,7 +717,7 @@ namespace WebUI {
     }
 
     static Error listSettings(char* parameter, AuthenticationLevel auth_level) {  // ESP400
-        JSONencoder j(espresponse->client() != CLIENT_WEBUI);
+        JSONencoder j(!espresponse || espresponse->client() != CLIENT_WEBUI);
         j.begin();
         j.begin_array("EEPROM");
         for (Setting* js = Setting::List; js; js = js->next()) {
@@ -679,6 +737,10 @@ namespace WebUI {
             return Error::InvalidValue;
         }
         String path = trim(parameter);
+        if (path.length() == 0) {
+            webPrintln("Missing file name!");
+            return Error::InvalidValue;
+        }
         if (path[0] != '/') {
             path = "/" + path;
         }
@@ -712,9 +774,10 @@ namespace WebUI {
         while (readFileLine(fileLine, 255)) {
             webPrintln(fileLine);
         }
+        bool readFailed = sd_read_failed();  // closeFile 会清标志，先记下
         webPrintln("");
         closeFile();
-        return Error::Ok;
+        return readFailed ? Error::FsFailedRead : Error::Ok;
     }
 
     static Error runSDFile(char* parameter, AuthenticationLevel auth_level) {  // ESP220
@@ -759,7 +822,7 @@ namespace WebUI {
         SDState state = get_sd_state(true);
         if (state != SDState::Idle || !sd_try_claim(SDState::BusyParsing)) {
             webPrintln((state == SDState::NotPresent) ? "No SD card" : "Busy");
-            return Error::Ok;
+            return (state == SDState::NotPresent) ? Error::FsFailedMount : Error::FsFailedBusy;
         }
         String path = parameter;
         if (parameter[0] != '/') {
@@ -792,6 +855,9 @@ namespace WebUI {
                 }
             }
         }
+        if (result == Error::Ok) {
+            sd_space_invalidate();
+        }
         set_sd_state(SDState::Idle);
         return result;
     }
@@ -810,7 +876,7 @@ namespace WebUI {
             }
         }
         webPrintln("");
-        listDir(SD, "/", 10, espresponse->client());
+        listDir(SD, "/", 10, espresponse ? espresponse->client() : CLIENT_ALL);
         uint64_t total = SD.totalBytes();
         uint64_t used  = SD.usedBytes();
         String   ssd   = "[SD Free:" + ESPResponseStream::formatBytes(total > used ? total - used : 0);
@@ -824,15 +890,16 @@ namespace WebUI {
 #endif
 
     void listDirLocalFS(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
-        //char temp_filename[128]; // to help filter by extension	TODO: 128 needs a definition based on something
+        if (levels > 6) {
+            levels = 6;  // 每层占目录句柄，深递归会耗尽打开文件数
+        }
         File root = fs.open(dirname);
         if (!root) {
-            //FIXME: need proper error for FS and not usd sd one
             report_status_message(Error::FsFailedOpenDir, client);
             return;
         }
         if (!root.isDirectory()) {
-            //FIXME: need proper error for FS and not usd sd one
+            root.close();
             report_status_message(Error::FsDirNotFound, client);
             return;
         }
@@ -840,21 +907,30 @@ namespace WebUI {
         while (file) {
             if (file.isDirectory()) {
                 if (levels) {
-                    listDirLocalFS(fs, file.name(), levels - 1, client);
+                    String subdir = file.name();  // 先拷名再关句柄再递归
+                    file.close();
+                    listDirLocalFS(fs, subdir.c_str(), levels - 1, client);
+                } else {
+                    file.close();
                 }
             } else {
-                grbl_sendf(CLIENT_ALL, "[FILE:%s|SIZE:%d]\r\n", file.name(), file.size());
+                grbl_sendf(CLIENT_ALL, "[FILE:%s|SIZE:%lu]\r\n", file.name(),
+                           (unsigned long)file.size());
+                file.close();
             }
             file = root.openNextFile();
         }
+        root.close();
     }
 
     static Error listLocalFiles(char* parameter, AuthenticationLevel auth_level) {  // No ESP command
         webPrintln("");
-        listDirLocalFS(SPIFFS, "/", 10, espresponse->client());
-        String ssd = "[Local FS Free:" + ESPResponseStream::formatBytes(SPIFFS.totalBytes() - SPIFFS.usedBytes());
-        ssd += " Used:" + ESPResponseStream::formatBytes(SPIFFS.usedBytes());
-        ssd += " Total:" + ESPResponseStream::formatBytes(SPIFFS.totalBytes());
+        listDirLocalFS(SPIFFS, "/", 10, espresponse ? espresponse->client() : CLIENT_ALL);
+        size_t totalB = SPIFFS.totalBytes();  // total/used 各扫一遍 SPIFFS，只各查一次
+        size_t usedB  = SPIFFS.usedBytes();
+        String ssd = "[Local FS Free:" + ESPResponseStream::formatBytes(totalB > usedB ? totalB - usedB : 0);
+        ssd += " Used:" + ESPResponseStream::formatBytes(usedB);
+        ssd += " Total:" + ESPResponseStream::formatBytes(totalB);
         ssd += "]";
         webPrintln(ssd);
         return Error::Ok;
@@ -862,35 +938,48 @@ namespace WebUI {
 
     static void listDirJSON(fs::FS& fs, const char* dirname, uint8_t levels, JSONencoder* j) {
         File root = fs.open(dirname);
+        if (!root || !root.isDirectory()) {
+            if (root) {
+                root.close();
+            }
+            return;
+        }
         File file = root.openNextFile();
         while (file) {
-            const char* tailName = strchr(file.name(), '/');
-            tailName             = tailName ? tailName + 1 : file.name();
-            if (file.isDirectory() && levels) {
-                j->begin_array(tailName);
-                listDirJSON(fs, file.name(), levels - 1, j);
+            String      full     = file.name() ? file.name() : "";
+            int         slash    = full.lastIndexOf('/');  // 基名取最后一个 /，旧 strchr 取第一个
+            String      tailName = slash >= 0 ? full.substring(slash + 1) : full;
+            bool        isDir    = file.isDirectory();
+            size_t      fsize    = file.size();
+            file.close();  // 递归前关句柄，防深目录耗尽打开文件数
+            if (isDir && levels) {
+                j->begin_array(tailName.c_str());
+                listDirJSON(fs, full.c_str(), levels - 1, j);
                 j->end_array();
             } else {
                 j->begin_object();
-                j->member("name", tailName);
-                j->member("size", file.size());
+                j->member("name", tailName.c_str());
+                j->member("size", fsize);
                 j->end_object();
             }
             file = root.openNextFile();
         }
+        root.close();
     }
 
     static Error listLocalFilesJSON(char* parameter, AuthenticationLevel auth_level) {  // No ESP command
-        JSONencoder j(espresponse->client() != CLIENT_WEBUI);
+        JSONencoder j(!espresponse || espresponse->client() != CLIENT_WEBUI);
         j.begin();
         j.begin_array("files");
         listDirJSON(SPIFFS, "/", 4, &j);
         j.end_array();
-        j.member("total", SPIFFS.totalBytes());
-        j.member("used", SPIFFS.usedBytes());
-        j.member("occupation", String(100 * SPIFFS.usedBytes() / SPIFFS.totalBytes()));
+        size_t totalB = SPIFFS.totalBytes();
+        size_t usedB  = SPIFFS.usedBytes();
+        j.member("total", totalB);
+        j.member("used", usedB);
+        j.member("occupation", String(totalB ? 100 * usedB / totalB : 0));  // SPIFFS 未挂载时除零崩溃
         webPrint(j.end());
-        if (espresponse->client() != CLIENT_WEBUI) {
+        if (espresponse && espresponse->client() != CLIENT_WEBUI) {
             webPrintln("");
         }
         return Error::Ok;
@@ -1009,7 +1098,14 @@ namespace WebUI {
         char* gateway = get_param("GW", false);
         char* netmask = get_param("MSK", false);
         char* ip      = get_param("IP", false);
-
+        if (!*ip || !*netmask || !*gateway) {
+            return Error::InvalidValue;  // 缺参先拒，免得 IP 已落盘、MSK 失败成半套配置
+        }
+        // 三个都先验格式再逐个落盘
+        IPAddress probe;
+        if (!probe.fromString(ip) || !probe.fromString(netmask) || !probe.fromString(gateway)) {
+            return Error::InvalidValue;
+        }
         Error err = wifi_sta_ip->setStringValue(ip);
         if (err == Error::Ok) {
             err = wifi_sta_netmask->setStringValue(netmask);

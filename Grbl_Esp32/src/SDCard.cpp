@@ -207,7 +207,7 @@ boolean closeFile() {
   return true if a line is
 */
 boolean readFileLine(char* line, int maxlen) {
-    if (!myFile || maxlen < 2) {
+    if (!line || !myFile || maxlen < 2) {
         report_status_message(Error::FsFailedRead, SD_client);
         return false;
     }
@@ -245,6 +245,14 @@ boolean readFileLine(char* line, int maxlen) {
             sd_line_len = (size_t)v;
         }
         char c = (char)sd_line_buf[sd_line_pos++];
+        if (c == '\0') {
+            // 二进制文件误当 G-code 跑：NUL 会让 execute_line
+            // 静默截断本行剩余部分，宁可明确报错停机。
+            sd_line_error = true;
+            line[len]     = '\0';
+            report_status_message(Error::FsFailedRead, SD_client);
+            return false;
+        }
         if (c == '\n') {
             line[len] = '\0';
             return true;  // 空行也返回 true（len=0），与旧语义一致
@@ -797,6 +805,14 @@ SDState get_sd_state(bool refresh) {
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount failed: %s (CS=%d SCK=%d MISO=%d MOSI=%d)",
                    sd_mount_error, GRBL_SPI_SS, GRBL_SPI_SCK, GRBL_SPI_MISO, GRBL_SPI_MOSI);
     return sd_state;
+}
+
+void sd_space_invalidate() {
+    sd_space_valid = false;
+}
+
+bool sd_read_failed() {
+    return sd_line_error;
 }
 
 SDState set_sd_state(SDState state) {

@@ -191,20 +191,31 @@ void system_flag_wco_change() {
 }
 
 float system_convert_axis_steps_to_mpos(int32_t* steps, uint8_t idx) {
-    float pos;
+    if (!steps || idx >= MAX_N_AXIS || !axis_settings[idx]) {
+        return 0.0f;
+    }
     float steps_per_mm = axis_settings[idx]->steps_per_mm->get();
-    pos                = steps[idx] / steps_per_mm;
-    return pos;
+    if (!(steps_per_mm > 0.0f)) {
+        return 0.0f;  // 步数/mm 为 0/NaN 时不返回 inf 坐标
+    }
+    return steps[idx] / steps_per_mm;
 }
 
 // Returns machine position of axis 'idx'. Must be sent a 'step' array.
 // NOTE: If motor steps and machine position are not in the same coordinate frame, this function
 //   serves as a central place to compute the transformation.
 void system_convert_array_steps_to_mpos(float* position, int32_t* steps) {
-    auto  n_axis = number_axis->get();
+    auto n_axis = number_axis->get();
+    if (n_axis > MAX_N_AXIS) {
+        n_axis = MAX_N_AXIS;  // VLA 长度钳制，防设置异常时栈溢出
+    }
+    if (n_axis < 1) {
+        n_axis = 1;
+    }
     float motors[n_axis];
     for (int idx = 0; idx < n_axis; idx++) {
-        motors[idx] = (float)steps[idx] / axis_settings[idx]->steps_per_mm->get();
+        float spm    = axis_settings[idx] ? axis_settings[idx]->steps_per_mm->get() : 0.0f;
+        motors[idx]  = (spm > 0.0f) ? (float)steps[idx] / spm : 0.0f;
     }
     motors_to_cartesian(position, motors, n_axis);
 }
@@ -372,9 +383,16 @@ bool sys_set_analog(uint8_t io_num, float percent) {
     TODO: Make this more robust.
 */
 int8_t sys_get_next_PWM_chan_num() {
-    static uint8_t next_PWM_chan_num = 2;  // start at 2 to avoid spindle
-    if (next_PWM_chan_num < 8) {           // 7 is the max PWM channel number
-        return next_PWM_chan_num++;
+    static uint8_t       next_PWM_chan_num = 2;  // start at 2 to avoid spindle
+    static portMUX_TYPE  pwm_mux           = portMUX_INITIALIZER_UNLOCKED;
+    int8_t               chan              = -1;
+    portENTER_CRITICAL(&pwm_mux);  // 双核同时申请不能拿到同一通道
+    if (next_PWM_chan_num < 8) {   // 7 is the max PWM channel number
+        chan = next_PWM_chan_num++;
+    }
+    portEXIT_CRITICAL(&pwm_mux);
+    if (chan >= 0) {
+        return chan;
     } else {
         grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "Error: out of PWM channels");
         return -1;

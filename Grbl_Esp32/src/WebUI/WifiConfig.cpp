@@ -125,15 +125,12 @@ namespace WebUI {
         if (!hostname) {
             return true;
         }
-        char c;
         // length is checked automatically by string setting
-        //only letter and digit
-        for (int i = 0; i < strlen(hostname); i++) {
-            c = hostname[i];
+        //only letter and digit；(unsigned char) 防 UTF-8 字节
+        //以负数传给 isdigit/isalpha（未定义行为）
+        for (const char* p = hostname; *p; p++) {
+            unsigned char c = (unsigned char)*p;
             if (!(isdigit(c) || isalpha(c) || c == '-')) {
-                return false;
-            }
-            if (c == ' ') {
                 return false;
             }
         }
@@ -152,7 +149,7 @@ namespace WebUI {
         if (!ssid) {
             return true;
         }
-        for (int i = 0; i < strlen(ssid); i++) {
+        for (size_t i = 0, n = strlen(ssid); i < n; i++) {
             uint8_t c = (uint8_t)ssid[i];
             // SSID 是字节串（最长 32 字节），中文路由器/热点名
             // 是 UTF-8 多字节。旧 isPrintable 对 >=0x80 全拒，
@@ -176,6 +173,14 @@ namespace WebUI {
         }
         if (strlen(password) == 0) {
             return true;  //open network
+        }
+        // 长度由 StringSetting(8..64) 校验；控制字符存进去
+        // 只会让 STA/AP 永远连不上/起不来，提前拒。
+        for (const char* p = password; *p; p++) {
+            uint8_t c = (uint8_t)*p;
+            if (c < 0x20 || c == 0x7f) {
+                return false;
+            }
         }
 
         // Limited size. Length is checked automatically by string setting
