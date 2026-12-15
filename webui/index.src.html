@@ -5566,7 +5566,7 @@
           flashFontFailed = false;
           log("ok", "Flash 字体就绪（" + flashFontMap.size + " 字）");
           return flashFontMap;
-        })().catch((err) => {
+        }).catch((err) => {
           flashFontPromise = null;
           flashFontFailed = true;
           flashFontFailAt = Date.now();
@@ -5604,7 +5604,7 @@
             builtinCache.clear(); advanceCache.clear(); layoutStale = true;
           }
           return data;
-        })().catch((err) => {
+        }).catch((err) => {
           // 忙/未挂载是暂时状态，不进 60 秒负缓存
           if (!(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
@@ -5681,7 +5681,7 @@
           }
           if (fontLibPath(fontPrimary) === libPath) setFontStatus(null);
           return data;
-        })().catch((err) => {
+        }).catch((err) => {
           if (!(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             fontFailAt.set("shard|" + key, Date.now());
