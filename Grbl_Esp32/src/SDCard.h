@@ -78,9 +78,14 @@ extern WebUI::AuthenticationLevel SD_auth_level;
 SDState  get_sd_state(bool refresh);
 // 原子地把 SD 从 Idle 占用为 busy 状态（已挂载且无挂载/卸载进行中
 // 才成功）。网页任务和主任务会并发碰 SD，先 get_sd_state 查 Idle
-// 再 set_sd_state 占用的两步写法中间会被另一任务插队，必须用这个。
-// 成功后由占用方负责 set_sd_state(SDState::Idle) 释放。
+// 再赋状态占用的两步写法中间会被另一任务插队，必须用这个。
+// 成功后由占用方负责 sd_release_claim(占用的状态) 释放。
 bool     sd_try_claim(SDState busy);
+// 原子释放：状态仍是 expected（自己 claim 的那个 Busy）才
+// 回 Idle，返回是否真释放。无条件 set Idle 会在占用已被
+// 释放并被别人重新 claim 时踩掉别人的占用、放第三个任务
+// 进来并发碰卡，所以释放一律带期望状态走这里。
+bool     sd_release_claim(SDState expected);
 // 挂载代次：每次成功挂载 +1（卸载不减）。上层缓存（字体库
 // 发现结果等）记下生成时的代次，换卡/重挂后代次变了就失效，
 // 不会拿旧卡的目录当新卡的。0 = 从未挂载成功。
@@ -99,7 +104,6 @@ bool     sd_read_failed();
 // 先把 CS 拉高防误选，延时等电源稳定再在低优先级任务里挂载，
 // 用户打开网页时卡通常已挂好，不用在请求里现挂现等。
 void     sd_start_boot_mount();
-SDState  set_sd_state(SDState state);
 void     listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client);
 boolean  openFile(fs::FS& fs, const char* path);
 boolean  closeFile();

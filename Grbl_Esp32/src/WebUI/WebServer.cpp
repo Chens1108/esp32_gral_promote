@@ -342,12 +342,17 @@ namespace WebUI {
 
     // 逐段检查：任一段是 ".." 或 "." 即穿越/别名，拒绝。
     // 名字里带 ".." 子串（如 a..b.gcode）不是穿越段，放行。
+    // 段尾 '.'/空格也拒绝：FatFs 打开时剥掉段尾点/空格，
+    // "fonts./x"、"fonts /x" 实际就是 fonts/x，能绕过字体
+    // 目录保护（prot 只认 "/fonts/" 前缀）。
     static bool has_dot_segment(const String& path) {
         int start = 0;
         while (start <= (int)path.length()) {
             int    slash = path.indexOf('/', start);
             String seg   = slash < 0 ? path.substring(start) : path.substring(start, slash);
-            if (seg == ".." || seg == ".") {
+            if (seg == ".." || seg == "." ||
+                (seg.length() > 0 &&
+                 (seg[seg.length() - 1] == '.' || seg[seg.length() - 1] == ' '))) {
                 return true;
             }
             if (slash < 0) {
@@ -448,7 +453,24 @@ namespace WebUI {
         uint32_t st = stage < 0 ? 7u : (uint32_t)stage;
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
+        // 同一轮扫描内进度只进不退：字数续数换下一分片时
+        // offset 从 0 重来、阶段重试也会把 pct 打回小值，
+        // 网页进度条来回跳看起来像卡死/重扫。上一状态不是
+        // scanning（新一轮/暂停后恢复）才允许从小值开始。
+        uint32_t prev = prescan_progress;
+        if (scanning && (prev & (1u << 16)) && pct < (int)(prev & 0xff)) {
+            pct = (int)(prev & 0xff);
+        }
         prescan_progress = (scanning ? 1u << 16 : 0) | (st << 8) | (uint32_t)pct;
+    }
+    // 暂停（运动/书写上传占用）时清 scanning：旧写法直接
+    // return，scanning 停在 true，网页角标一直转、互斥操作
+    // 的 waitPrescan 一直等到超时。pct 保留当前值不假装完成。
+    static void prescan_pause_clear() {
+        uint32_t prev = prescan_progress;
+        if (prev & (1u << 16)) {
+            prescan_progress = (7u << 8) | (prev & 0xff);
+        }
     }
     static SemaphoreHandle_t scan_mux    = nullptr;
     static SemaphoreHandle_t snap_mux    = nullptr;
@@ -629,6 +651,22 @@ namespace WebUI {
         if (t) t.close();
         if (!sizeOk) { err = "uploaded file size mismatch on SD"; return false; }
         String bak = target + ".bak";
+        // target/bak 是目录时绝不能动：rename 会把整个目录
+        // 改名成 .bak、tmp 再占 target 名，字体库目录就这么
+        // 被一次上传搬走；bak 是目录时 remove 删不掉、后续
+        // rename 失败还会把旧文件留在 .bak 名下对不上。
+        {
+            File tf = SD.open(target, FILE_READ);
+            bool targetIsDir = tf && tf.isDirectory();
+            if (tf) tf.close();
+            File bf = SD.open(bak, FILE_READ);
+            bool bakIsDir = bf && bf.isDirectory();
+            if (bf) bf.close();
+            if (targetIsDir || bakIsDir) {
+                err = "target or backup is a directory";
+                return false;
+            }
+        }
         if (!SD.exists(target) && SD.exists(bak) && !SD.rename(bak, target)) {
             err = "cannot restore backup file";
             return false;
@@ -695,8 +733,10 @@ namespace WebUI {
     // 扫描用目录列表一次拿全 9 个分片的大小，不再逐个 open
     // （旧代码一个库 9 次 open、status 还重复查两遍）。
     static bool valid_font_lib_name(const String& name) {
-        if (name.length() == 0 || name.length() > 48 || name[0] == '.') {
-            return false;
+        if (name.length() == 0 || name.length() > 48 || name[0] == '.' ||
+            name[name.length() - 1] == '.' ||
+            name[name.length() - 1] == ' ') {
+            return false;  // 段尾点/空格会被 FatFs 剥掉成别名
         }
         for (size_t i = 0; i < name.length(); i++) {
             uint8_t c = (uint8_t)name[i];
@@ -787,7 +827,10 @@ namespace WebUI {
         int  scanned   = 0;
         while (entry && scanned < 256) {
             if (font_discover_expired(deadline)) {
-                font_discover_incomplete = true;
+                // latin 已找到（plain/gz 任一）时根目录再扫也
+                // 只是找 plain 替换 gz，库已完整识别，不算
+                // 不完整，免得发现结果永远不进缓存反复重扫
+                if (!scan.present[0]) font_discover_incomplete = true;
                 break;
             }
             scanned++;
@@ -811,10 +854,10 @@ namespace WebUI {
             entry = dir.openNextFile();
         }
         if (entry) {
-            // 扫满 256 上限仍有条目且 latin 还没找到 plain：
-            // 结果可能漏片，算不完整。plain 已找到时是主动
-            // break（entry 已关），不算截断。
-            if (scanned >= 256 && !(scan.present[0] && !scan.rel[0].endsWith(".gz"))) {
+            // 扫满 256 上限仍有条目且 latin 还没找到：结果
+            // 可能漏片，算不完整。latin 已找到（plain 主动
+            // break，或 gz 已在手）是找全了，不算截断。
+            if (scanned >= 256 && !scan.present[0]) {
                 font_discover_incomplete = true;
             }
             entry.close();  // 扫满上限/到期时多打开的那个
@@ -837,7 +880,9 @@ namespace WebUI {
             scanned = 0;
             while (entry && scanned < 256) {
                 if (font_discover_expired(deadline)) {
-                    font_discover_incomplete = true;
+                    int have = 0;
+                    for (int k = 1; k < 9; k++) have += scan.present[k] ? 1 : 0;
+                    if (have < 8) font_discover_incomplete = true;
                     break;
                 }
                 scanned++;
@@ -875,7 +920,11 @@ namespace WebUI {
             }
             if (entry) {
                 if (scanned >= 256) {
-                    font_discover_incomplete = true;  // 扫满上限仍有条目，可能漏片
+                    // 8 片已齐（plain/gz 任一）是找全了，扫满
+                    // 上限只是没机会用 plain 替换 gz，不算漏片
+                    int have = 0;
+                    for (int k = 1; k < 9; k++) have += scan.present[k] ? 1 : 0;
+                    if (have < 8) font_discover_incomplete = true;
                 }
                 entry.close();
             }
@@ -948,8 +997,27 @@ namespace WebUI {
                 entry = root.openNextFile();
             }
             if (entry) {
-                // 到期或扫满 512 仍有条目：规范目录可能还没扫到
-                font_discover_incomplete = true;
+                // 到期或扫满 512 仍有条目：规范目录可能还没
+                // 扫到，算不完整；但名单已满 32 且 fontdata/
+                // fonts 都已占位时再扫也收不进新目录（只能
+                // 挤掉非规范目录给规范目录让位，而规范目录
+                // 已在），这是容量截断不是没扫完
+                bool canonFull = rootDirCount >= 32;
+                if (canonFull) {
+                    bool hasFontdata = false, hasFonts = false;
+                    for (int i = 0; i < rootDirCount; i++) {
+                        String l = rootDirs[i];
+                        l.toLowerCase();
+                        hasFontdata = hasFontdata || l == "fontdata";
+                        hasFonts    = hasFonts || l == "fonts";
+                    }
+                    canonFull = hasFontdata && hasFonts;
+                }
+                if (canonFull) {
+                    font_discover_truncated = true;
+                } else {
+                    font_discover_incomplete = true;
+                }
                 entry.close();
             }
         }
@@ -1023,12 +1091,14 @@ namespace WebUI {
                     entry = fontsDir.openNextFile();
                 }
                 if (entry) {
-                    // 到期/扫满 256 仍有条目算不完整；nameCount 满
-                    // 16 是名单上限（与 maxOut 同理），不算截断。
-                    if (font_discover_expired(deadline) || scanned >= 256) {
+                    // 到期/扫满 256 仍有条目算不完整；nameCount
+                    // 已满 16 是名单上限找全了（再扫也收不进），
+                    // 只算截断不算不完整，免得结果永远不缓存
+                    if (nameCount >= 16) {
+                        font_discover_truncated = true;
+                    } else if (font_discover_expired(deadline) || scanned >= 256) {
                         font_discover_incomplete = true;
                     }
-                    if (nameCount >= 16) font_discover_truncated = true;
                     entry.close();
                 }
             }
@@ -1207,6 +1277,7 @@ namespace WebUI {
         bool     valid         = false;
         bool     mounted       = true;   // false=未挂载结果，TTL 缩短
         bool     glyphsPending = false;  // 仅 fonts 快照用
+        bool     sdBound       = true;   // false=Flash 快照，与 SD 卡身份无关
     };
     static PrescanSnap snap_fontdata;
     static PrescanSnap snap_fonts;
@@ -1216,17 +1287,18 @@ namespace WebUI {
     static volatile uint32_t snap_epoch_sd = 0;
     static const uint32_t SNAP_TTL_MS        = 660000;  // 11 分钟
     static const uint32_t SNAP_TTL_NOCARD_MS = 5000;
-    static bool snap_fresh(const PrescanSnap& snap) {
-        MuxLock lock(snap_mux);
-        return snap.valid && snap.gen == sd_card_generation() &&
-               (uint32_t)(millis() - snap.ms) <
-                   (snap.mounted ? SNAP_TTL_MS : SNAP_TTL_NOCARD_MS);
+    // 调用方须已持 snap_mux（fresh 判断与拷贝 JSON 必须同一
+    // 把锁内完成，分开加锁中间快照可能被失效/换成新卡的，
+    // 拷到的就是刚判新鲜的那份之外的旧数据）
+    static bool snap_fresh_locked(const PrescanSnap& snap) {
+        if (!snap.valid) return false;
+        // Flash 快照不耦合 SD 身份：换卡/拔卡不该让 Flash
+        // 列表失效，生成途中卡身份变了也不该拒绝存入
+        if (snap.sdBound && snap.gen != sd_card_generation()) return false;
+        return (uint32_t)(millis() - snap.ms) <
+               (snap.mounted ? SNAP_TTL_MS : SNAP_TTL_NOCARD_MS);
     }
-    // 字体快照无 TTL：上电扫完一直用，上传/删库时单库更新
-    // 缓冲；只有换卡（卡身份变）/拔卡才失效，未挂载结果
-    // 仍只缓存 5s 以便插卡后尽快认。
-    static bool snap_fresh_font(const PrescanSnap& snap) {
-        MuxLock lock(snap_mux);
+    static bool snap_fresh_font_locked(const PrescanSnap& snap) {
         if (!snap.valid) {
             return false;
         }
@@ -1237,6 +1309,35 @@ namespace WebUI {
         return card != 0 && snap.card == card &&
                snap.gen == sd_card_generation();
     }
+    static String snap_cached_json_locked(const PrescanSnap& snap) {
+        String out = snap.json;
+        if (out.endsWith("}")) {
+            out = out.substring(0, out.length() - 1) +
+                  ",\"cached\":true,\"cacheAgeMs\":" +
+                  String((uint32_t)(millis() - snap.ms)) + "}";
+        }
+        return out;
+    }
+    // fresh 判断+拷贝同一持锁；font=true 用字体口径（无 TTL
+    // 按卡认），requireDone 时 glyphsPending 的快照不回
+    // （网页靠轮询续数）。命中返回 true 且 out 为带 cached
+    // 标记的 JSON。
+    static bool snap_fresh_copy(const PrescanSnap& snap, bool font,
+                                bool requireDone, String& out) {
+        MuxLock lock(snap_mux);
+        bool fresh = font ? snap_fresh_font_locked(snap)
+                          : snap_fresh_locked(snap);
+        if (!fresh || (requireDone && snap.glyphsPending)) return false;
+        out = snap_cached_json_locked(snap);
+        return true;
+    }
+    static bool snap_glyphs_pending() {
+        MuxLock lock(snap_mux);
+        return snap_fonts.valid && snap_fonts.glyphsPending;
+    }
+    // 字体快照无 TTL（snap_fresh_font_locked）：上电扫完一直
+    // 用，上传/删库时单库更新缓冲；只有换卡（卡身份变）/
+    // 拔卡才失效，未挂载结果仍只缓存 5s 以便插卡后尽快认。
     // builder 结果：busy=true 表示 SD 真忙/解析中（不进快照，
     // 后台本阶段稍后重试）；cacheable=false 且非 busy 表示结果
     // 不完整（不进快照但不重试，本轮照常推进）。
@@ -1245,6 +1346,7 @@ namespace WebUI {
         bool busy          = false;
         bool mounted       = true;
         bool glyphsPending = false;
+        bool sdBound       = true;  // false=Flash builder，不认 SD 身份
         uint32_t epoch = 0;
         uint32_t gen = 0;
         uint32_t card = 0;
@@ -1260,27 +1362,25 @@ namespace WebUI {
         if (!b.cacheable) return;
         uint32_t curEpoch = (&snap == &snap_flash) ? snap_epoch_flash : snap_epoch_fonts;
         if (b.captured && b.epoch != curEpoch) return;
-        if (b.mounted && b.captured && b.card && sd_card_id() != b.card) return;
-        if (!b.mounted && b.captured && sd_card_id() != 0) return;
+        if (b.sdBound && b.mounted && b.captured && b.card &&
+            sd_card_id() != b.card) return;
+        if (b.sdBound && !b.mounted && b.captured &&
+            sd_card_id() != 0) return;
         snap.json          = json;
         snap.ms            = b.captured ? b.builtMs : millis();
-        snap.gen           = b.captured ? b.gen : sd_card_generation();
-        snap.card          = b.captured ? b.card : sd_card_id();
+        snap.gen           = b.sdBound
+                                 ? (b.captured ? b.gen : sd_card_generation())
+                                 : 0;
+        snap.card          = b.sdBound
+                                 ? (b.captured ? b.card : sd_card_id())
+                                 : 0;
         snap.mounted       = b.mounted;
         snap.glyphsPending = b.glyphsPending;
+        snap.sdBound       = b.sdBound;
         snap.valid         = true;
     }
-    // 回缓存时注入标记，实测能看出是快照及年龄。
-    static String snap_cached_json(const PrescanSnap& snap) {
-        MuxLock lock(snap_mux);
-        String  out = snap.json;
-        if (out.endsWith("}")) {
-            out = out.substring(0, out.length() - 1) +
-                  ",\"cached\":true,\"cacheAgeMs\":" +
-                  String((uint32_t)(millis() - snap.ms)) + "}";
-        }
-        return out;
-    }
+    // 回缓存时注入标记（snap_cached_json_locked），实测能
+    // 看出是快照及年龄；一律经 snap_fresh_copy 同锁拷贝。
     // SD 整树快照：每目录一份（path 无尾斜杠，根为 "/"）。
     static const int SD_SNAP_DIR_MAX = 96;
     struct SdDirSnap {
@@ -1355,8 +1455,13 @@ namespace WebUI {
         // 锁串行；调用方占 SD claim 时扫描撞忙退避，不死等。
         MuxLock lock(scan_mux);
         for (int i = 0; i < font_rescan_count; i++) {
-            if (font_rescan_queue[i].lib == lib) {
-                font_rescan_queue[i].path    = path;  // 同库多次分片上传只扫一次
+            // 以 path 为键不以 lib 名为键：同名库可同时存在
+            // 于 /楷体 与 /fonts/楷体，按名去重会把两个库的
+            // 待扫合并成一个、另一个永远不更新。FAT 大小写
+            // 不敏感，路径比较也按不敏感（/Fonts/楷体 与
+            // /fonts/楷体 是同一个库）。
+            if (font_rescan_queue[i].path.equalsIgnoreCase(path)) {
+                font_rescan_queue[i].lib     = lib;
                 font_rescan_queue[i].scanned = false;  // 又有新分片，目录要重扫
                 return;
             }
@@ -1462,7 +1567,7 @@ namespace WebUI {
             if (file) {
                 file.close();
             }
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyReading);
             return false;
         }
         // ETag 复验：字体分片每次开页面都重拉 9 片共几 MB，
@@ -1482,7 +1587,7 @@ namespace WebUI {
                 (path.indexOf("/medians/") >= 0 || path.indexOf("latin.json") >= 0)
                     ? "public, max-age=86400" : "no-cache");
             _webserver->send(304, getContentType(effectivePath), "");
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyReading);
             return true;
         }
         if (!noEtag) {
@@ -1532,7 +1637,7 @@ namespace WebUI {
         if (ioError) {
             _webserver->client().stop();
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyReading);
         return true;
     }
 #    endif
@@ -2837,15 +2942,16 @@ namespace WebUI {
             return;
         }
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
-        // 快照快读：只短暂拿 snap 锁拷 JSON，不等 core 0 扫描
+        // 快照快读：fresh 判断+拷贝同一持锁，不等 core 0 扫描
+        String cachedSnap;
         if (!force && !font_rescan_pending() &&
-            snap_fresh_font(snap_fontdata)) {
+            snap_fresh_copy(snap_fontdata, true, false, cachedSnap)) {
             SDState live0 = get_sd_state(false);
             if (live0 != SDState::BusyPrinting &&
                 live0 != SDState::BusyUploading) {
                 _webserver->sendHeader("Cache-Control", "no-cache");
                 web_send_reliable(_webserver, 200, "application/json",
-                                  snap_cached_json(snap_fontdata));
+                                  cachedSnap);
                 return;
             }
         }
@@ -2865,10 +2971,11 @@ namespace WebUI {
         }
         // 未挂载快照（5 秒 TTL）也直接回：插卡由热插拔探测
         // 发现并失效快照，网页 5 秒轮询不必每次都触发挂载阶梯
-        if (!force && snap_fresh_font(snap_fontdata)) {
+        if (!force &&
+            snap_fresh_copy(snap_fontdata, true, false, cachedSnap)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
-                              snap_cached_json(snap_fontdata));
+                              cachedSnap);
             return;
         }
         String    json;
@@ -2885,6 +2992,11 @@ namespace WebUI {
         // 一次，忙就本阶段稍后重试。
         bool    claimed = false;
         SDState state   = claim_sd_for_build(waitClaim, claimed);
+        // claim 可能等了挂载/换卡：card/gen/builtMs 必须在
+        // claim 后重捕获，claim 前那份是旧卡的，snap_store
+        // 会把新卡结果误拒或把旧卡身份记到新结果上（epoch
+        // 保留 claim 前的，扫描途中失效仍能拦住存入）
+        snap_capture(cap, cap.epoch);
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String  json;
@@ -2960,7 +3072,7 @@ namespace WebUI {
                         ",\"missing\":[" + missing + "]}";
             }
             json += "]";
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
         } else {
             json += ",\"libraries\":[]";
         }
@@ -3038,7 +3150,7 @@ namespace WebUI {
                     sd_space_invalidate();
                 }
             }
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
         }
         String json = "{\"status\":\"";
         json += ok ? "Ok" : "mkdir failed";
@@ -3122,7 +3234,7 @@ namespace WebUI {
                 dir.close();
             }
           }
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
         }
         json += "],\"truncated\":";
         json += truncated ? "true}" : "false}";
@@ -3167,7 +3279,7 @@ namespace WebUI {
             if (file) {
                 file.close();
             }
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyReading);
             _webserver->send(404, "text/plain", "cannot find " + path + " on SD card");
             return;
         }
@@ -3208,7 +3320,7 @@ namespace WebUI {
         if (ioError) {
             _webserver->client().stop();
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyReading);
     }
 
     // 写字机：删除 SD 卡文件。POST /sd/gcode/delete?file=路径
@@ -3258,7 +3370,7 @@ namespace WebUI {
             glyph_cache_invalidate(path);  // 根目录字体库文件也走这里删
             sd_space_invalidate();
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyParsing);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
                          ok ? "{\"status\":\"Ok\"}" : "{\"status\":\"delete failed\"}");
@@ -3274,10 +3386,11 @@ namespace WebUI {
             return;
         }
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
-        if (!force && snap_fresh(snap_flash)) {
+        String cachedSnap;
+        if (!force && snap_fresh_copy(snap_flash, false, false, cachedSnap)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
-                              snap_cached_json(snap_flash));
+                              cachedSnap);
             return;
         }
         String    json;
@@ -3345,9 +3458,11 @@ namespace WebUI {
         json += ",\"total\":" + String(flashTotal) + ",\"used\":" + String(flashUsed) +
                 ",\"free\":" + String(flashTotal > flashUsed ? flashTotal - flashUsed : 0) + "}";
         out = json;
+        snap_capture(cap, cap.epoch);  // builtMs 以扫完时刻计
         SnapBuild build;
         build.cacheable = true;
         build.mounted   = true;
+        build.sdBound   = false;  // Flash 列表与 SD 卡身份无关
         build.epoch=cap.epoch; build.gen=cap.gen; build.card=cap.card; build.builtMs=cap.builtMs; build.captured=true;
         return build;
     }
@@ -3391,8 +3506,8 @@ namespace WebUI {
             {
                 MuxLock    snapLock(snap_mux);
                 SdDirSnap* hit = snap_sd_find(path);
-                if (hit && snap_fresh(hit->snap)) {
-                    cached = snap_cached_json(hit->snap);
+                if (hit && snap_fresh_locked(hit->snap)) {
+                    cached = snap_cached_json_locked(hit->snap);
                 }
             }
             if (cached.length()) {
@@ -3460,7 +3575,7 @@ namespace WebUI {
         build.mounted = mounted;
         if (!claimed) {
             out = json_head(wantPath) + "],\"truncated\":false}";
-            build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh）
+            build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh_locked）
             if (!mounted && snap_sd_dirs) {
                 // 旧目录快照保留作插回对比基线，只标失效
                 // 不对外回；未挂载结果由 handler 直接回
@@ -3520,6 +3635,8 @@ namespace WebUI {
         }
         int totalScanned  = 0;
         int dirsChanged   = 0, dirsSame = 0;
+        bool treeTruncated = false;  // 任一目录截断：整树结果不完整
+        bool rootFailed    = false;  // 根目录打不开：结果不可信
         while (qHead < qTail) {
             String path  = queue[qHead];
             int    depth = depths[qHead];
@@ -3528,6 +3645,9 @@ namespace WebUI {
             if (!dir || !dir.isDirectory()) {
                 if (dir) {
                     dir.close();
+                }
+                if (path == "/") {
+                    rootFailed = true;
                 }
                 if (path == wantPath) {
                     notDir = true;  // handler 回 404；后台 want="/" 不该走到这
@@ -3593,6 +3713,7 @@ namespace WebUI {
             json += "],\"truncated\":";
             json += truncated ? "true" : "false";
             json += "}";
+            treeTruncated = treeTruncated || truncated;
             if (stageDirs && stageCount < SD_SNAP_DIR_MAX) {
                 // 与旧快照对比：JSON 里容量字段会变，只比
                 // files 段；未变保留旧 JSON 只刷新时刻/代次
@@ -3620,6 +3741,7 @@ namespace WebUI {
                 slot.snap.card       = sd_card_id();
                 slot.snap.mounted    = true;
                 slot.snap.glyphsPending = false;
+                slot.snap.sdBound    = true;
                 slot.snap.valid      = true;
                 stageCount++;
             }
@@ -3629,14 +3751,20 @@ namespace WebUI {
         }
         {
             MuxLock snapLock(snap_mux);
-            if (stageDirs && sdEpoch == snap_epoch_sd) {
+            // 整树截断/根目录失败/一份快照都没扫出来时不
+            // 换入缓存：旧写法无条件 swap，截断后的半截
+            // 目录表（甚至 stageCount=0 的空表）会盖掉上一
+            // 份完整快照，网页 11 分钟内一直看空/残缺列表。
+            // 本次 out 照常回给 handler，只是不进快照。
+            if (stageDirs && sdEpoch == snap_epoch_sd &&
+                !treeTruncated && !rootFailed && stageCount > 0) {
                 SdDirSnap* tmp = snap_sd_dirs;
                 snap_sd_dirs = stageDirs;
                 stageDirs = tmp;
                 snap_sd_dir_count = stageCount;
             }
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyParsing);
         if (sd_insert_compare) {
             sd_insert_compare = false;
             int dirsRemoved = 0;
@@ -3655,7 +3783,9 @@ namespace WebUI {
                        "[MSG:SD dirs compare ~%d -%d =%d]\r\n",
                        dirsChanged, dirsRemoved, dirsSame);
         }
-        build.cacheable = true;  // 快照已在 builder 内逐目录存好
+        // 截断/根失败未进快照时 cacheable=false，预扫描
+        // 据此知道本轮 SD 阶段没建好（不误报完成）
+        build.cacheable = !treeTruncated && !rootFailed && stageCount > 0;
         return build;
     }
 
@@ -4086,6 +4216,7 @@ namespace WebUI {
         String   path;
         uint32_t card     = 0;  // 开始数时那张卡，换卡进度作废
         uint32_t size     = 0;
+        uint32_t mtime    = 0;  // 同大小换内容（拷卡覆盖）进度作废
         uint32_t offset   = 0;  // 已读字节数（不含 carry 重叠）
         uint32_t count    = 0;
         char     carry[8] = {};
@@ -4112,9 +4243,10 @@ namespace WebUI {
             snprintf(carryHex + i * 2, 3, "%02x",
                      (uint8_t)glyph_job.carry[i]);
         }
-        bool ok = f.printf("%lu %lu %lu %lu %s %s\n",
+        bool ok = f.printf("%lu %lu %lu %lu %lu %s %s\n",
                            (unsigned long)glyph_job.card,
                            (unsigned long)glyph_job.size,
+                           (unsigned long)glyph_job.mtime,
                            (unsigned long)glyph_job.offset,
                            (unsigned long)glyph_job.count,
                            carryHex[0] ? carryHex : "-",
@@ -4144,23 +4276,26 @@ namespace WebUI {
         String line = f.readStringUntil('\n');
         f.close();
         line.trim();
-        // "card size offset count carryHex path"（path 可含空格）
-        int sp[5];
+        // "card size mtime offset count carryHex path"（path
+        // 可含空格；旧格式无 mtime，解析后 jobAlive 核对
+        // 不上会被清掉重数，不会吃错进度）
+        int sp[6];
         sp[0] = line.indexOf(' ');
-        for (int i = 1; i < 5; i++) {
+        for (int i = 1; i < 6; i++) {
             sp[i] = sp[i - 1] < 0 ? -1 : line.indexOf(' ', sp[i - 1] + 1);
         }
-        if (sp[4] < 0 || sp[4] + 1 >= (int)line.length()) {
+        if (sp[5] < 0 || sp[5] + 1 >= (int)line.length()) {
             glyph_job_clear_persist();
             return;
         }
         GlyphCountJob job;
         job.card   = (uint32_t)line.substring(0, sp[0]).toInt();
         job.size   = (uint32_t)line.substring(sp[0] + 1, sp[1]).toInt();
-        job.offset = (uint32_t)line.substring(sp[1] + 1, sp[2]).toInt();
-        job.count  = (uint32_t)line.substring(sp[2] + 1, sp[3]).toInt();
-        String hex = line.substring(sp[3] + 1, sp[4]);
-        job.path   = line.substring(sp[4] + 1);
+        job.mtime  = (uint32_t)line.substring(sp[1] + 1, sp[2]).toInt();
+        job.offset = (uint32_t)line.substring(sp[2] + 1, sp[3]).toInt();
+        job.count  = (uint32_t)line.substring(sp[3] + 1, sp[4]).toInt();
+        String hex = line.substring(sp[4] + 1, sp[5]);
+        job.path   = line.substring(sp[5] + 1);
         if (!job.card || !job.size || job.offset > job.size ||
             job.path[0] != '/' || hex.length() % 2 != 0 ||
             hex.length() > 16) {
@@ -4188,7 +4323,8 @@ namespace WebUI {
     }
     // 返回 1=数完（outCount 有效） 0=未数完下轮续 -1=读错放弃
     static int count_glyphs_slice(File& f, bool latin, const String& path,
-                                  uint32_t deadlineMs, uint32_t& outCount) {
+                                  uint32_t mtime, uint32_t deadlineMs,
+                                  uint32_t& outCount) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
         char*       buf    = (char*)io_buf_for_core();
@@ -4196,11 +4332,13 @@ namespace WebUI {
         if (!buf || bufSize <= 16) return 0;  // 无独立缓冲不回退互踩，下轮续
         uint32_t    fileSize = f.size();
         if (!glyph_job.active || glyph_job.path != path ||
-            glyph_job.size != fileSize || glyph_job.card != sd_card_id()) {
+            glyph_job.size != fileSize || glyph_job.mtime != mtime ||
+            glyph_job.card != sd_card_id()) {
             glyph_job          = GlyphCountJob();
             glyph_job.path     = path;
             glyph_job.card     = sd_card_id();
             glyph_job.size     = fileSize;
+            glyph_job.mtime    = mtime;
             glyph_job.active   = true;
         }
         if (!f.seek(glyph_job.offset)) {
@@ -4257,7 +4395,9 @@ namespace WebUI {
         return 1;
     }
 
-    // 字数缓存：按卡身份+路径+大小缓存，大小没变不重扫整片
+    // 字数缓存：按卡身份+路径+大小+mtime 缓存，同大小换
+    // 内容（拷卡覆盖、FAT 时间变了）不吃旧数；大小/mtime
+    // 都没变不重扫整片
     // （9 片最大约几 MB）。旧缓存只在 RAM，每次重启后首次
     // /fonts/list 都要全量重扫几 MB；现在持久化到 SPIFFS
     // /glyphcache.txt，重启后直接命中。上传提交/删库时按路径
@@ -4267,6 +4407,7 @@ namespace WebUI {
         String   path;
         uint32_t card   = 0;  // sd_card_id()，0 = 不明/旧格式不用
         uint32_t size   = 0;
+        uint32_t mtime  = 0;
         uint32_t glyphs = 0;
         bool     valid  = false;
     };
@@ -4289,8 +4430,9 @@ namespace WebUI {
         bool ok = true;
         for (auto& e : glyph_cache) {
             if (e.valid && e.card &&
-                f.printf("%lu %lu %lu %s\n", (unsigned long)e.card,
-                         (unsigned long)e.size, (unsigned long)e.glyphs,
+                f.printf("%lu %lu %lu %lu %s\n", (unsigned long)e.card,
+                         (unsigned long)e.size, (unsigned long)e.mtime,
+                         (unsigned long)e.glyphs,
                          e.path.c_str()) <= 0) {
                 ok = false;
                 break;
@@ -4326,21 +4468,25 @@ namespace WebUI {
                 continue;  // 正常行远短于此，超长是损坏数据
             }
             line.trim();
-            // 新格式 "card size glyphs path"（path 可含空格，
-            // 只切前三个空格）。旧格式无 card、不知道是哪张
-            // 卡数的，一律不用、重数一次，免得换卡吃旧数。
+            // 新格式 "card size mtime glyphs path"（path 可含
+            // 空格，只切前四个空格）。旧格式无 mtime、不知道
+            // 文件换没换过，一律不用、重数一次（path 以 '/'
+            // 开头，旧格式第四段是 path 不是数字，靠它区分）。
             int sp1 = line.indexOf(' ');
             int sp2 = sp1 < 0 ? -1 : line.indexOf(' ', sp1 + 1);
             int sp3 = sp2 < 0 ? -1 : line.indexOf(' ', sp2 + 1);
-            if (sp1 <= 0 || sp2 <= sp1 || sp3 <= sp2 ||
-                sp3 + 1 >= (int)line.length() ||
-                line[sp2 + 1] < '0' || line[sp2 + 1] > '9') {
+            int sp4 = sp3 < 0 ? -1 : line.indexOf(' ', sp3 + 1);
+            if (sp1 <= 0 || sp2 <= sp1 || sp3 <= sp2 || sp4 <= sp3 ||
+                sp4 + 1 >= (int)line.length() ||
+                line[sp3 + 1] < '0' || line[sp3 + 1] > '9' ||
+                line[sp4 + 1] != '/') {
                 continue;  // 坏行/旧格式跳过（断电写一半等）
             }
             uint32_t card   = (uint32_t)line.substring(0, sp1).toInt();
             uint32_t size   = (uint32_t)line.substring(sp1 + 1, sp2).toInt();
-            uint32_t glyphs = (uint32_t)line.substring(sp2 + 1, sp3).toInt();
-            String   path   = line.substring(sp3 + 1);
+            uint32_t mtime  = (uint32_t)line.substring(sp2 + 1, sp3).toInt();
+            uint32_t glyphs = (uint32_t)line.substring(sp3 + 1, sp4).toInt();
+            String   path   = line.substring(sp4 + 1);
             if (card == 0 || size == 0 || path[0] != '/') {
                 continue;
             }
@@ -4349,36 +4495,41 @@ namespace WebUI {
             e.path             = path;
             e.card             = card;
             e.size             = size;
+            e.mtime            = mtime;
             e.glyphs           = glyphs;
             e.valid            = true;
         }
         f.close();
     }
 
-    static bool glyph_cache_get(const String& path, uint32_t size, uint32_t& glyphs) {
+    static bool glyph_cache_get(const String& path, uint32_t size,
+                                uint32_t mtime, uint32_t& glyphs) {
         glyph_cache_ensure_loaded();
         uint32_t card = sd_card_id();
         if (!card) {
             return false;  // 不知道是哪张卡，不吃缓存
         }
         for (auto& e : glyph_cache) {
-            if (e.valid && e.card == card && e.size == size && e.path == path) {
+            if (e.valid && e.card == card && e.size == size &&
+                e.mtime == mtime && e.path.equalsIgnoreCase(path)) {
                 glyphs = e.glyphs;
                 return true;
             }
         }
         return false;
     }
-    static void glyph_cache_put(const String& path, uint32_t size, uint32_t glyphs) {
+    static void glyph_cache_put(const String& path, uint32_t size,
+                                uint32_t mtime, uint32_t glyphs) {
         glyph_cache_ensure_loaded();
         uint32_t card = sd_card_id();
         if (!card) {
             return;  // 卡身份不明不缓存，免得记到别的卡头上
         }
         for (auto& e : glyph_cache) {
-            if (e.valid && e.card == card && e.path == path) {
-                if (e.size != size || e.glyphs != glyphs) {
+            if (e.valid && e.card == card && e.path.equalsIgnoreCase(path)) {
+                if (e.size != size || e.mtime != mtime || e.glyphs != glyphs) {
                     e.size             = size;
+                    e.mtime            = mtime;
                     e.glyphs           = glyphs;
                     glyph_cache_dirty  = true;
                 }
@@ -4390,9 +4541,25 @@ namespace WebUI {
         e.path             = path;
         e.card             = card;
         e.size             = size;
+        e.mtime            = mtime;
         e.glyphs           = glyphs;
         e.valid            = true;
         glyph_cache_dirty  = true;
+    }
+    // 路径前缀失效匹配：大小写不敏感（FAT 同一文件可经
+    // /FONTS/... 删改，旧写法大小写敏感漏失效吃旧数），且
+    // 必须落在段边界（删 /fonts/楷 不能连带失效 /fonts/楷体
+    // 的缓存；前缀本身以 '/' 结尾或与全路径相等也算边界）
+    static bool path_prefix_match_ci(const String& path,
+                                     const String& prefix) {
+        String p = prefix;
+        while (p.length() > 1 && p.endsWith("/")) {
+            p = p.substring(0, p.length() - 1);
+        }
+        if (p.length() == 0 || path.length() < p.length()) return false;
+        if (!path.substring(0, p.length()).equalsIgnoreCase(p)) return false;
+        return path.length() == p.length() || path[p.length()] == '/' ||
+               p.endsWith("/");
     }
     static void glyph_cache_invalidate(const String& pathPrefix) {
         // 字数缓存/job 与 core 0 预扫描共用，scan 锁串行化；
@@ -4400,13 +4567,14 @@ namespace WebUI {
         // 不会死等。
         MuxLock scanLock(scan_mux);
         glyph_cache_ensure_loaded();
-        if (glyph_job.active && glyph_job.path.startsWith(pathPrefix)) {
+        if (glyph_job.active &&
+            path_prefix_match_ci(glyph_job.path, pathPrefix)) {
             glyph_job.active = false;  // 正在数的文件被换掉，进度作废
             glyph_job_clear_persist();
         }
         bool hit = false;
         for (auto& e : glyph_cache) {
-            if (e.valid && e.path.startsWith(pathPrefix)) {
+            if (e.valid && path_prefix_match_ci(e.path, pathPrefix)) {
                 e.valid           = false;
                 glyph_cache_dirty = true;
                 hit               = true;
@@ -4470,8 +4638,13 @@ namespace WebUI {
     // 流式抽字核心（/fonts/glyphs 与字体预览缓冲共用）：
     // 调用方须已 claim SD。glyphsJson 回 {"字":[[...]]|null,...}，
     // 分片只有 .gz 无法流式扫时 fallback=true、该字回 null。
+    // readError=true 表示分片读到一半出错/打开失败（该字
+    // null 不是真缺字）：预览缓冲据此不置 valid 下轮重试，
+    // 抽字接口据此回 fallback 让网页走整片。
     static void extract_glyphs(const String& path, const String& body,
-                               String& glyphsJson, bool& fallback) {
+                               String& glyphsJson, bool& fallback,
+                               bool& readError) {
+    readError = false;
     struct GlyphReq {
         String ch;
         String pat;    // "\"字\":"
@@ -4485,6 +4658,7 @@ namespace WebUI {
     if (!reqs) {
         glyphsJson = "{}";
         fallback   = true;
+        readError  = true;
         return;
     }
     int reqCount = 0;
@@ -4535,12 +4709,19 @@ namespace WebUI {
         String filePath = path + "/medians/" + String(shard) + ".json";
         File   f        = SD.open(filePath, FILE_READ);
         if (!f || f.isDirectory() || f.size() == 0) {
+            bool plainExists = f && !f.isDirectory();
             if (f) f.close();
             File gz = SD.open(filePath + ".gz", FILE_READ);
             if (gz && !gz.isDirectory() && gz.size() > 0) fallback = true;
             if (gz) gz.close();
+            // plain 分片明明存在却打不开/为空：读错不是缺字
+            if (!fallback && (plainExists || SD.exists(filePath))) {
+                readError = true;
+            }
             continue;
         }
+        size_t shardSize  = f.size();
+        size_t shardRead  = 0;
         String carry;
         int    captureIdx = -1;
         int    depth      = 0;
@@ -4549,9 +4730,13 @@ namespace WebUI {
             Web_Server::ws_pump();
             uint8_t* iobuf = io_buf_for_core();
             size_t   iosz  = io_buf_size_for_core();
-            if (!iobuf || iosz < 2) { fallback = true; break; }
+            if (!iobuf || iosz < 2) { fallback = true; readError = true; break; }
             int      v     = f.read(iobuf, iosz - 1);
-            if (v <= 0) break;
+            if (v <= 0) {
+                if (shardRead < shardSize) readError = true;
+                break;
+            }
+            shardRead += (size_t)v;
             iobuf[v]    = 0;
             String data = carry + String((const char*)iobuf);
             carry      = "";
@@ -4576,6 +4761,7 @@ namespace WebUI {
                         reqs[captureIdx].value = "";
                         captureIdx              = -1;
                         pending--;  // 异常字形放弃，不死等
+                        readError = true;  // 数据异常，不当缺字缓存
                     }
                     continue;
                 }
@@ -4661,10 +4847,14 @@ namespace WebUI {
     static void font_preview_invalidate_lib(const String& lib, const String& path) {
         MuxLock lock(preview_mux);
         for (int k = 0; font_preview_cache && k < font_preview_count; k++) {
+            // 以 path 为键：按库名匹配会误伤同名不同位置的
+            // 另一个库（/楷体 与 /fonts/楷体）；嵌套实际
+            // 路径 path/lib 也算同一库
             const String& pp = font_preview_cache[k].path;
-            int slash = pp.lastIndexOf('/');
-            String base = slash >= 0 ? pp.substring(slash + 1) : pp;
-            if (pp == path || base == lib) font_preview_cache[k].valid = false;
+            if (pp.equalsIgnoreCase(path) ||
+                pp.equalsIgnoreCase(path + "/" + lib)) {
+                font_preview_cache[k].valid = false;
+            }
         }
     }
     // 调用方须已 claim SD，libs 为当前发现结果。
@@ -4681,6 +4871,31 @@ namespace WebUI {
         }
         uint32_t card = sd_card_id();
         uint32_t gen = sd_card_generation();
+        // 剪枝（调用方持 preview_mux）：identityOnly 时只剪
+        // 卡身份/代次对不上的（发现不完整时 libs 名单可能
+        // 漏库，按名单剪会把还活着的库预览误删，下轮又要
+        // 重抽；身份对不上则肯定是旧卡的，剪掉没风险）
+        auto pruneStale = [&](bool identityOnly) {
+            int w = 0;
+            for (int k = 0; k < font_preview_count; k++) {
+                bool alive = font_preview_cache[k].card == card &&
+                             font_preview_cache[k].gen == gen;
+                if (alive && !identityOnly) {
+                    alive = false;
+                    for (int i = 0; i < libCount; i++) {
+                        if (font_preview_cache[k].path == libs[i].path) {
+                            alive = true;
+                            break;
+                        }
+                    }
+                }
+                if (alive) {
+                    if (w != k) font_preview_cache[w] = font_preview_cache[k];
+                    w++;
+                }
+            }
+            font_preview_count = w;
+        };
         for (int i = 0; i < libCount; i++) {
             uint32_t sig = font_preview_sig(libs[i].scan);
             int      at  = -1;
@@ -4700,6 +4915,12 @@ namespace WebUI {
                 }
                 if (at < 0) {
                     if (font_preview_count >= 17) {
+                        // 满时先剪 stale 再分配：旧写法直接
+                        // continue，新库永远进不了缓冲（旧卡/
+                        // 已删库的条目占满 17 个槽位不让位）
+                        pruneStale(font_discover_incomplete);
+                    }
+                    if (font_preview_count >= 17) {
                         continue;
                     }
                     at = font_preview_count++;
@@ -4712,39 +4933,38 @@ namespace WebUI {
                 e.valid             = false;  // 抽完再置位，读方不拿半截
             }
             String glyphs;
-            bool   fallback = false;
+            bool   fallback  = false;
+            bool   readError = false;
             extract_glyphs(libs[i].path, FONT_PREVIEW_CHARS, glyphs,
-                           fallback);
+                           fallback, readError);
             MuxLock lock(preview_mux);
             font_preview_cache[at].glyphs   = glyphs;
             font_preview_cache[at].fallback = fallback;
-            font_preview_cache[at].valid    = true;
+            // 抽字读错不置 valid：null 是读错不是缺字，置了
+            // valid 预览会一直显示缺字且永不重试
+            font_preview_cache[at].valid    = !readError;
         }
-        // 剪掉已删除/换卡后不存在的库条目
+        // 剪掉已删除/换卡后不存在的库条目；发现不完整时
+        // 名单不可信，只剪身份对不上的（见 pruneStale）
         MuxLock pruneLock(preview_mux);
-        int     w = 0;
+        pruneStale(font_discover_incomplete);
+    }
+    // 快路有效性：缓冲里有当前卡/代次的 valid 条目才算建好。
+    // 旧写法只看条目数>0，条目全是旧卡/未抽完（valid=false）
+    // 时也走快路回空 libraries，永远不补抽。
+    static bool font_preview_has_valid_current() {
+        MuxLock  lock(preview_mux);
+        uint32_t card = sd_card_id();
+        if (!card || !font_preview_cache) return false;
+        uint32_t gen = sd_card_generation();
         for (int k = 0; k < font_preview_count; k++) {
-            bool alive = false;
-            for (int i = 0; i < libCount; i++) {
-                if (font_preview_cache[k].path == libs[i].path &&
-                    font_preview_cache[k].card == card &&
-                    font_preview_cache[k].gen == gen) {
-                    alive = true;
-                    break;
-                }
-            }
-            if (alive) {
-                if (w != k) {
-                    font_preview_cache[w] = font_preview_cache[k];
-                }
-                w++;
+            if (font_preview_cache[k].valid &&
+                font_preview_cache[k].card == card &&
+                font_preview_cache[k].gen == gen) {
+                return true;
             }
         }
-        font_preview_count = w;
-    }
-    static int font_preview_cached_count() {
-        MuxLock lock(preview_mux);
-        return font_preview_cache ? font_preview_count : 0;
+        return false;
     }
     static String font_preview_json(bool mounted, bool busy) {
         MuxLock  lock(preview_mux);
@@ -4781,16 +5001,22 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
-        // 缓冲已有且无待扫：直接读缓冲回，不等 core 0 扫描
-        if (!font_rescan_pending() && font_preview_cached_count() > 0) {
-            SDState live    = get_sd_state(false);
-            bool    mounted = live != SDState::NotPresent;
-            bool    busy    = live == SDState::BusyPrinting ||
-                              live == SDState::BusyUploading;
-            _webserver->sendHeader("Cache-Control", "no-cache");
-            web_send_reliable(_webserver, 200, "application/json",
-                              font_preview_json(mounted, busy));
-            return;
+        // 缓冲已有当前卡的 valid 条目且无待扫：直接读缓冲
+        // 回，不等 core 0 扫描；未挂载也直接回（不触发挂载
+        // 阶梯，插卡由热插拔探测发现）
+        {
+            SDState live = get_sd_state(false);
+            if (!font_rescan_pending() &&
+                (live == SDState::NotPresent ||
+                 font_preview_has_valid_current())) {
+                bool mounted = live != SDState::NotPresent;
+                bool busy    = live == SDState::BusyPrinting ||
+                               live == SDState::BusyUploading;
+                _webserver->sendHeader("Cache-Control", "no-cache");
+                web_send_reliable(_webserver, 200, "application/json",
+                                  font_preview_json(mounted, busy));
+                return;
+            }
         }
         MuxLock scanLock(scan_mux);
         if (font_rescan_pending()) {
@@ -4803,7 +5029,7 @@ namespace WebUI {
         if (claimed) {
             int libCount = discover_font_libs_cached(false);
             ensure_font_preview(font_libs_buf, libCount, false);
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json",
@@ -4817,17 +5043,9 @@ namespace WebUI {
         }
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
         if (!force && !font_rescan_pending()) {
-            bool    pendingSnap = false;
-            String  cached;
-            {
-                MuxLock snapLock(snap_mux);
-                if (snap_fresh_font(snap_fonts)) {
-                    pendingSnap = snap_fonts.glyphsPending;
-                    if (!pendingSnap) {
-                        cached = snap_cached_json(snap_fonts);
-                    }
-                }
-            }
+            String cached;
+            // fresh+拷贝+glyphsPending 判断同一持锁（requireDone）
+            snap_fresh_copy(snap_fonts, true, true, cached);
             SDState live0 = get_sd_state(false);
             if (cached.length() &&
                 live0 != SDState::BusyPrinting &&
@@ -4855,11 +5073,12 @@ namespace WebUI {
         // glyphsPending 的快照绝不回：网页靠轮询本接口续数，
         // 回缓存字数永远不推进。须续数（发现走常驻缓冲、只
         // 数未缓存分片）并更新快照。字体快照无 TTL，按卡认。
-        if (!force && snap_fresh_font(snap_fonts) &&
-            !snap_fonts.glyphsPending) {
+        String cachedSnap;
+        if (!force &&
+            snap_fresh_copy(snap_fonts, true, true, cachedSnap)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
-                              snap_cached_json(snap_fonts));
+                              cachedSnap);
             return;
         }
         String    json;
@@ -4889,6 +5108,7 @@ namespace WebUI {
         }
         bool    claimed = false;
         SDState state   = claim_sd_for_build(waitClaim, claimed);
+        snap_capture(cap, cap.epoch);  // claim 后重捕获，见 fontdata builder
         bool    mounted = state != SDState::NotPresent;
         bool    busy    = mounted && !claimed;
         String  json;
@@ -4929,12 +5149,15 @@ namespace WebUI {
                             if (!scan.present[idx] ||
                                 scan.rel[idx].endsWith(".gz") ||
                                 scan.size[idx] != glyph_job.size ||
+                                scan.mtime[idx] != glyph_job.mtime ||
                                 libs[i].path + "/" + scan.rel[idx] != glyph_job.path) {
                                 continue;
                             }
                             uint32_t cached = 0;
                             jobAlive = !glyph_cache_get(glyph_job.path,
-                                                         glyph_job.size, cached);
+                                                         glyph_job.size,
+                                                         glyph_job.mtime,
+                                                         cached);
                             break;
                         }
                     }
@@ -4952,13 +5175,20 @@ namespace WebUI {
             // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
             // 后面显示 0），数完一片预算还有余就接着数下一片。
             uint32_t countDeadline = millis() + countBudgetMs;
+            // 本轮读错的分片：跳过推进到下一片，不饿死调度。
+            // 旧写法读错就 break，下一轮又挑同一片（最小的
+            // 未缓存片）再读错，其余分片永远轮不到、字数
+            // 永远 pending。失败片下轮再试（可能是瞬时毛刺）。
+            String failedThisRound = "\n";
             while ((int32_t)(millis() - countDeadline) < 0) {
                 String   target;
                 uint32_t targetSize = 0;
+                uint32_t targetMtime = 0;
                 bool     targetLatin = false;
                 if (glyph_job.active) {
                     target      = glyph_job.path;
                     targetSize  = glyph_job.size;
+                    targetMtime = glyph_job.mtime;
                     targetLatin = target.endsWith("latin.json");
                 } else {
                     for (int i = 0; i < libCount; i++) {
@@ -4969,14 +5199,19 @@ namespace WebUI {
                                 continue;
                             }
                             String   full = libs[i].path + "/" + scan.rel[idx];
+                            if (failedThisRound.indexOf("\n" + full + "\n") >= 0) {
+                                continue;  // 本轮已读错，跳过推进
+                            }
                             uint32_t cached = 0;
-                            if (glyph_cache_get(full, scan.size[idx], cached)) {
+                            if (glyph_cache_get(full, scan.size[idx],
+                                                scan.mtime[idx], cached)) {
                                 continue;
                             }
                             if (!target.length() ||
                                 scan.size[idx] < targetSize) {
                                 target      = full;
                                 targetSize  = scan.size[idx];
+                                targetMtime = scan.mtime[idx];
                                 targetLatin = idx == 0;
                             }
                         }
@@ -4989,25 +5224,29 @@ namespace WebUI {
                 uint32_t n = 0;
                 int      r = (f && !f.isDirectory())
                                  ? count_glyphs_slice(f, targetLatin, target,
+                                                      targetMtime,
                                                       countDeadline, n)
                                  : -1;
                 if (f) {
                     f.close();
                 }
                 if (r == 1) {
-                    glyph_cache_put(target, targetSize, n);
+                    glyph_cache_put(target, targetSize, targetMtime, n);
                     glyph_job_clear_persist();
                     continue;  // 预算还有余，接着数下一片
                 }
                 if (r == -1) {
-                    // 打开/seek/读错：重置 job+持久进度，下轮重数
-                    // 本片，不永久堵住其他分片（slice 内读错已
-                    // 自清 active，必须连持久文件一起清，否则下
-                    // 一轮 load_persist 又把坏进度续回来死循环）
+                    // 打开/seek/读错：重置 job+持久进度（slice
+                    // 内读错已自清 active，必须连持久文件一起
+                    // 清，否则下一轮 load_persist 又把坏进度续
+                    // 回来死循环），本轮跳过这一片继续数别的
+                    // 分片，不饿死调度；本片下轮再试
                     glyph_job = GlyphCountJob();
                     glyph_job_clear_persist();
+                    failedThisRound += target + "\n";
+                    continue;
                 }
-                break;  // 未数完（r==0）或读错：本轮到此
+                break;  // 未数完（r==0，预算用完）：本轮到此
             }
             glyph_job_persist();  // 未数完的进度落盘，重启续数
             bool anyPending = false;
@@ -5040,7 +5279,8 @@ namespace WebUI {
                         continue;  // gz 分片不数字数（解压计数不划算）
                     }
                     uint32_t cached = 0;
-                    if (glyph_cache_get(full, scan.size[idx], cached)) {
+                    if (glyph_cache_get(full, scan.size[idx],
+                                        scan.mtime[idx], cached)) {
                         glyphs += cached;
                     } else {
                         // 未数完：正在数的那片把已数部分计入显示
@@ -5066,7 +5306,7 @@ namespace WebUI {
                         ",\"files\":[" + filesJson + "]}";
             }
             glyphsPending = anyPending;
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
             glyph_cache_save();  // 新数字数落盘，重启免重扫
         }
         json += "],\"glyphsPending\":" + String(glyphsPending ? "true" : "false") +
@@ -5155,7 +5395,12 @@ namespace WebUI {
                               scan.presentCount >= 4);
                 int found = -1;
                 for (int i = 0; i < font_libs_cache_count; i++) {
-                    if (font_libs_buf[i].lib == lib) {
+                    // 以 path 为键（同名库在不同位置是两个库）；
+                    // 缓冲里存的可能是嵌套实际路径 path/lib，
+                    // 与排队时的规范 path 差一层，也算同一库
+                    const String& bp = font_libs_buf[i].path;
+                    if (bp.equalsIgnoreCase(path) ||
+                        bp.equalsIgnoreCase(path + "/" + lib)) {
                         found = i;
                         break;
                     }
@@ -5183,7 +5428,7 @@ namespace WebUI {
                 font_rescan_queue[q].scanned = true;
             }
             bool incomplete = font_discover_incomplete;
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyParsing);
             if (incomplete) {
                 font_libs_cache_count = libsBackupCount;
                 for (int i = 0; i < libsBackupCount; i++) font_libs_buf[i] = libsBackup[i];
@@ -5256,12 +5501,15 @@ namespace WebUI {
             return;
         }
         String glyphsJson;
-        bool   fallback = false;
-        extract_glyphs(path, body, glyphsJson, fallback);
+        bool   fallback  = false;
+        bool   readError = false;
+        extract_glyphs(path, body, glyphsJson, fallback, readError);
+        // 读错回 fallback 让网页走整片，不把读错的 null 当缺字
+        fallback = fallback || readError;
         String json = "{\"fallback\":";
         json += fallback ? "true" : "false";
         json += ",\"glyphs\":" + glyphsJson + "}";
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyReading);
         _webserver->sendHeader("Cache-Control", "no-store");
         web_send_reliable(_webserver, 200, "application/json", json);
     }
@@ -5371,7 +5619,7 @@ namespace WebUI {
                     partial = target.substring(0, i);
                     if (partial.length() && !SD.exists(partial) && !SD.mkdir(partial)) {
                         font_upload_error = "mkdir failed: " + partial;
-                        set_sd_state(SDState::Idle);
+                        sd_release_claim(SDState::BusyUploading);
                         owned = false;
                         return;
                     }
@@ -5380,7 +5628,7 @@ namespace WebUI {
             freeAtStart = sd_free_bytes();
             if (freeAtStart < 4096) {
                 font_upload_error = "not enough SD space";
-                set_sd_state(SDState::Idle);
+                sd_release_claim(SDState::BusyUploading);
                 owned = false;
                 return;
             }
@@ -5388,7 +5636,7 @@ namespace WebUI {
             upFile = SD.open(tmpPath, FILE_WRITE);
             if (!upFile) {
                 font_upload_error = "cannot create " + tmpPath;
-                set_sd_state(SDState::Idle);
+                sd_release_claim(SDState::BusyUploading);
                 owned = false;
             }
         } else if (upload.status == UPLOAD_FILE_WRITE) {
@@ -5471,7 +5719,7 @@ namespace WebUI {
                     }
                 }
                 snap_sd_invalidate_all();  // 整树列表已变；字体只扫上传的那个库（已登记待扫）
-                set_sd_state(SDState::Idle);
+                sd_release_claim(SDState::BusyUploading);
                 owned = false;
             } else if (aborted && !font_upload_error.length()) {
                 font_upload_error = "upload aborted";
@@ -5522,7 +5770,7 @@ namespace WebUI {
             snap_sd_invalidate_all();
             sd_space_invalidate();
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyParsing);
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(ok ? 200 : 404, "application/json",
                          ok ? "{\"status\":\"Ok\"}" : "{\"status\":\"delete failed\"}");
@@ -5636,7 +5884,7 @@ namespace WebUI {
         String dirPath = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
         if (dirPath != "/" && !SD.exists(dirPath)) {
             String resp = "{\"status\":\"" + json_escape(dirPath) + " does not exist on SD Card\"}";
-            set_sd_state(SDState::Idle);  // 先释放再发响应，发送阻塞期间不占 SD
+            sd_release_claim(SDState::BusyParsing);  // 先释放再发响应，发送阻塞期间不占 SD
             web_send_reliable(_webserver, 200, "application/json", resp);
             return;
         }
@@ -5648,7 +5896,7 @@ namespace WebUI {
                     dir.close();
                 }
                 String resp = "{\"status\":\"" + json_escape(dirPath) + " is not a directory\"}";
-                set_sd_state(SDState::Idle);
+                sd_release_claim(SDState::BusyParsing);
                 web_send_reliable(_webserver, 200, "application/json", resp);
                 return;
             }
@@ -5706,7 +5954,7 @@ namespace WebUI {
         jsonfile += "\"occupation\":\"";
         jsonfile += totalspace ? String(occupedspace) : "-1";
         jsonfile += "\",\"mode\":\"direct\",\"status\":\"" + json_escape(sstatus) + "\"}";
-        set_sd_state(SDState::Idle);  // 先释放再发，见上；保持挂载免重挂
+        sd_release_claim(SDState::BusyParsing);  // 先释放再发，见上；保持挂载免重挂
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", jsonfile);
     }
@@ -5771,6 +6019,22 @@ namespace WebUI {
             }
             filename = dir + base;
             tmpPath  = filename + ".tmp";
+            // 字体目录保护（与 delete/deletedir 同口径）：直传
+            // 不能绕过 /fonts/upload 的分片校验直接覆盖字体
+            // 库文件。段尾点/空格别名已由 normalize_dir_path/
+            // valid_rel_name 的段尾检查拒绝，这里比对即可。
+            {
+                String lower = filename;
+                lower.toLowerCase();
+                if (lower == "/fonts" || lower.startsWith("/fonts/") ||
+                    lower == "/fontdata" || lower.startsWith("/fontdata/")) {
+                    _upload_status = UploadStatusType::FAILED;
+                    grbl_send(CLIENT_ALL, "[MSG:Upload cancelled: font library protected]\r\n");
+                    pushError(ESP_ERROR_UPLOAD_CANCELLED,
+                              "Upload cancelled: font library files use /fonts/upload");
+                    return;
+                }
+            }
             // 先原子占用，之后才建目录/查空间/开文件。挂载/
             // 解析中等待完成再占用（同字体上传），不直接报
             // cancelled 让离线上传撞上开机挂载就失败。
@@ -5791,7 +6055,7 @@ namespace WebUI {
                     if (partial.length() > 0 && !SD.exists(partial) && !SD.mkdir(partial)) {
                         _upload_status = UploadStatusType::FAILED;
                         grbl_send(CLIENT_ALL, "[MSG:Upload failed: mkdir]\r\n");
-                        set_sd_state(SDState::Idle);
+                        sd_release_claim(SDState::BusyUploading);
                         uploadOwned = false;
                         return;
                     }
@@ -5814,7 +6078,7 @@ namespace WebUI {
                     _upload_status = UploadStatusType::FAILED;
                     grbl_send(CLIENT_ALL, "[MSG:Upload error: no space or empty]\r\n");
                     pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
-                    set_sd_state(SDState::Idle);
+                    sd_release_claim(SDState::BusyUploading);
                     uploadOwned = false;
                     return;
                 }
@@ -5830,7 +6094,7 @@ namespace WebUI {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload error: no space]\r\n");
                 pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
-                set_sd_state(SDState::Idle);
+                sd_release_claim(SDState::BusyUploading);
                 uploadOwned = false;
                 return;
             }
@@ -5840,7 +6104,13 @@ namespace WebUI {
                 _upload_status = UploadStatusType::FAILED;
                 grbl_send(CLIENT_ALL, "[MSG:Upload failed]\r\n");
                 pushError(ESP_ERROR_FILE_CREATION, "File creation failed");
-                set_sd_state(SDState::Idle);
+                if (directWrite) {
+                    // 旧文件已删、目标不存在：字数/列表缓存
+                    // 还记着旧文件，必须失效
+                    glyph_cache_invalidate(filename);
+                    snap_sd_invalidate_all();
+                }
+                sd_release_claim(SDState::BusyUploading);
                 uploadOwned = false;
                 return;
             }
@@ -5910,14 +6180,20 @@ namespace WebUI {
                     _upload_status = UploadStatusType::FAILED;
                     grbl_send(CLIENT_ALL, "[MSG:Upload failed: commit]\r\n");
                     SD.remove(tmpPath);
+                    glyph_cache_invalidate(filename);  // 目标可能已改名/恢复，缓存作废
                 }
             } else {
                 // 失败/中断/多文件拒绝：删半成品 tmp，旧文件保留
+                // （directWrite 时 tmpPath 就是目标、旧文件已
+                // 被半成品覆盖，删掉后目标不存在，缓存失效）
                 _upload_status = UploadStatusType::FAILED;
                 SD.remove(tmpPath);
+                if (directWrite) {
+                    glyph_cache_invalidate(filename);
+                }
             }
             snap_sd_invalidate_all();
-            set_sd_state(SDState::Idle);
+            sd_release_claim(SDState::BusyUploading);
             uploadOwned = false;
             // 中断也不卸载：文件已关、状态已释放，保持挂载；
             // 若中断源于卡故障，下次 get_sd_state 探活会发现
@@ -6389,6 +6665,7 @@ namespace WebUI {
         // 本来不抢 CPU，但 SD SPI/总线活动也一并避开运动期。
         if (sys.state == State::Cycle || sys.state == State::Hold ||
             sys.state == State::Jog || sys.state == State::Homing) {
+            prescan_pause_clear();  // 暂停清 scanning，见 helper
             return;
         }
         MuxLock  scanLock(scan_mux);
@@ -6464,6 +6741,7 @@ namespace WebUI {
             if (state == SDState::BusyPrinting ||
                 state == SDState::BusyUploading) {
                 nextFontRescanMs = now + 500;
+                prescan_pause_clear();
                 return;
             }
             prescan_set(true, 4, 50);
@@ -6477,7 +6755,7 @@ namespace WebUI {
                            "[MSG:Font lib rescan done]\r\n");
             } else {
                 nextFontRescanMs =
-                    millis() + (snap_fonts.glyphsPending ? 100 : 2000);
+                    millis() + (snap_glyphs_pending() ? 100 : 2000);
             }
             return;
         }
@@ -6487,6 +6765,7 @@ namespace WebUI {
             }
             SDState state = get_sd_state(false);
             if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
+                prescan_pause_clear();
                 return;
             }
             roundActive       = true;
@@ -6504,6 +6783,7 @@ namespace WebUI {
         }
         SDState state = get_sd_state(false);
         if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
+            prescan_pause_clear();
             return;
         }
         String    json;

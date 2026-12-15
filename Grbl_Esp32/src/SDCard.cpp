@@ -36,7 +36,6 @@ WebUI::AuthenticationLevel SD_auth_level = WebUI::AuthenticationLevel::LEVEL_GUE
 uint32_t                   sd_current_line_number;     // stores the most recent line number read from the SD
 static char                comment[LINE_BUFFER_SIZE];  // Line to be executed. Zero-terminated.
 extern volatile SDState    sd_state;  // 定义在文件后部，closeFile 需提前引用
-static bool                sd_release_claim(SDState expected);  // 定义在 sd_mux 处
 
 // attempt to mount the SD card
 /*bool sd_mount()
@@ -64,6 +63,11 @@ static bool sd_path_bad(const char* path) {
         if (c == '/' || c == '\0') {
             size_t len = (size_t)(p - seg);
             if ((len == 1 && seg[0] == '.') || (len == 2 && seg[0] == '.' && seg[1] == '.')) {
+                return true;
+            }
+            // FatFs 会剥掉段尾的 '.'/空格："fonts./x"、"fonts /x"
+            // 实际打开的是 fonts/x，别名绕过字体目录保护，一律拒绝
+            if (len > 0 && (seg[len - 1] == '.' || seg[len - 1] == ' ')) {
                 return true;
             }
             if (c == '\0') {
@@ -421,10 +425,13 @@ bool sd_try_claim(SDState busy) {
     return ok;
 }
 
-// 原子地"状态还是我占的那个 Busy 才释放回 Idle"。closeFile
-// 用：占用已被释放并被别人重新 claim 时状态对不上，不踩
-// 别人的占用。分开查 sd_state 再 set_sd_state 中间有窗口。
-static bool sd_release_claim(SDState expected) {
+// 原子地"状态还是我占的那个 Busy 才释放回 Idle"：占用已
+// 被释放并被别人重新 claim 时状态对不上，不踩别人的占用。
+// 分开查 sd_state 再赋值中间有窗口，必须同一临界区查-改。
+bool sd_release_claim(SDState expected) {
+    if (expected == SDState::Idle || expected == SDState::NotPresent) {
+        return false;  // 没占着还释放：不把 NotPresent 踩成 Idle 假装有卡
+    }
     bool ok = false;
     portENTER_CRITICAL(&sd_mux);
     if (sd_state == expected) {
@@ -432,6 +439,13 @@ static bool sd_release_claim(SDState expected) {
         ok       = true;
     }
     portEXIT_CRITICAL(&sd_mux);
+    if (ok && expected == SDState::BusyUploading) {
+        // 上传后容量变了，让容量缓存失效，下次列表重新算 used
+        sd_space_valid = false;
+    }
+    // 释放时故意不刷新探活时刻：这里不知道刚才的操作是成功
+    // 还是因卡断开失败。无条件刷新会让失效挂载永远轮不到
+    // 探活卸载重挂；探活时刻只由真探活/挂载成功刷新。
     return ok;
 }
 
@@ -506,10 +520,14 @@ static bool sd_verify_mounted(bool file_required) {
                 for (const char* p = name; *p; p++) {
                     hash = hash * 33 + (uint8_t)*p;
                 }
-                if (pass == 0 && !entry.isDirectory() && entry.size() > 0) {
-                    int slot = candCount < 3 ? candCount++ : 2;
-                    cand[slot] = name;
-                    candSize[slot] = entry.size();
+                if (pass == 0 && !entry.isDirectory() && entry.size() > 0 &&
+                    candCount < 3) {
+                    // 只收前 3 个候选：旧写法满了还往 cand[2] 写，
+                    // 第 3 个候选被后面每个文件覆盖，实际验的
+                    // 是第 1、2 个加最后一个，中间文件从没验过
+                    cand[candCount]     = name;
+                    candSize[candCount] = entry.size();
+                    candCount++;
                 }
             }
             count++;
@@ -811,10 +829,37 @@ static bool sd_cid_matches() {
     cmd.blklen = sizeof(raw);
     cmd.timeout_ms = 1000;
     if (sd_card->host.do_transaction(sd_card->host.slot, &cmd) != ESP_OK) return false;
+    // CID 全字段比对（旧写法只比厂商+序列号）：热插拔换上
+    // 同厂商、序列号碰巧相同的另一张卡会被当成原卡，旧目录
+    // /字体缓存继续对着新卡用。SD CID 布局：[0]厂商
+    // [1..2]OEM [3..7]产品名 [8]版本 [9..12]序列号
+    // [13]低4位+[14]制造日期 [15]CRC7<<1|1。
+    const sdmmc_cid_t& cid = sd_card->cid;
     uint32_t serial = ((uint32_t)raw[9] << 24) | ((uint32_t)raw[10] << 16) |
                       ((uint32_t)raw[11] << 8) | raw[12];
-    return raw[0] == (uint8_t)sd_card->cid.mfg_id &&
-           serial == (uint32_t)sd_card->cid.serial;
+    uint32_t date   = ((uint32_t)(raw[13] & 0x0f) << 8) | raw[14];
+    if (raw[0] != (uint8_t)cid.mfg_id ||
+        (((uint32_t)raw[1] << 8) | raw[2]) != (uint32_t)cid.oem_id ||
+        memcmp(raw + 3, cid.name, 5) != 0 ||
+        raw[8] != (uint8_t)cid.revision ||
+        serial != (uint32_t)cid.serial ||
+        date != (uint32_t)cid.date) {
+        return false;
+    }
+    // CRC7（多项式 x^7+x^3+1）覆盖前 15 字节，末字节高 7 位
+    // 是校验值、最低位是停止位 1：数据毛刺改了任何一字节
+    // 都在这里露出来，不会把读错的 CID 当成换卡/原卡
+    uint8_t crc = 0;
+    for (int i = 0; i < 15; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            uint8_t fb = (uint8_t)(((crc >> 6) & 1) ^ ((raw[i] >> bit) & 1));
+            crc        = (uint8_t)((crc << 1) & 0x7f);
+            if (fb) {
+                crc ^= 0x09;  // x^7+x^3+1 去掉最高项
+            }
+        }
+    }
+    return (raw[15] & 1) == 1 && (raw[15] >> 1) == crc;
 }
 static bool sd_probe_alive() {
     if (!sd_mounted || sd_card == NULL) {
@@ -1037,34 +1082,6 @@ void sd_space_invalidate() {
 
 bool sd_read_failed() {
     return sd_line_error;
-}
-
-SDState set_sd_state(SDState state) {
-    // 查旧值+赋值在同一临界区完成：旧写法分两段加锁，中间
-    // 另一核 claim 成功的话，这里的赋值会把刚 claim 的 Busy
-    // 踩回 Idle，两边同时碰卡。
-    portENTER_CRITICAL(&sd_mux);
-    SDState prev = sd_state;
-    if (state == SDState::Idle &&
-        (prev == SDState::Idle || prev == SDState::NotPresent)) {
-        // 没占着还释放（重复释放/失败路径多释放一次）：不能把
-        // NotPresent 踩成 Idle 假装有卡，也不能刷新任何缓存。
-        portEXIT_CRITICAL(&sd_mux);
-        return prev;
-    }
-    sd_state = state;
-    portEXIT_CRITICAL(&sd_mux);
-    if (state == SDState::Idle && prev == SDState::BusyUploading) {
-        // 上传后容量变了，让容量缓存失效，下次列表重新算 used。
-        sd_space_valid = false;
-    }
-    // 释放时故意不刷新探活时刻：这里不知道刚才的操作是成功
-    // 还是因卡断开失败。旧写法无条件刷新，卡断后网页每次
-    // 请求 claim 成功、操作失败、释放又续命探活窗口，探活
-    // 永远轮不到跑，失效挂载一直不卸载重挂。探活时刻只由
-    // 真探活/挂载成功刷新；代价是长操作后下一次请求多一次
-    // 直读扇区探活（毫秒级）。
-    return state;
 }
 
 // 开机后台挂载任务：等电源/user_outputs 稳定后挂一次。

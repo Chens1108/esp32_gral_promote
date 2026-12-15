@@ -118,7 +118,8 @@ bool user_defined_homing(uint8_t cycle_mask) {
 
         mask = motors_set_homing_mode(mask, true);  // non standard homing motors will do their own thing and get removed from the mask
 
-        for (uint8_t axis = X_AXIS; axis <= n_axis; axis++) {
+        // n_axis 是轴数：axis < n_axis，<= 会越界读 axis_settings[n_axis]
+        for (uint8_t axis = X_AXIS; axis < n_axis; axis++) {
             if (bit(axis) == mask) {
                 // setup for the homing of this axis
                 bool  approach       = true;
@@ -259,7 +260,8 @@ static void transform_cartesian_to_motors(float* motors, float* cartesian) {
     motors[Y_AXIS] = geometry_factor * cartesian[X_AXIS] - cartesian[Y_AXIS];
 
     auto n_axis = number_axis->get();
-    for (uint8_t axis = Z_AXIS; axis <= n_axis; axis++) {
+    // motors 数组只有 n_axis 个元素：axis < n_axis，<= 越界写
+    for (uint8_t axis = Z_AXIS; axis < n_axis; axis++) {
         motors[axis] = cartesian[axis];
     }
 }

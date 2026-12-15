@@ -858,7 +858,7 @@ namespace WebUI {
         if (result == Error::Ok) {
             sd_space_invalidate();
         }
-        set_sd_state(SDState::Idle);
+        sd_release_claim(SDState::BusyParsing);
         return result;
     }
 
@@ -884,7 +884,7 @@ namespace WebUI {
         ssd += " Total:" + ESPResponseStream::formatBytes(total);
         ssd += "]";
         webPrintln(ssd);
-        set_sd_state(SDState::Idle);  // 保持挂载，不卸载
+        sd_release_claim(SDState::BusyParsing);  // 保持挂载，不卸载
         return Error::Ok;
     }
 #endif

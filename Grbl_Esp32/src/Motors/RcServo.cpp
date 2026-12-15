@@ -34,19 +34,25 @@ namespace Motors {
     RcServo::RcServo(uint8_t axis_index, uint8_t pwm_pin) : Servo(axis_index), _pwm_pin(pwm_pin) {}
 
     void RcServo::init() {
-        char* setting_cal_min = (char*)malloc(20);
-        sprintf(setting_cal_min, "%c/RcServo/Cal/Min", report_get_axis_letter(_axis_index));  //
-        #ifndef RC_SERVO_CAL_MIN_DEFAULT
+        // 校准默认值可由机器头文件覆盖（写字机 writing_machine.h
+        // 定义 1.5/1.5：Z 方向取反时 Z0=1000us 落笔、Z8=500us
+        // 抬笔）。旧写法写死 1.0，机器头里的宏是死代码，舵机
+        // 实际走 1000~2000us 与 FluidNC 配置对不上。
+#ifndef RC_SERVO_CAL_MIN_DEFAULT
 #    define RC_SERVO_CAL_MIN_DEFAULT 1.0
 #endif
-        rc_servo_cal_min = new FloatSetting(EXTENDED, WG, NULL, setting_cal_min, RC_SERVO_CAL_MIN_DEFAULT, 0.5, 2.0);
+#ifndef RC_SERVO_CAL_MAX_DEFAULT
+#    define RC_SERVO_CAL_MAX_DEFAULT 1.0
+#endif
+        char* setting_cal_min = (char*)malloc(20);
+        sprintf(setting_cal_min, "%c/RcServo/Cal/Min", report_get_axis_letter(_axis_index));  //
+        rc_servo_cal_min =
+            new FloatSetting(EXTENDED, WG, NULL, setting_cal_min, RC_SERVO_CAL_MIN_DEFAULT, 0.5, 2.0);
 
         char* setting_cal_max = (char*)malloc(20);
         sprintf(setting_cal_max, "%c/RcServo/Cal/Max", report_get_axis_letter(_axis_index));  //
-        #ifndef RC_SERVO_CAL_MAX_DEFAULT
-#    define RC_SERVO_CAL_MAX_DEFAULT 1.0
-#endif
-        rc_servo_cal_max = new FloatSetting(EXTENDED, WG, NULL, setting_cal_max, RC_SERVO_CAL_MAX_DEFAULT, 0.5, 2.0);
+        rc_servo_cal_max =
+            new FloatSetting(EXTENDED, WG, NULL, setting_cal_max, RC_SERVO_CAL_MAX_DEFAULT, 0.5, 2.0);
 
         rc_servo_cal_min->load();
         rc_servo_cal_max->load();
