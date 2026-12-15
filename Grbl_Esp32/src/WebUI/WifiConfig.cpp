@@ -666,6 +666,25 @@ namespace WebUI {
      * begin WiFi setup
      */
     void WiFiConfig::begin() {
+        // 烧录新固件后 AP 密码恢复默认 12345678：NVS 存编译戳，
+        // 戳与本次固件不一致（刚烧录/首次）就擦 AP/Password 键，
+        // load() 后回落 DEFAULT_AP_PWD。同固件重启/改密码后重启
+        // 戳相同不重置，网页改的密码正常保存。重烧同一二进制
+        // 编译戳不变，不会重置（无法区分）。
+        if (Setting::_handle) {
+            static const char* buildStamp = __DATE__ " " __TIME__;
+            char               stored[32] = { 0 };
+            size_t             len        = sizeof(stored);
+            esp_err_t          err        = nvs_get_str(Setting::_handle, "AP/PwdBuild", stored, &len);
+            if (err != ESP_OK || strcmp(stored, buildStamp) != 0) {
+                nvs_erase_key(Setting::_handle, "AP/Password");
+                nvs_set_str(Setting::_handle, "AP/PwdBuild", buildStamp);
+                if (nvs_commit(Setting::_handle) == ESP_OK) {
+                    wifi_ap_password->load();
+                    grbl_send(CLIENT_ALL, "[MSG:AP password reset to default 12345678]\\r\\n");
+                }
+            }
+        }
         //stop active services（含 captive portal DNS，
         //下面 StartAP/StartSTA 里还会再停一次，幂等）
         stop_captive_dns();
