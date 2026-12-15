@@ -991,15 +991,17 @@ namespace WebUI {
     }
 
     // ---- 上电预扫描快照缓存 ----
-    // 四个列表接口（/fontdata/status、/fonts/list、/sd/list 根
-    // 目录、/flash/list）的 JSON 快照：后台在 handle() 空闲时预
+    // 四个列表接口（/fontdata/status、/fonts/list、/sd/list 整
+    // 棵目录树、/flash/list）的 JSON 快照：后台在 handle() 空闲时预
     // 扫（开机约 1.5s 首扫、之后每 60s，见 prescan_tick），网页
     // 打开直接回快照，不再每次现扫堵单线程 HTTP。TTL 60s；未挂
     // 载结果只缓存 5s，插卡后尽快认；busy 结果不缓存；发现扫描
     // 不完整（deadline 到期/截断）不缓存，免得半截库表被当真
     // 60s；fonts 的 glyphsPending=true 时 handler 不回缓存（须
     // 重扫续数，否则网页轮询永远推进不了字数），后台则继续数
-    // 到完为止。SD 子目录列表不进快照，照常现扫。
+    // 到完为止。SD 递归扫全部子目录、每目录一份快照（上限
+    // 96 目录/总扫 2048 条/深度 8，超限标 truncated），手动
+    // 刷新（force）任意目录都整树重扫，进子目录直接回快照。
     // 只存 RAM 不落 NVS：列表落盘易陈旧（换卡/拔卡后还报旧目
     // 录）且每分钟刷新写 NVS 磨损；字数已有 SPIFFS 持久缓存，
     // 重启后预扫描靠它免重扫几 MB，列表本身现扫一轮即可。
@@ -1013,7 +1015,6 @@ namespace WebUI {
     };
     static PrescanSnap snap_fontdata;
     static PrescanSnap snap_fonts;
-    static PrescanSnap snap_sd_root;
     static PrescanSnap snap_flash;
     static const uint32_t SNAP_TTL_MS        = 60000;
     static const uint32_t SNAP_TTL_NOCARD_MS = 5000;
@@ -1052,10 +1053,34 @@ namespace WebUI {
         }
         return out;
     }
-    // 失效入口（各 mutation handler 调用）：SD 内容变了根列表
+    // SD 整树快照：每目录一份（path 无尾斜杠，根为 "/"）。
+    static const int SD_SNAP_DIR_MAX = 96;
+    struct SdDirSnap {
+        String      path;
+        PrescanSnap snap;
+    };
+    // 堆分配不用静态数组：96 份快照静态放 BSS 会溢出 dram
+    static SdDirSnap* snap_sd_dirs      = nullptr;
+    static int        snap_sd_dir_count = 0;
+    static bool snap_sd_ensure() {
+        if (!snap_sd_dirs) {
+            snap_sd_dirs = new SdDirSnap[SD_SNAP_DIR_MAX];
+        }
+        return snap_sd_dirs != nullptr;
+    }
+    static SdDirSnap* snap_sd_find(const String& path) {
+        for (int i = 0; snap_sd_dirs && i < snap_sd_dir_count; i++) {
+            if (snap_sd_dirs[i].path == path) {
+                return &snap_sd_dirs[i];
+            }
+        }
+        return nullptr;
+    }
+    static void snap_sd_invalidate_all() { snap_sd_dir_count = 0; }
+    // 失效入口（各 mutation handler 调用）：SD 内容变了整树列表
     // 与字体两表都可能变；Flash 增删只动 flash 表。
     static void snap_invalidate_sd() {
-        snap_sd_root.valid  = false;
+        snap_sd_invalidate_all();
         snap_fonts.valid    = false;
         snap_fontdata.valid = false;
     }
@@ -1086,9 +1111,11 @@ namespace WebUI {
     static SnapBuild build_fontdata_json(String& out, bool force, bool waitClaim);
     static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim);
     static SnapBuild build_flash_json(String& out);
-    // path="/" 为根目录（进快照）；子目录现扫，notDir=true 时
-    // handler 回 404（与旧行为一致），out 无意义。
-    static SnapBuild build_sd_list_json(const String& path, String& out, bool waitClaim, bool& notDir);
+    // 递归扫整棵 SD 目录树并刷新全部目录快照，out 回 wantPath
+    // 那份；wantPath 不存在/非目录时 notDir=true，handler 回
+    // 404（与旧行为一致）。wantPath 排队首先扫，超上限时它
+    // 也保证有快照。
+    static SnapBuild build_sd_tree(const String& wantPath, String& out, bool waitClaim, bool& notDir);
 #    endif
 #    ifndef ENABLE_SD_CARD
     // /files 的 Flash 删/传不在 SD 守卫内，无 SD 构建时失效为空操作
@@ -2931,32 +2958,38 @@ namespace WebUI {
         }
         String path = dirPath.length() > 1 ? dirPath.substring(0, dirPath.length() - 1) : dirPath;
         bool force = _webserver->hasArg("force") && _webserver->arg("force") == "1";
-        // 只根目录进快照；子目录照常现扫（目录多、访问少，
-        // 全缓存不划算且易陈旧）。
-        if (path == "/" && !force && snap_fresh(snap_sd_root)) {
+        // 非 force 先回整树快照里该目录那份（预扫描/上次刷新
+        // 已递归扫过全部子目录）；force 或快照缺失/过期则整树
+        // 重扫，子文件夹文件一并刷新。
+        SdDirSnap* hit = force ? nullptr : snap_sd_find(path);
+        if (hit && snap_fresh(hit->snap)) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             web_send_reliable(_webserver, 200, "application/json",
-                              snap_cached_json(snap_sd_root));
+                              snap_cached_json(hit->snap));
             return;
         }
         String    json;
         bool      notDir = false;
-        SnapBuild build  = build_sd_list_json(path, json, true, notDir);
+        build_sd_tree(path, json, true, notDir);
         if (notDir) {
             _webserver->sendHeader("Cache-Control", "no-cache");
             _webserver->send(404, "application/json", "{\"status\":\"not a directory\"}");
             return;
         }
-        if (path == "/") {
-            snap_store(snap_sd_root, json, build);
-        }
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
     }
 
-    static SnapBuild build_sd_list_json(const String& path, String& out,
-                                        bool waitClaim, bool& notDir) {
+    // 递归扫整棵 SD 目录树：迭代队列（不递归、不嵌套持 File
+    // 句柄），每目录生成与旧单目录接口同格式 JSON 存快照。
+    // 上限：96 目录、总扫描 LIST_SCAN_MAX 条、单目录 512 项、
+    // 深度 8、路径 160 字符；超限该目录 truncated=true 且不
+    // 再向下扫，缺快照的目录下次访问时以它为队首重扫整树。
+    static SnapBuild build_sd_tree(const String& wantPath, String& out,
+                                   bool waitClaim, bool& notDir) {
         notDir          = false;
+        out             = "";
+        snap_sd_ensure();
         bool    claimed = false;
         SDState state   = claim_sd_for_build(waitClaim, claimed);
         bool    mounted = state != SDState::NotPresent;
@@ -2972,32 +3005,88 @@ namespace WebUI {
             cachedTotal = 0;  // 拔卡/换卡后不报上一张卡的容量
             cachedUsed  = 0;
         }
-        String json;
-        json.reserve(4096);
-        json = "{\"mounted\":";
-        json += mounted ? "true" : "false";
-        json += ",\"busy\":";
-        json += busy ? "true" : "false";
-        json += ",\"total\":" + u64_str(cachedTotal) + ",\"used\":" + u64_str(cachedUsed) +
-                ",\"free\":" + u64_str(cachedTotal > cachedUsed ? cachedTotal - cachedUsed : 0);
-        json += ",\"path\":\"" + json_escape(path) + "\",\"files\":[";
-        bool truncated = false;
-        if (claimed) {
+        auto json_head = [&](const String& path) {
+            String json;
+            json.reserve(1024);
+            json = "{\"mounted\":";
+            json += mounted ? "true" : "false";
+            json += ",\"busy\":";
+            json += busy ? "true" : "false";
+            json += ",\"total\":" + u64_str(cachedTotal) +
+                    ",\"used\":" + u64_str(cachedUsed) + ",\"free\":" +
+                    u64_str(cachedTotal > cachedUsed ? cachedTotal - cachedUsed : 0);
+            json += ",\"path\":\"" + json_escape(path) + "\",\"files\":[";
+            return json;
+        };
+        SnapBuild build;
+        build.busy    = busy;
+        build.mounted = mounted;
+        if (!claimed) {
+            out = json_head(wantPath) + "],\"truncated\":false}";
+            build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh）
+            if (!mounted && snap_sd_dirs) {
+                // 整树作废，只留根目录未挂载快照防反复试挂载
+                snap_sd_dir_count          = 1;
+                snap_sd_dirs[0].path       = "/";
+                snap_sd_dirs[0].snap.json  = json_head("/") + "],\"truncated\":false}";
+                snap_sd_dirs[0].snap.ms    = millis();
+                snap_sd_dirs[0].snap.gen   = sd_card_generation();
+                snap_sd_dirs[0].snap.mounted       = false;
+                snap_sd_dirs[0].snap.glyphsPending = false;
+                snap_sd_dirs[0].snap.valid         = true;
+            }
+            return build;
+        }
+        // 队首放 wantPath（手动刷新/进子目录时保证它先有快照），
+        // 其次根目录，再 BFS 向下；入队去重防重复扫。
+        String queue[SD_SNAP_DIR_MAX];
+        int    depths[SD_SNAP_DIR_MAX];
+        int    qHead = 0, qTail = 0;
+        auto   enqueue = [&](const String& path, int depth) {
+            if (qTail >= SD_SNAP_DIR_MAX) {
+                return false;
+            }
+            for (int i = 0; i < qTail; i++) {
+                if (queue[i] == path) {
+                    return true;  // 已排队/扫过
+                }
+            }
+            queue[qTail]  = path;
+            depths[qTail] = depth;
+            qTail++;
+            return true;
+        };
+        int wantDepth = 0;
+        for (size_t i = 0; i < wantPath.length(); i++) {
+            if (wantPath[i] == '/') {
+                wantDepth++;
+            }
+        }
+        enqueue(wantPath, wantPath == "/" ? 0 : wantDepth);
+        enqueue("/", 0);
+        snap_sd_dir_count = 0;
+        int totalScanned  = 0;
+        while (qHead < qTail) {
+            String path  = queue[qHead];
+            int    depth = depths[qHead];
+            qHead++;
             File dir = SD.open(path);
             if (!dir || !dir.isDirectory()) {
                 if (dir) {
                     dir.close();
                 }
-                set_sd_state(SDState::Idle);
-                notDir = true;  // handler 回 404；后台根目录不该走到这
-                return SnapBuild();
+                if (path == wantPath) {
+                    notDir = true;  // handler 回 404；后台 want="/" 不该走到这
+                }
+                continue;
             }
-            bool first   = true;
-            int  count   = 0;
-            int  scanned = 0;
-            File entry   = dir.openNextFile();
+            String json      = json_head(path);
+            bool   first     = true;
+            int    count     = 0;
+            bool   truncated = false;
+            File   entry     = dir.openNextFile();
             while (entry) {
-                if (++scanned > LIST_SCAN_MAX) {
+                if (++totalScanned > LIST_SCAN_MAX) {
                     truncated = true;
                     entry.close();
                     break;
@@ -3010,7 +3099,10 @@ namespace WebUI {
                 if (pos >= 0) {
                     name = name.substring(pos + 1);
                 }
-                if (name.length() > 0 && name != "." && name != "..") {
+                // System Volume Information 是 Windows 系统目录：
+                // 不显示、不入队扫描
+                if (name.length() > 0 && name != "." && name != ".." &&
+                    !name.equalsIgnoreCase("System Volume Information")) {
                     if (count >= 512) {
                         truncated = true;
                         entry.close();
@@ -3021,28 +3113,47 @@ namespace WebUI {
                     }
                     first = false;
                     count++;
-                    json += "{\"name\":\"" + json_escape(name) + "\",\"size\":" + String(entry.size()) + ",\"dir\":";
-                    json += entry.isDirectory() ? "true" : "false";
+                    bool isDir = entry.isDirectory();
+                    json += "{\"name\":\"" + json_escape(name) +
+                            "\",\"size\":" + String(entry.size()) + ",\"dir\":";
+                    json += isDir ? "true" : "false";
                     json += "}";
+                    if (isDir) {
+                        String child = path == "/" ? "/" + name
+                                                   : path + "/" + name;
+                        if (depth + 1 > 8 || child.length() > 160 ||
+                            !enqueue(child, depth + 1)) {
+                            truncated = true;  // 超上限的子目录不进快照
+                        }
+                    }
                 }
                 entry.close();
                 entry = dir.openNextFile();
-                if ((scanned & 63) == 0) {
+                if ((totalScanned & 63) == 0) {
                     COMMANDS::wait(0);
                     Web_Server::ws_pump();  // 后台预扫描时不堵 WS
                 }
             }
             dir.close();
-            set_sd_state(SDState::Idle);
+            json += "],\"truncated\":";
+            json += truncated ? "true" : "false";
+            json += "}";
+            if (snap_sd_dirs && snap_sd_dir_count < SD_SNAP_DIR_MAX) {
+                SdDirSnap& slot      = snap_sd_dirs[snap_sd_dir_count++];
+                slot.path            = path;
+                slot.snap.json       = json;
+                slot.snap.ms         = millis();
+                slot.snap.gen        = sd_card_generation();
+                slot.snap.mounted    = true;
+                slot.snap.glyphsPending = false;
+                slot.snap.valid      = true;
+            }
+            if (path == wantPath) {
+                out = json;
+            }
         }
-        json += "],\"truncated\":";
-        json += truncated ? "true" : "false";
-        json += "}";
-        out = json;
-        SnapBuild build;
-        build.busy      = busy;
-        build.mounted   = mounted;
-        build.cacheable = !busy;  // 未挂载结果缓存 5s（见 snap_fresh）
+        set_sd_state(SDState::Idle);
+        build.cacheable = true;  // 快照已在 builder 内逐目录存好
         return build;
     }
 
@@ -3693,8 +3804,8 @@ namespace WebUI {
                 hit               = true;
             }
         }
-        // SD 文件增删后根目录列表/容量已变，快照恒失效。
-        snap_sd_root.valid = false;
+        // SD 文件增删后整树列表/容量已变，快照恒失效。
+        snap_sd_invalidate_all();
         // 只有真动了字体（命中字数条目，或路径像字体文件/目录）
         // 才失效发现缓存与字体快照：脱机每传一次 writing.gcode
         // 都清的话，下次查字体状态要全量重扫目录。
@@ -4706,7 +4817,7 @@ namespace WebUI {
                 _upload_status = UploadStatusType::FAILED;
                 SD.remove(tmpPath);
             }
-            snap_sd_root.valid = false;
+            snap_sd_invalidate_all();
             set_sd_state(SDState::Idle);
             uploadOwned = false;
             // 中断也不卸载：文件已关、状态已释放，保持挂载；
@@ -5142,10 +5253,8 @@ namespace WebUI {
                 }
                 break;
             case 2:
-                build = build_sd_list_json("/", json, false, notDir);
-                if (!build.busy && !notDir) {
-                    snap_store(snap_sd_root, json, build);
-                }
+                // 整树递归预扫描，全部子目录快照一次刷好
+                build = build_sd_tree("/", json, false, notDir);
                 break;
             default:
                 build = build_flash_json(json);
