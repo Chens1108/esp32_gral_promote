@@ -5576,7 +5576,7 @@
           flashFontFailed = false;
           log("ok", "Flash 字体就绪（" + flashFontMap.size + " 字）");
           return flashFontMap;
-        }).catch((err) => {
+        })().catch((err) => {
           flashFontPromise = null;
           flashFontFailed = true;
           flashFontFailAt = Date.now();
