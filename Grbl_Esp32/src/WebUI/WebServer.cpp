@@ -4771,6 +4771,11 @@ namespace WebUI {
         bool   found = false;
     };
     static GlyphReq* extract_reqs_by_core[2] = { nullptr, nullptr };
+    // core 0 只抽预览 6 字，32 条足够；core 1 网页抽字一批
+    // 最多 128 字。两核都按 128 预分配白占约 4KB 堆，SD
+    // 挂载重试时正是这几 KB 让 esp_vfs_fat_sdmmc_mount
+    // 回 ESP_ERR_NO_MEM（0x101）。
+    static const int extract_req_cap[2] = { 32, 128 };
     static void extract_glyphs(const String& path, const String& body,
                                String& glyphsJson, bool& fallback,
                                bool& readError) {
@@ -4781,10 +4786,11 @@ namespace WebUI {
     // 各一份不并发共用；条目 String 容量跨调用保留。
     int core = xPortGetCoreID() == 0 ? 0 : 1;
     if (!extract_reqs_by_core[core]) {
-        extract_reqs_by_core[core] = new (std::nothrow) GlyphReq[128];
+        extract_reqs_by_core[core] =
+            new (std::nothrow) GlyphReq[extract_req_cap[core]];
     }
     GlyphReq* reqs = extract_reqs_by_core[core];
-    int reqCap = 128;
+    int reqCap = extract_req_cap[core];
     if (!reqs) {
         glyphsJson = "{}";
         fallback   = true;
@@ -4987,23 +4993,31 @@ namespace WebUI {
     // reqs/SD 整树数组都在 prescan 启动前一次分配，之后
     // 全部复用容量，不再分配-释放循环打碎堆。失败降级为
     // 用时再分配（原路径），不 abort。
+    // 减量版（SD 未挂载 NO_MEM 修复）：首版预分配约 45KB，
+    // 开机首挂失败后热插拔/预扫描重试挂载时堆已被预分配
+    // +网页占满，esp_vfs_fat_sdmmc_mount 回 0x101 永远挂
+    // 不回来。scratch/快照只预留小容量，真拼大 JSON 时
+    // builder 自己 reserve 扩容（那时卡已挂上）；抽字
+    // value 不再预热 512x16。挂载本身另有 SDCard.cpp 的
+    // 预留块保底，这里只把常驻量压到约 24KB。
     static void heap_prealloc() {
-        build_scratch.reserve(4096);
-        http_scratch.reserve(4096);
-        snap_fontdata.json.reserve(2048);
-        snap_fonts.json.reserve(4096);
-        snap_flash.json.reserve(2048);
+        build_scratch.reserve(1024);
+        http_scratch.reserve(1024);
+        snap_fontdata.json.reserve(512);
+        snap_fonts.json.reserve(1024);
+        snap_flash.json.reserve(512);
         snap_sd_ensure();
         font_preview_ensure_buf();
         for (int c = 0; c < 2; c++) {
             if (!extract_reqs_by_core[c]) {
                 extract_reqs_by_core[c] =
-                    new (std::nothrow) GlyphReq[128];
+                    new (std::nothrow) GlyphReq[extract_req_cap[c]];
             }
-            // 预热前 16 条 value 容量（预览 6 字 + 常用抽字）
+            // 只预热预览 6 字那几条 value，小容量即可，
+            // 大笔画值用时扩容、容量跨调用保留
             if (extract_reqs_by_core[c]) {
-                for (int k = 0; k < 8; k++) {
-                    extract_reqs_by_core[c][k].value.reserve(512);
+                for (int k = 0; k < 6; k++) {
+                    extract_reqs_by_core[c][k].value.reserve(256);
                 }
             }
         }
@@ -5145,7 +5159,7 @@ namespace WebUI {
         MuxLock  lock(preview_mux);
         uint32_t card = sd_card_id();
         static String json;  // core1 handler 串行，容量常驻
-        json.reserve(8192);
+        json.reserve(2048);  // 用时扩容，勿预占 8KB 挤 SD 挂载
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
         json += ",\"busy\":";

@@ -367,6 +367,26 @@ static bool     sd_last_ok_valid = false;  // millis()==0/回绕时不能拿 0 �
 // 容量缓存：f_getfree 在 FSINFO 失效时要扫整张 FAT（老卡可达
 // 上百 KB、1MHz 下秒级），而 totalBytes/usedBytes 旧代码各扫
 // 一遍。合并成一次计算并缓存 15 秒，上传释放占用时失效。
+// 挂载预留块：esp_vfs_fat_sdmmc_mount 要连着分配 SPI DMA
+// 缓冲/sdmmc_card/FATFS/VFS 文件表（max_files=12），开机
+// 首挂时堆还整没问题；首挂因 CRC/超时失败后，预扫描预分
+// 配+网页已把堆占满，热插拔重试挂载直接 ESP_ERR_NO_MEM
+// (0x101)，卡再也挂不回来（实测）。开机早期先占一块连续
+// 内存保底：begin_at 真挂载前释放给挂载用，挂载失败/卸载
+// 后立刻重新占回，期间网页/扫描的分配吃不掉这块。挂载成
+// 功则预留已被挂载分配消费、不再占回（占回只会挤运行期
+// 堆），卸载时挂载内存释放后再占回给下次挂载。
+static const size_t SD_MOUNT_RESERVE_BYTES = 16384;
+static void*        sd_mount_reserve       = NULL;
+static void sd_mount_reserve_hold() {
+    if (!sd_mount_reserve) {
+        sd_mount_reserve = malloc(SD_MOUNT_RESERVE_BYTES);
+    }
+}
+static void sd_mount_reserve_release() {
+    free(sd_mount_reserve);
+    sd_mount_reserve = NULL;
+}
 static uint64_t sd_space_total    = 0;
 static uint64_t sd_space_used     = 0;
 static uint32_t sd_space_ms       = 0;
@@ -642,8 +662,10 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     // 128/256MB 老卡的 FAT12/16 由 f_mount 直接识别，不靠这个参数。
     mount_config.allocation_unit_size       = 0;
 
+    sd_mount_reserve_release();  // 预留块让给挂载分配，见上
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sd", &host, &slot, &mount_config, &sd_card);
     if (err != ESP_OK) {
+        sd_mount_reserve_hold();  // 失败清理已还内存，占回保底
         // IDF 3.2 的 mount 失败路径自己已做完整清理（host deinit、
         // 注销 VFS/diskio、free 并置空内部 s_card，核对过预编译库），
         // 所以重试不会 INVALID_STATE；这里再调 unmount 只是双保险，
@@ -666,6 +688,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         // 不能把这种半通状态报成 Idle（文件/字体会时有时无）。
         _impl->mountpoint(NULL);
         esp_vfs_fat_sdmmc_unmount();
+        sd_mount_reserve_hold();  // 卸载已还内存，占回保底
         sd_card           = NULL;
         sd_card_id_val    = 0;
         sd_last_mount_err = ESP_ERR_INVALID_RESPONSE;  // 非超时：继续降频阶梯
@@ -716,6 +739,7 @@ void SdMmcFS::unmountBody() {
     // begin_at 并同样动引脚，两边 dummy clocks 交错会把卡
     // 打进半截事务。
     sd_prepare_pins();  // CS 拉高+上拉，插回的卡从干净状态开始
+    sd_mount_reserve_hold();  // 挂载内存已释放，占回给下次挂载
     portENTER_CRITICAL(&sd_mux);
     sd_mounting = false;
     portEXIT_CRITICAL(&sd_mux);
@@ -1100,6 +1124,7 @@ void sd_start_boot_mount() {
     if (started) {
         return;
     }
+    sd_mount_reserve_hold();  // 堆还整时先占挂载预留块
     sd_prepare_pins();  // 立刻 CS 拉高+上拉，防开机期间误选卡
     // 创建失败（堆不足）不能把 started 置死，否则永远没有
     // 后台挂载且无任何日志；失败时下次调用还能重试。
