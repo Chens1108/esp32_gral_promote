@@ -120,13 +120,15 @@ namespace WebUI {
         _port = http_port->get();
 
         //create instance
-        _webserver = new WebServer(_port);
+        _webserver = new (std::nothrow) WebServer(_port);
+        if (!_webserver) return false;
         // Cookie 供鉴权，If-None-Match 供 SD 字体分片 ETag 复验
         // （304 时免整片重读重发，见 send_sd_file）。
         const char* headerkeys[]   = { "Cookie", "If-None-Match" };
         size_t      headerkeyssize = sizeof(headerkeys) / sizeof(char*);
         _webserver->collectHeaders(headerkeys, headerkeyssize);
-        _socket_server = new WebSocketsServer(_port + 1);
+        _socket_server = new (std::nothrow) WebSocketsServer(_port + 1);
+        if (!_socket_server) return false;
         _socket_server->begin();
         _socket_server->onEvent(handle_Websocket_Event);
         // 注：本版 WebSocketsServer 无 enableHeartbeat，
@@ -1310,13 +1312,26 @@ namespace WebUI {
         return card != 0 && snap.card == card &&
                snap.gen == sd_card_generation();
     }
-    static String snap_cached_json_locked(const PrescanSnap& snap) {
-        String out = snap.json;
-        if (out.endsWith("}")) {
-            out = out.substring(0, out.length() - 1) +
-                  ",\"cached\":true,\"cacheAgeMs\":" +
-                  String((uint32_t)(millis() - snap.ms)) + "}";
+    // String::concat(ptr,len) 是 protected；分段拷进栈缓冲
+    // 再 +=，避免整段临时 String 拷贝打碎堆
+    static void string_append_range(String& out, const char* ptr, size_t len) {
+        char buf[257];
+        while (len > 0) {
+            size_t take = len < 256 ? len : 256;
+            memcpy(buf, ptr, take); buf[take] = 0;
+            out += buf; ptr += take; len -= take;
         }
+    }
+    static String snap_cached_json_locked(const PrescanSnap& snap) {
+        // 一次 reserve 后拼，不做 substring 三重拷贝（大列表
+        // JSON 峰值 3-4 倍，heap 紧时打碎堆）
+        String out;
+        if (!snap.json.endsWith("}")) { out = snap.json; return out; }
+        out.reserve(snap.json.length() + 40);
+        string_append_range(out, snap.json.c_str(), snap.json.length() - 1);
+        out += ",\"cached\":true,\"cacheAgeMs\":";
+        out += String((uint32_t)(millis() - snap.ms));
+        out += "}";
         return out;
     }
     // fresh 判断+拷贝同一持锁；font=true 用字体口径（无 TTL
@@ -1974,7 +1989,7 @@ namespace WebUI {
             char line[256];
             strncpy(line, cmd.c_str(), 255);
             line[255] = '\0';  // strncpy 填满时不补结尾，必须手动封口
-            ESPResponseStream* espresponse = silent ? NULL : new ESPResponseStream(_webserver);
+            ESPResponseStream* espresponse = silent ? NULL : new (std::nothrow) ESPResponseStream(_webserver);
             Error              err         = system_execute_line(line, espresponse, auth_level);
             String             answer;
             if (err == Error::Ok) {
@@ -1988,7 +2003,7 @@ namespace WebUI {
                     answer += static_cast<int>(err);
                 }
             }
-            if (silent || !espresponse->anyOutput()) {
+            if (silent || !espresponse || !espresponse->anyOutput()) {
                 _webserver->send(err != Error::Ok ? 500 : 200, "text/plain", answer);
             } else {
                 espresponse->flush();
@@ -2165,7 +2180,8 @@ namespace WebUI {
                 }
                 //create Session
                 if ((current_auth_level != auth_level) || (auth_level == AuthenticationLevel::LEVEL_GUEST)) {
-                    AuthenticationIP* current_auth = new AuthenticationIP;
+                    AuthenticationIP* current_auth = new (std::nothrow) AuthenticationIP;
+                    if (!current_auth) { _webserver->send(500, "text/plain", "Error: out of memory"); return; }
                     current_auth->level            = current_auth_level;
                     current_auth->ip               = _webserver->client().remoteIP();
                     strncpy(current_auth->sessionID, create_session_ID(), sizeof(current_auth->sessionID) - 1);
@@ -3078,7 +3094,7 @@ namespace WebUI {
             json += ",\"libraries\":[]";
         }
         json += "}";
-        out = json;
+        out = std::move(json);
         SnapBuild build;
         build.busy    = busy;
         build.mounted = mounted;
@@ -3458,7 +3474,7 @@ namespace WebUI {
         json += truncated ? "true" : "false";
         json += ",\"total\":" + String(flashTotal) + ",\"used\":" + String(flashUsed) +
                 ",\"free\":" + String(flashTotal > flashUsed ? flashTotal - flashUsed : 0) + "}";
-        out = json;
+        out = std::move(json);
         snap_capture(cap, cap.epoch);  // builtMs 以扫完时刻计
         SnapBuild build;
         build.cacheable = true;
@@ -3787,6 +3803,11 @@ namespace WebUI {
         // 截断/根失败未进快照时 cacheable=false，预扫描
         // 据此知道本轮 SD 阶段没建好（不误报完成）
         build.cacheable = !treeTruncated && !rootFailed && stageCount > 0;
+        // old/stage 副本的 JSON 字符串不常驻：三份整树快照
+        // 同时留着是 heap 只剩 55KB 的构成之一，扫完释放，
+        // 下轮重新拷（数组本身保留免反复分配）
+        if (oldDirs) for (int i = 0; i < oldDirCount; i++) oldDirs[i] = SdDirSnap();
+        if (stageDirs) for (int i = 0; i < SD_SNAP_DIR_MAX; i++) stageDirs[i] = SdDirSnap();
         return build;
     }
 
@@ -4725,77 +4746,88 @@ namespace WebUI {
         }
         size_t shardSize  = f.size();
         size_t shardRead  = 0;
-        String carry;
-        int    captureIdx = -1;
-        int    depth      = 0;
-        bool   started    = false;
+        // 原地扫 IO 缓冲，不再每块拼 String：旧写法每 4KB 块
+        // carry+String(iobuf) 两次分配拷贝、捕获逐字 += 反复
+        // realloc，prescan 与网页并发时堆碎片化，free 55KB
+        // 也 abort。carry 只留模式尾巴（<16B）放缓冲头部。
+        char   carryBuf[16] = {};
+        size_t carryLen     = 0;
+        int    captureIdx   = -1;
+        int    depth        = 0;
+        bool   started      = false;
         while (pending > 0) {
             Web_Server::ws_pump();
-            if (xPortGetCoreID() == 0) vTaskDelay(1);  // 让 idle/WiFi，防看门狗
+            if (xPortGetCoreID() == 0) vTaskDelay(1);
             uint8_t* iobuf = io_buf_for_core();
             size_t   iosz  = io_buf_size_for_core();
-            if (!iobuf || iosz < 2) { fallback = true; readError = true; break; }
-            int      v     = f.read(iobuf, iosz - 1);
+            if (!iobuf || iosz < 64) { fallback = true; readError = true; break; }
+            memcpy(iobuf, carryBuf, carryLen);
+            int v = f.read(iobuf + carryLen, iosz - 1 - carryLen);
             if (v <= 0) {
                 if (shardRead < shardSize) readError = true;
                 break;
             }
             shardRead += (size_t)v;
-            iobuf[v]    = 0;
-            String data = carry + String((const char*)iobuf);
-            carry      = "";
-            size_t pos = 0;
-            while (pos < data.length() && pending > 0) {
+            size_t total  = carryLen + (size_t)v;
+            iobuf[total]  = 0;
+            carryLen      = 0;
+            size_t pos    = 0;
+            while (pos < total && pending > 0) {
                 if (captureIdx >= 0) {
-                    size_t i = pos;
-                    for (; i < data.length(); i++) {
-                        char c = data[i];
-                        reqs[captureIdx].value += c;
+                    size_t segStart = pos;
+                    size_t i        = pos;
+                    for (; i < total; i++) {
+                        char c = (char)iobuf[i];
                         if (c == '[') { depth++; started = true; }
                         else if (c == ']') depth--;
                         if (started && depth == 0) { i++; break; }
-                        if (reqs[captureIdx].value.length() > 65536) break;
                     }
+                    String& val = reqs[captureIdx].value;
+                    if (val.length() + (i - segStart) > 65536) {
+                        val = ""; captureIdx = -1; pending--;
+                        readError = true; pos = i; continue;
+                    }
+                    if (!val.length()) val.reserve(1024);
+                    string_append_range(val, (const char*)iobuf + segStart, i - segStart);
                     pos = i;
                     if (started && depth == 0) {
                         reqs[captureIdx].found = true;
-                        pending--;
-                        captureIdx = -1;
-                    } else if (reqs[captureIdx].value.length() > 65536) {
-                        reqs[captureIdx].value = "";
-                        captureIdx              = -1;
-                        pending--;  // 异常字形放弃，不死等
-                        readError = true;  // 数据异常，不当缺字缓存
+                        pending--; captureIdx = -1;
                     }
                     continue;
                 }
-                // 找最早命中的待查字
                 int    hitIdx = -1;
-                size_t hitPos = data.length();
+                size_t hitPos = total;
                 for (int k = 0; k < reqCount; k++) {
                     if (reqs[k].shard != shard || reqs[k].found) continue;
-                    int at = data.indexOf(reqs[k].pat, (int)pos);
-                    if (at >= 0 && (size_t)at < hitPos) {
-                        hitPos = (size_t)at;
-                        hitIdx = k;
+                    const char* pat    = reqs[k].pat.c_str();
+                    size_t      patLen = reqs[k].pat.length();
+                    if (patLen == 0 || pos + patLen > total) continue;
+                    for (size_t at = pos; at + patLen <= total; at++) {
+                        const char* q = (const char*)memchr(
+                            iobuf + at, '"', total - patLen + 1 - at);
+                        if (!q) break;
+                        at = (size_t)(q - (const char*)iobuf);
+                        if (memcmp(iobuf + at, pat, patLen) == 0) {
+                            if (at < hitPos) { hitPos = at; hitIdx = k; }
+                            break;
+                        }
                     }
                 }
                 if (hitIdx < 0) {
-                    // 保留尾部防模式跨块被切断
                     size_t keep = maxPat > 0 ? maxPat - 1 : 0;
-                    if (data.length() - pos > keep) {
-                        carry = data.substring(data.length() - keep);
-                    } else {
-                        carry = data.substring(pos);
-                    }
-                    pos = data.length();
+                    if (keep > sizeof(carryBuf)) keep = sizeof(carryBuf);
+                    size_t avail = total - pos;
+                    carryLen = avail < keep ? avail : keep;
+                    memcpy(carryBuf, iobuf + total - carryLen, carryLen);
+                    pos = total;
                     break;
                 }
-                captureIdx              = hitIdx;
-                reqs[captureIdx].value  = "";
-                depth                   = 0;
-                started                 = false;
-                pos                     = hitPos + reqs[hitIdx].pat.length();
+                captureIdx             = hitIdx;
+                reqs[captureIdx].value = "";
+                depth                  = 0;
+                started                = false;
+                pos = hitPos + reqs[hitIdx].pat.length();
             }
         }
         f.close();
@@ -5317,7 +5349,7 @@ namespace WebUI {
                 ",\"flash\":{\"exists\":";
         json += flashSize > 0 ? "true" : "false";
         json += ",\"size\":" + String(flashSize) + ",\"name\":\"" + json_escape(flashName) + "\"}}";
-        out = json;
+        out = std::move(json);
         SnapBuild build;
         build.busy          = busy;
         build.mounted       = mounted;
@@ -6793,7 +6825,7 @@ namespace WebUI {
         String    json;
         SnapBuild build;
         bool      notDir = false;
-        grbl_sendf(CLIENT_SERIAL, "[MSG:Prescan stage %d heap %u min %u stack %u]\r\n", stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        grbl_sendf(CLIENT_SERIAL, "[MSG:Prescan stage %d heap %u min %u largest %u stack %u]\r\n", stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)uxTaskGetStackHighWaterMark(NULL));
         prescan_set(true, stage, stage == 0 ? 10 : stage == 1 ? 30
                         : stage == 2 ? 80 : 95);
         switch (stage) {

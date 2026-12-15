@@ -47,6 +47,7 @@
 */
 
 #include "Grbl.h"
+#include <new>
 #include <map>
 
 #ifdef REPORT_HEAP
@@ -72,7 +73,7 @@ void grbl_sendf(uint8_t client, const char* format, ...) {
     size_t len = vsnprintf(NULL, 0, format, arg);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
-        temp = new char[len + 1];
+        temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
             return;
         }
@@ -105,7 +106,7 @@ void grbl_msg_sendf(uint8_t client, MsgLevel level, const char* format, ...) {
     size_t len = vsnprintf(NULL, 0, format, arg);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
-        temp = new char[len + 1];
+        temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
             return;
         }
@@ -135,7 +136,7 @@ void grbl_notifyf(const char* title, const char* format, ...) {
     size_t len = vsnprintf(NULL, 0, format, arg);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
-        temp = new char[len + 1];
+        temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
             return;
         }
