@@ -114,18 +114,30 @@ void client_init() {
     Uart0.write("\r\n");  // create some white space after ESP32 boot info
 #endif
     clientCheckTaskHandle = 0;
-    // create a task to check for incoming data
+    // 双核重分配（老老鼠定版）：core 0 = WiFi 协议栈 +
+    // 网页/WS + 预扫描，core 1 = 运动规划/协议 + 步进
+    // ISR + 舵机。clientCheckTask 里跑 wifi_config.handle()
+    // -> web_server.handle()（HTTP/WS 全在这里），把它钉
+    // core 0 即网页/WS 全部挪到 core 0，运动独占 core 1。
+    // 网页与预扫描同核串行分配，不再双核同时 malloc 打碎
+    // 堆（此前网页连上瞬间 core 1 abort 的主因）。优先级 2
+    // 高于预扫描（1）：网页请求先跑，扫描让行；handler 等
+    // scan 锁阻塞时预扫描照常推进释放锁（mutex 优先级
+    // 继承），不会饿死。输入缓冲写（本任务）/读（core 1
+    // 协议循环）已有 myMutex 临界区保护，跨核安全；实时
+    // 指令只置标志位，core 1 协议循环执行。
     // For a 4096-word stack, uxTaskGetStackHighWaterMark reports 244 words available
     // after WebUI attaches.
-    xTaskCreatePinnedToCore(clientCheckTask,    // task
-                            "clientCheckTask",  // name for task
-                            8192,               // size of task stack
-                            NULL,               // parameters
-                            1,                  // priority
-                            &clientCheckTaskHandle,
-                            SUPPORT_TASK_CORE  // must run the task on same core
-                                               // core
-    );
+    if (xTaskCreatePinnedToCore(clientCheckTask,    // task
+                                "clientCheckTask",  // name for task
+                                8192,               // size of task stack
+                                NULL,               // parameters
+                                2,                  // priority: above prescan(1)
+                                &clientCheckTaskHandle,
+                                0  // core 0: WiFi + web/WS + prescan
+                                ) == pdPASS) {
+        grbl_send(CLIENT_SERIAL, "[MSG:Web task on core 0]\r\n");
+    }
 }
 
 static uint8_t getClientChar(uint8_t* data) {

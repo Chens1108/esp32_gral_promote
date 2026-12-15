@@ -455,12 +455,17 @@ namespace WebUI {
     // 写走多扇区连续传输、TCP 一次喂满发送窗口，VFS 调用次数
     // 降到 8KB 时的 1/2。（32KB 实测 BSS 溢出 7.6KB，16KB 是上限附近的安全值。）
     static uint8_t web_io_buf[8192];  // 8KB：16KB BSS 挤堆，SD 挂上后 largest 只剩 8-11KB abort
-    // ---- 双核分工（老老鼠要求）----
-    // core 1：Arduino loop（运动规划/协议）+ 网页/WS + 步进
-    // 定时器 ISR；core 0：WiFi 协议栈 + 预扫描任务（优先级 1，
-    // 远低于 WiFi 栈，扫描再忙也不抢 WiFi/运动）。预扫描从
-    // handle() 挪到 core 0 后，扫描期间网页照常响应、快照命
-    // 中秒回。共享状态四把递归锁，固定加锁顺序防死锁：
+    // ---- 双核分工（老老鼠定版重分配）----
+    // core 0：WiFi 协议栈 + 网页/WS（clientCheckTask，优先
+    // 级 2，见 Serial.cpp）+ 预扫描任务（优先级 1）；core 1：
+    // Arduino loop（运动规划/协议）+ 步进定时器 ISR + 舵机，
+    // 运动独占。网页与扫描同核：分配串行化，不再双核同时
+    // malloc 打碎堆致库内裸 new abort（此前网页连上瞬间
+    // core 1 abort）；网页优先级高于扫描，请求先跑、扫描
+    // 让行，handler 等 scan 锁时扫描照常推进。注意同核后
+    // 不能再按核区分网页/扫描上下文（缓冲/抽字表/ws_pump），
+    // 一律按任务身份 in_prescan_task() 区分。
+    // 共享状态四把递归锁，固定加锁顺序防死锁：
     // scan > snap，scan > preview；snap/preview 只短
     // 暂持有（拷 JSON/改标记），绝不跨扫描持有，网页读快照
     // 不等扫描。scan 锁串行化全部 builder 共享缓冲（字体发现
@@ -538,8 +543,34 @@ namespace WebUI {
     }
     static volatile bool     http_active  = false;
     static volatile uint32_t last_http_ms = 0;
+    // WS 已连接客户端数（core1 事件回调增减，core0 只读）。
+    // 实测崩溃时机：stage1 数字数中途网页连上、WS 握手完
+    // 成瞬间 core1 abort，heap 54KB/largest 15KB——总量不
+    // 缺，是双核同时 malloc（core0 计数开文件/拼 JSON/
+    // 落盘 + core1 首页/WS/接口分配）把堆打碎后库内裸
+    // new 失败 abort。根治靠隔离不靠再砍常驻：网页客户
+    // 端在场期间 core0 不跑扫描阶段、已在跑的计数/抽字/
+    // 发现中途让出（进度已持久化/下轮续），handler 自己
+    // 续数不受影响；客户端离开 5 秒后预扫描自动恢复。
+    static volatile int ws_connected_count = 0;
+    // 预扫描任务句柄：网页与扫描同在 core 0 后，上下文区分
+    // 靠任务身份不靠核号。prescan_task_start 创建时写入。
+    static TaskHandle_t prescan_task_handle = nullptr;
+    static bool in_prescan_task() {
+        return prescan_task_handle &&
+               xTaskGetCurrentTaskHandle() == prescan_task_handle;
+    }
+    static bool web_client_active() {
+        if (ws_connected_count > 0 || http_active) return true;
+        uint32_t last = last_http_ms;
+        return last && (uint32_t)(millis() - last) < 5000;
+    }
+    // core0 扫描中途让出判断：网页客户端在场就停本切片。
+    static bool scan_yield_to_web() {
+        return in_prescan_task() && web_client_active();
+    }
     static void scan_wait_http() {
-        if (xPortGetCoreID() != 0) return;
+        if (!in_prescan_task()) return;
         // 只短暂让行找空隙，绝不等满：handler 撞上 scan 锁
         // 时阻塞在 handleClient 里，http_active 常真，旧写法
         // 每块等满 3s、扫描 2KB/3s 爬行、handler 又等扫描
@@ -560,7 +591,7 @@ namespace WebUI {
     // 运动中途中止扫描：阶段开始查一次不够，stage 跑到
     // 一半开始书写时须尽快释放 SD claim/scan 锁。
     static bool scan_should_abort() {
-        return xPortGetCoreID() == 0 &&
+        return in_prescan_task() &&
                (sys.state == State::Cycle || sys.state == State::Hold ||
                 sys.state == State::Jog || sys.state == State::Homing);
     }
@@ -614,13 +645,14 @@ namespace WebUI {
         return scan_buf_ptr != nullptr;
     }
     static uint8_t* scan_io_buf() { return scan_buf_ptr; }
-    static size_t io_buf_size_for_core() {
-        return xPortGetCoreID() == 0 ? scan_buf_size : sizeof(web_io_buf);
+    static size_t io_buf_size_for_task() {
+        return in_prescan_task() ? scan_buf_size : sizeof(web_io_buf);
     }
-    // 当前核该用的 IO 缓冲：core 0 扫描用独立缓冲，core 1
-    // handler 用 web_io_buf。
-    static uint8_t* io_buf_for_core() {
-        return xPortGetCoreID() == 0 ? scan_io_buf() : web_io_buf;
+    // 当前任务该用的 IO 缓冲：预扫描用独立 scan_buf，网页
+    // handler 用 web_io_buf。两者同在 core 0 且网页优先级
+    // 更高，handler 会抢占扫描中途，必须分开缓冲不能共用。
+    static uint8_t* io_buf_for_task() {
+        return in_prescan_task() ? scan_io_buf() : web_io_buf;
     }
 #    endif
     // TCP write 可能只写一部分（发送缓冲满）：必须循环补写，
@@ -904,7 +936,7 @@ namespace WebUI {
             scan_wait_http();
             vTaskDelay(1);
         }
-        if (scan_should_abort()) return true;
+        if (scan_should_abort() || scan_yield_to_web()) return true;
         return deadline != 0 && (int32_t)(millis() - deadline) >= 0;
     }
     // 扫一个库目录。调用方须已 claim SD。deadline=0 表示无
@@ -1794,11 +1826,10 @@ namespace WebUI {
     // 就被判半开主动断开重连——概率性断开的主因。长循环
     // 里周期性泵一下 WS（50ms 节流，loop 本身很轻）。
     void Web_Server::ws_pump() {
-        // WS 服务器只在 core 1（handle）跑；core 0 预扫描调
-        // 到这里直接返回，跨核碰 WS 内部状态会竞态。扫描挪
-        // 到 core 0 后 handle() 本身不再被扫描堵，WS 不需要
-        // 靠泵送维持。
-        if (xPortGetCoreID() != 1) {
+        // WS 服务器只在网页任务（core 0 handle）跑；预扫描
+        // 任务调到这里直接返回，同核抢占碰 WS 内部状态会
+        // 竞态。长 handler 期间靠这里泵送维持 WS。
+        if (in_prescan_task()) {
             return;
         }
         static uint32_t last = 0;
@@ -3844,7 +3875,7 @@ namespace WebUI {
             bool   truncated = false;
             File   entry     = dir.openNextFile();
             while (entry) {
-                if (scan_should_abort() ||
+                if (scan_should_abort() || scan_yield_to_web() ||
                     (int32_t)(millis() - treeDeadline) >= 0) {
                     truncated = true;
                     entry.close();
@@ -4550,8 +4581,8 @@ namespace WebUI {
                                   uint32_t& outCount) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
-        char*       buf    = (char*)io_buf_for_core();
-        size_t      bufSize = io_buf_size_for_core();
+        char*       buf    = (char*)io_buf_for_task();
+        size_t      bufSize = io_buf_size_for_task();
         if (!buf || bufSize <= 16) return 0;  // 无独立缓冲不回退互踩，下轮续
         uint32_t    fileSize = f.size();
         if (!glyph_job.active || glyph_job.path != path ||
@@ -4572,11 +4603,11 @@ namespace WebUI {
         memcpy(buf, glyph_job.carry, carry);
         int chunks = 0;
         while (glyph_job.offset < fileSize) {
-            if (scan_should_abort()) {
+            if (scan_should_abort() || scan_yield_to_web()) {
                 memcpy(glyph_job.carry, buf, carry);
                 glyph_job.carryLen = (uint8_t)carry;
                 outCount = glyph_job.count;
-                return 0;  // 运动开始，释放 claim 下轮续数
+                return 0;  // 运动/网页客户端在场，释放 claim 下轮续数
             }
             Web_Server::ws_pump();
             scan_wait_http();  // 网页处理中暂停计数分配/读卡
@@ -4887,7 +4918,7 @@ namespace WebUI {
         int    shard = 0;
         bool   found = false;
     };
-    static GlyphReq* extract_reqs_by_core[2] = { nullptr, nullptr };
+    static GlyphReq* extract_reqs_by_task[2] = { nullptr, nullptr };
     // core 0 只抽预览 6 字，32 条足够；core 1 网页抽字一批
     // 最多 128 字。两核都按 128 预分配白占约 4KB 堆，SD
     // 挂载重试时正是这几 KB 让 esp_vfs_fat_sdmmc_mount
@@ -4906,13 +4937,13 @@ namespace WebUI {
     // 每次 new GlyphReq[256] 约 11KB + 每字 3 个 String 分配
     // 释放，预览预抽与网页并发时堆碎片主源。core0/core1
     // 各一份不并发共用；条目 String 容量跨调用保留。
-    int core = xPortGetCoreID() == 0 ? 0 : 1;
-    if (!extract_reqs_by_core[core]) {
-        extract_reqs_by_core[core] =
-            new (std::nothrow) GlyphReq[extract_req_cap[core]];
+    int slot = in_prescan_task() ? 0 : 1;  // 0=预扫描预览 1=网页抽字
+    if (!extract_reqs_by_task[slot]) {
+        extract_reqs_by_task[slot] =
+            new (std::nothrow) GlyphReq[extract_req_cap[slot]];
     }
-    GlyphReq* reqs = extract_reqs_by_core[core];
-    int reqCap = extract_req_cap[core];
+    GlyphReq* reqs = extract_reqs_by_task[slot];
+    int reqCap = extract_req_cap[slot];
     if (!reqs) {
         glyphsJson = "{}";
         fallback   = true;
@@ -4994,7 +5025,7 @@ namespace WebUI {
         int    depth        = 0;
         bool   started      = false;
         while (pending > 0) {
-            if (scan_should_abort() ||
+            if (scan_should_abort() || scan_yield_to_web() ||
                 (int32_t)(millis() - extractDeadline) >= 0) {
                 readError = true;
                 fallback  = true;
@@ -5002,9 +5033,9 @@ namespace WebUI {
             }
             Web_Server::ws_pump();
             scan_wait_http();
-            if (xPortGetCoreID() == 0) vTaskDelay(1);
-            uint8_t* iobuf = io_buf_for_core();
-            size_t   iosz  = io_buf_size_for_core();
+            if (in_prescan_task()) vTaskDelay(1);  // 让网页任务先跑
+            uint8_t* iobuf = io_buf_for_task();
+            size_t   iosz  = io_buf_size_for_task();
             if (!iobuf || iosz < 64) { fallback = true; readError = true; break; }
             memcpy(iobuf, carryBuf, carryLen);
             int v = f.read(iobuf + carryLen, iosz - 1 - carryLen);
@@ -5089,8 +5120,8 @@ namespace WebUI {
     // reqs 平时常驻复用；堆碎片严重时释放整表（core1 128 条
     // value 容量可达数十 KB），下次抽字重新分配，优先保网页。
     if (heap_largest() < 12288) {
-        delete[] extract_reqs_by_core[core];
-        extract_reqs_by_core[core] = nullptr;
+        delete[] extract_reqs_by_task[slot];
+        extract_reqs_by_task[slot] = nullptr;
     }
 }
 
@@ -5138,8 +5169,8 @@ namespace WebUI {
         // 只预分配 core0 抽字表+扫描缓冲；scratch/快照/整树/
         // 预览/core1 抽字表全部用时再分配（nothrow 降级），
         // 开机堆留给 SD 挂载与网页首屏。
-        if (!extract_reqs_by_core[0]) {
-            extract_reqs_by_core[0] =
+        if (!extract_reqs_by_task[0]) {
+            extract_reqs_by_task[0] =
                 new (std::nothrow) GlyphReq[extract_req_cap[0]];
         }
         scan_io_buf_init();
@@ -6985,7 +7016,8 @@ namespace WebUI {
         }
         heap_prealloc();  // 堆整时预分配常驻缓冲
         if (xTaskCreatePinnedToCore(prescan_task, "prescan", 12288,
-                                    NULL, 1, NULL, 0) == pdPASS) {
+                                    NULL, 1, &prescan_task_handle,
+                                    0) == pdPASS) {
             started = true;
             grbl_send(CLIENT_ALL,
                       "[MSG:Prescan task on core 0]\r\n");
@@ -7109,7 +7141,7 @@ namespace WebUI {
                 prescan_pause_clear();
                 return;
             }
-            if (heap_largest() < 6144) {
+            if (heap_largest() < 16384 || web_client_active()) {
                 nextFontRescanMs = now + 2000;
                 prescan_pause_clear();
                 return;
@@ -7151,45 +7183,32 @@ namespace WebUI {
         if ((int32_t)(now - nextStageMs) < 0) {
             return;  // busy 退避中：stage 不动，下轮 tick 续
         }
-        // 与网页错峰：用户刚打开/操作网页 2 秒内不跑字体/
-        // 整树阶段（stage0 快照小且先行），避免双核同时分配
-        // 打碎堆。网页轮询 fonts/list 时 handler 自己续数，
-        // 进度不丢；空闲后预扫描自动续跑。
-        // 让行封顶 10s：网页轮询间隔 <3s 时旧写法阶段永远
-        // 不跑、roundActive 常真连热插拔探测也停了，快照
-        // 永不更新。封顶后照常跑一阶段，handler 撞锁有
-        // 限时回旧快照兜底。
-        static int httpDeferCount = 0;
-        if (last_http_ms &&
-            (uint32_t)(now - last_http_ms) < 3000 &&
-            httpDeferCount < 20) {
-            httpDeferCount++;
+        // 与网页隔离（无封顶）：WS 已连接或 5 秒内有 HTTP
+        // 请求就不跑扫描阶段。旧写法让行封顶 10s 后照常跑，
+        // 实测 stage1 计数中途网页连上、WS 握手完成瞬间
+        // core1 abort（heap 54KB/largest 15KB）。字数靠
+        // handler 轮询 fonts/list 自己续数，进度不丢；整树/
+        // Flash 快照等客户端离开后补扫，期间 handler 现扫
+        // 或回旧快照。热插拔探测在 tick 前部不受此影响。
+        if (web_client_active()) {
+            prescan_pause_clear();
             nextStageMs = now + 500;
             return;
         }
-        httpDeferCount = 0;
         SDState state = get_sd_state(false);
         if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
             prescan_pause_clear();
             return;
         }
-        // 堆紧让行：largest <6KB 时阶段无限推迟（旧写法最多
-        // 等 5 次就硬跑，largest 3KB 时扫描分配与网页抢碎片
-        // 堆、接口全堵）；6-12KB 推迟最多 5 次后短切片跑。
-        // 快照旧数据照常服务网页，堆恢复后自动续扫。
-        static int lowHeapWaits = 0;
-        size_t largest = heap_largest();
-        if (largest < 6144) {
+        // 堆紧让行：largest <16KB 时阶段无限推迟。实测
+        // largest 15KB 时网页连接仍 abort，旧 6/12KB 阈值
+        // 太低。快照旧数据照常服务网页，堆恢复后自动续扫；
+        // 无客户端时 largest 通常 30KB+，不影响上电预扫描。
+        if (heap_largest() < 16384) {
             prescan_pause_clear();
             nextStageMs = now + 2000;
             return;
         }
-        if (largest < 12288 && lowHeapWaits < 5) {
-            lowHeapWaits++;
-            nextStageMs = now + 2000;
-            return;
-        }
-        lowHeapWaits = 0;
         String&   json = build_scratch;
         SnapBuild build;
         bool      notDir = false;
@@ -7344,10 +7363,14 @@ namespace WebUI {
     void Web_Server::handle_Websocket_Event(uint8_t num, uint8_t type, uint8_t* payload, size_t length) {
         switch (type) {
             case WStype_DISCONNECTED:
+                if (ws_connected_count > 0) ws_connected_count--;
+                last_http_ms = millis();  // 断开后 5 秒内扫描仍让行
                 grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
                                "WS client %u disconnected", num);
                 break;
             case WStype_CONNECTED: {
+                ws_connected_count++;
+                last_http_ms = millis();
                 IPAddress ip = _socket_server->remoteIP(num);
                 //USE_SERIAL.printf("[%u] Connected from %d.%d.%d.%d url: %s\n", num, ip[0], ip[1], ip[2], ip[3], payload);
                 grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info,
