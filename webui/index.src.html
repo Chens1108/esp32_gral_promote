@@ -8625,6 +8625,124 @@
           okBtn.focus();
         });
       }
+
+      // ---- 预扫描进度角标 + 互斥操作等待 ----
+      // 固件 core 0 后台扫描，网页角落显示进度；做与扫描互
+      // 斥的操作（开始书写/传删字体库）时弹窗等扫描结束再
+      // 自动继续，可取消。
+      const prescanBadge = document.createElement("div");
+      prescanBadge.style.cssText = "position:fixed;right:12px;bottom:96px;"
+        + "z-index:9998;background:var(--panel);color:var(--ink);"
+        + "border:1px solid var(--line,#8884);border-radius:999px;"
+        + "padding:6px 12px;font-size:13px;box-shadow:var(--shadow);"
+        + "display:none;pointer-events:none";
+      document.body.appendChild(prescanBadge);
+      let prescanState = null;
+      async function fetchPrescan() {
+        const res = await fetchWithTimeout("/prescan/status", 4000,
+          { prio: 0 });
+        if (!res.ok) throw new Error("prescan " + res.status);
+        prescanState = await res.json();
+        return prescanState;
+      }
+      function renderPrescanBadge() {
+        const st = prescanState;
+        if (st && st.scanning) {
+          prescanBadge.textContent = "扫描中 " + (st.label || "")
+            + " " + Math.max(0, Math.min(100, st.pct | 0)) + "%";
+          prescanBadge.style.display = "block";
+        } else {
+          prescanBadge.style.display = "none";
+        }
+      }
+      (function pollPrescan() {
+        const tick = async () => {
+          let delay = 3000;
+          try {
+            if (!document.hidden) {
+              const st = await fetchPrescan();
+              renderPrescanBadge();
+              delay = st.scanning ? 1000 : 3000;
+            }
+          } catch (e) {
+            prescanBadge.style.display = "none";
+            delay = 8000;  // 未连固件/Space 预览，低频重试
+          }
+          setTimeout(tick, delay);
+        };
+        setTimeout(tick, 1500);
+      })();
+      // 扫描中弹窗等待，结束自动放行；取消返回 false
+      async function waitPrescan(actionLabel) {
+        let st;
+        try { st = await fetchPrescan(); } catch (e) { return true; }
+        renderPrescanBadge();
+        if (!st.scanning) return true;
+        return new Promise((resolve) => {
+          const overlay = document.createElement("div");
+          overlay.style.cssText = "position:fixed;inset:0;z-index:9999;"
+            + "background:rgba(0,0,0,.45);display:flex;align-items:center;"
+            + "justify-content:center;padding:20px";
+          const box = document.createElement("div");
+          box.setAttribute("role", "alertdialog");
+          box.setAttribute("aria-modal", "true");
+          box.style.cssText = "background:var(--panel);color:var(--ink);"
+            + "border-radius:14px;padding:20px;max-width:360px;width:100%;"
+            + "box-shadow:var(--shadow);font-size:15px;line-height:1.55";
+          const text = document.createElement("div");
+          const track = document.createElement("div");
+          track.style.cssText = "height:8px;border-radius:99px;"
+            + "background:#8883;margin-top:14px;overflow:hidden";
+          const fill = document.createElement("div");
+          fill.style.cssText = "height:100%;width:0%;border-radius:99px;"
+            + "background:var(--accent,#0a84ff);transition:width .3s";
+          track.appendChild(fill);
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn";
+          cancelBtn.style.cssText = "width:100%;margin-top:18px";
+          cancelBtn.textContent = "取消";
+          let doneFlag = false;
+          const done = (v) => {
+            if (doneFlag) return;
+            doneFlag = true;
+            overlay.remove();
+            resolve(v);
+          };
+          cancelBtn.addEventListener("click", () => done(false));
+          box.appendChild(text);
+          box.appendChild(track);
+          box.appendChild(cancelBtn);
+          overlay.appendChild(box);
+          document.body.appendChild(overlay);
+          const t0 = Date.now();
+          const upd = (s2) => {
+            const pct = Math.max(0, Math.min(100, s2.pct | 0));
+            text.textContent = "正在扫描" + (s2.label || "")
+              + " " + pct + "%，扫描结束自动"
+              + (actionLabel || "继续") + "。";
+            fill.style.width = pct + "%";
+          };
+          upd(st);
+          (async () => {
+            while (!doneFlag) {
+              await new Promise((r) => setTimeout(r, 600));
+              if (doneFlag) return;
+              if (Date.now() - t0 > 600000) {
+                log("warn", "扫描等待超时，已取消操作");
+                done(false);
+                return;
+              }
+              try {
+                const s2 = await fetchPrescan();
+                renderPrescanBadge();
+                if (!s2.scanning) { done(true); return; }
+                upd(s2);
+              } catch (e) { /* 固件暂时无响应，继续等 */ }
+            }
+          })();
+        });
+      }
       // SD 状态三态+未知：只有明确 mounted 且不 busy 才算可脱机。
       // 旧逻辑只认 checkFontLibrary 的 mounted===false 才弹窗，
       // 检测请求失败/超时/无 mounted 字段时 sdMounted 停在 null，
@@ -8659,6 +8777,7 @@
       async function startJobWithGcode(gcode, btn, filename) {
         filename = filename || "writing.gcode";
         if (!gcode || btn.disabled || jobStarting) return;
+        if (!await waitPrescan("开始书写")) return;
         jobStarting = true;
         try {
           return await startJobInner(gcode, btn, filename);
@@ -9671,6 +9790,7 @@
             }
             if (!await confirmInPage("删除字体库 " + lib.name + "（" + lib.path
                 + "）？整库删除，无法恢复。", "删除")) return;
+            if (!await waitPrescan("删除字体库")) return;
             del.disabled = true;
             const d = await Backend.deleteFontLib(lib.lib || lib.name);
             if (d.ok) {
@@ -9759,6 +9879,7 @@
         return picked;
       }
       async function uploadFontLib(fileList) {
+        if (!await waitPrescan("上传字体库")) return;
         if (fontLibSdMounted === false) {
           log("err", "未插 SD 卡，插卡刷新后再传字体库");
           $("fontLibHint").textContent = "未插 SD 卡，字体库不能上传。";
