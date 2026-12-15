@@ -1109,7 +1109,8 @@ namespace WebUI {
     // 用字数缓存，定义在其后），handler 与后台预扫描共用同一份
     // 扫描逻辑，不复制。force 绕过字体发现缓存（换卡重检）。
     static SnapBuild build_fontdata_json(String& out, bool force, bool waitClaim);
-    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim);
+    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim,
+                                      uint32_t countBudgetMs = 2500);
     static SnapBuild build_flash_json(String& out);
     // 递归扫整棵 SD 目录树并刷新全部目录快照，out 回 wantPath
     // 那份；wantPath 不存在/非目录时 notDir=true，handler 回
@@ -3591,6 +3592,99 @@ namespace WebUI {
         bool     active   = false;
     };
     static GlyphCountJob glyph_job;
+    // 部分进度持久化：大分片（1MB+）在慢卡上要数很多轮，进度
+    // 只放 RAM 时重启/重烧固件就从头数，永远数不完、字数缓存
+    // 也永远不命中（只有整片数完才 put）。每轮续数后把
+    // card/path/size/offset/count/carry 落 SPIFFS，重启后从
+    // offset 续。文件小、只在统计未完成期间写，数完即删。
+    static void glyph_job_persist() {
+        if (!glyph_job.active) {
+            SPIFFS.remove("/glyphjob.txt");
+            return;
+        }
+        File f = SPIFFS.open("/glyphjob.tmp", FILE_WRITE);
+        if (!f) {
+            return;  // SPIFFS 满：降级为仅 RAM 进度
+        }
+        char carryHex[17] = {};
+        for (int i = 0; i < glyph_job.carryLen && i < 8; i++) {
+            snprintf(carryHex + i * 2, 3, "%02x",
+                     (uint8_t)glyph_job.carry[i]);
+        }
+        bool ok = f.printf("%lu %lu %lu %lu %s %s\n",
+                           (unsigned long)glyph_job.card,
+                           (unsigned long)glyph_job.size,
+                           (unsigned long)glyph_job.offset,
+                           (unsigned long)glyph_job.count,
+                           carryHex[0] ? carryHex : "-",
+                           glyph_job.path.c_str()) > 0;
+        f.close();
+        if (!ok) {
+            SPIFFS.remove("/glyphjob.tmp");
+            return;
+        }
+        SPIFFS.remove("/glyphjob.txt");
+        SPIFFS.rename("/glyphjob.tmp", "/glyphjob.txt");
+    }
+    static void glyph_job_clear_persist() {
+        SPIFFS.remove("/glyphjob.txt");
+        SPIFFS.remove("/glyphjob.tmp");
+    }
+    // 读回上次未数完的进度（不校验是否还对应当前库表，由
+    // build_fonts_json 的 jobAlive 核对把关，失效就清）。
+    static void glyph_job_load_persist() {
+        if (glyph_job.active) {
+            return;
+        }
+        File f = SPIFFS.open("/glyphjob.txt", FILE_READ);
+        if (!f) {
+            return;
+        }
+        String line = f.readStringUntil('\n');
+        f.close();
+        line.trim();
+        // "card size offset count carryHex path"（path 可含空格）
+        int sp[5];
+        sp[0] = line.indexOf(' ');
+        for (int i = 1; i < 5; i++) {
+            sp[i] = sp[i - 1] < 0 ? -1 : line.indexOf(' ', sp[i - 1] + 1);
+        }
+        if (sp[4] < 0 || sp[4] + 1 >= (int)line.length()) {
+            glyph_job_clear_persist();
+            return;
+        }
+        GlyphCountJob job;
+        job.card   = (uint32_t)line.substring(0, sp[0]).toInt();
+        job.size   = (uint32_t)line.substring(sp[0] + 1, sp[1]).toInt();
+        job.offset = (uint32_t)line.substring(sp[1] + 1, sp[2]).toInt();
+        job.count  = (uint32_t)line.substring(sp[2] + 1, sp[3]).toInt();
+        String hex = line.substring(sp[3] + 1, sp[4]);
+        job.path   = line.substring(sp[4] + 1);
+        if (!job.card || !job.size || job.offset > job.size ||
+            job.path[0] != '/' || hex.length() % 2 != 0 ||
+            hex.length() > 16) {
+            glyph_job_clear_persist();
+            return;
+        }
+        if (hex != "-") {
+            for (size_t i = 0; i + 1 < hex.length(); i += 2) {
+                auto hv = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    return -1;
+                };
+                int hi = hv(hex[i]), lo = hv(hex[i + 1]);
+                if (hi < 0 || lo < 0) {
+                    glyph_job_clear_persist();
+                    return;
+                }
+                job.carry[job.carryLen++] = (char)(hi * 16 + lo);
+            }
+        }
+        job.active = true;
+        glyph_job  = job;
+    }
     // 返回 1=数完（outCount 有效） 0=未数完下轮续 -1=读错放弃
     static int count_glyphs_slice(File& f, bool latin, const String& path,
                                   uint32_t deadlineMs, uint32_t& outCount) {
@@ -3795,6 +3889,7 @@ namespace WebUI {
         glyph_cache_ensure_loaded();
         if (glyph_job.active && glyph_job.path.startsWith(pathPrefix)) {
             glyph_job.active = false;  // 正在数的文件被换掉，进度作废
+            glyph_job_clear_persist();
         }
         bool hit = false;
         for (auto& e : glyph_cache) {
@@ -3840,7 +3935,8 @@ namespace WebUI {
         web_send_reliable(_webserver, 200, "application/json", json);
     }
 
-    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim) {
+    static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim,
+                                      uint32_t countBudgetMs) {
         // Flash 内置字体与 SD 无关，忙/未挂载也照常返回
         String   flashName;
         uint32_t flashSize = 0;
@@ -3878,6 +3974,7 @@ namespace WebUI {
             // 全部命中，本接口不再扫几 MB 数据。
             FontLibInfo* libs     = font_libs_buf;
             int          libCount = discover_font_libs_cached(force);
+            glyph_job_load_persist();  // 重启后先续上次未数完的大分片
             // job 路径失效自愈：正在数的文件被删/改名、库不再
             // 被发现、换卡、大小变了或已有缓存时，旧 job 永远
             // 轮不到被续数，下面的循环又因"正数着别的文件"把
@@ -3905,15 +4002,76 @@ namespace WebUI {
                 }
                 if (!jobAlive) {
                     glyph_job = GlyphCountJob();
+                    glyph_job_clear_persist();
                 }
             }
-            // 字数统计时间预算：每请求最多扫约 2.5s，未数完
-            // 回 glyphsPending 让网页续问。700ms 时每轮往返
-            // （发现扫描+seek+轮询等待）占比太高，6MB 分片
-            // 要上百轮；2.5s 仍远低于网页 30s 超时，期间
-            // WS 状态查询排队但不丢。
-            uint32_t countDeadline = millis() + 2500;
-            bool     anyPending    = false;
+            // 字数统计时间预算：handler 每请求约 2.5s（远低于
+            // 网页 30s 超时）；后台预扫描无客户端时给 10s，
+            // 上电后尽快数完进缓存，打开网页直接显示最终字数。
+            // 计数与拼 JSON 分开：预算内先数（正在数的分片续
+            // 数；没在数的挑最小的未缓存分片先数，小库/小片
+            // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
+            // 后面显示 0），数完一片预算还有余就接着数下一片。
+            uint32_t countDeadline = millis() + countBudgetMs;
+            while ((int32_t)(millis() - countDeadline) < 0) {
+                String   target;
+                uint32_t targetSize = 0;
+                bool     targetLatin = false;
+                if (glyph_job.active) {
+                    target      = glyph_job.path;
+                    targetSize  = glyph_job.size;
+                    targetLatin = target.endsWith("latin.json");
+                } else {
+                    for (int i = 0; i < libCount; i++) {
+                        for (int idx = 0; idx < 9; idx++) {
+                            const FontLibScan& scan = libs[i].scan;
+                            if (!scan.present[idx] ||
+                                scan.rel[idx].endsWith(".gz")) {
+                                continue;
+                            }
+                            String   full = libs[i].path + "/" + scan.rel[idx];
+                            uint32_t cached = 0;
+                            if (glyph_cache_get(full, scan.size[idx], cached)) {
+                                continue;
+                            }
+                            if (!target.length() ||
+                                scan.size[idx] < targetSize) {
+                                target      = full;
+                                targetSize  = scan.size[idx];
+                                targetLatin = idx == 0;
+                            }
+                        }
+                    }
+                }
+                if (!target.length()) {
+                    break;  // 全部数完
+                }
+                File     f = SD.open(target, FILE_READ);
+                uint32_t n = 0;
+                int      r = (f && !f.isDirectory())
+                                 ? count_glyphs_slice(f, targetLatin, target,
+                                                      countDeadline, n)
+                                 : -1;
+                if (f) {
+                    f.close();
+                }
+                if (r == 1) {
+                    glyph_cache_put(target, targetSize, n);
+                    glyph_job_clear_persist();
+                    continue;  // 预算还有余，接着数下一片
+                }
+                if (r == -1) {
+                    // 打开/seek/读错：重置 job+持久进度，下轮重数
+                    // 本片，不永久堵住其他分片（slice 内读错已
+                    // 自清 active，必须连持久文件一起清，否则下
+                    // 一轮 load_persist 又把坏进度续回来死循环）
+                    glyph_job = GlyphCountJob();
+                    glyph_job_clear_persist();
+                }
+                break;  // 未数完（r==0）或读错：本轮到此
+            }
+            glyph_job_persist();  // 未数完的进度落盘，重启续数
+            bool anyPending = false;
             for (int i = 0; i < libCount; i++) {
                 String   missing;
                 String   filesJson;
@@ -3945,39 +4103,14 @@ namespace WebUI {
                     uint32_t cached = 0;
                     if (glyph_cache_get(full, scan.size[idx], cached)) {
                         glyphs += cached;
-                    } else if ((int32_t)(millis() - countDeadline) >= 0 ||
-                               (glyph_job.active && glyph_job.path != full)) {
-                        // 预算用完，或正数着别的文件：本轮不数，
-                        // 标 pending 让网页下一轮再问
+                    } else {
+                        // 未数完：正在数的那片把已数部分计入显示
+                        // 进度（不缓存），其余标 pending 等续数
+                        if (glyph_job.active && glyph_job.path == full) {
+                            glyphs += glyph_job.count;
+                        }
                         libPending = true;
                         anyPending = true;
-                    } else {
-                        File     f = SD.open(full, FILE_READ);
-                        uint32_t n = 0;
-                        int      r = (f && !f.isDirectory())
-                                         ? count_glyphs_slice(f, idx == 0, full,
-                                                              countDeadline, n)
-                                         : -1;
-                        if (r == 1) {
-                            glyph_cache_put(full, scan.size[idx], n);
-                            glyphs += n;
-                        } else if (r == 0) {
-                            glyphs += n;  // 已数部分计入显示进度，不缓存
-                            libPending = true;
-                            anyPending = true;
-                        }
-                        // 读错不缓存半截计数，下次列表重扫该片。
-                        // 打开失败时 count_glyphs_slice 没被调用、
-                        // job 还 active 占着这个路径，必须重置，
-                        // 否则它永久堵住其他分片的计数（seek/读
-                        // 错在 count_glyphs_slice 内已自清）。
-                        if (r == -1 && glyph_job.active &&
-                            glyph_job.path == full) {
-                            glyph_job = GlyphCountJob();
-                        }
-                        if (f) {
-                            f.close();
-                        }
                     }
                 }
                 if (i) {
@@ -5186,14 +5319,17 @@ namespace WebUI {
     // 之后每 60s 一轮，四阶段 fontdata -> fonts -> SD 根目录
     // -> Flash（字体优先，数完字数进快照，打开网页就能选字体
     // 运行）。一次 tick 只跑一个阶段，阶段间回 handle() 正常
-    // 循环服务 WS/HTTP；有 HTTP 客户端连着、或 SD 正在书写/
-    // 上传（BusyPrinting/BusyUploading）时暂停，剩余阶段下轮
-    // tick 续，不抢卡不堵请求。阶段撞上挂载/解析（busy）不推
-    // 进、500ms 后重试本阶段——开机首扫常撞后台挂载，跳过整
-    // 轮要等 60s 才有快照。fonts 字数未数完（glyphsPending）
-    // 时不等 60s，只重跑 fonts 阶段续数（每轮 2.5s 预算 +
-    // ws_pump，见 count_glyphs_slice）直到数完为止，只扫一轮
-    // 就停的话首次开机字数永远 pending、打开网页还要等轮询。
+    // 循环服务 WS/HTTP，所以有 HTTP 客户端连着也不暂停——旧
+    // 写法一连上网页就停扫，字数只剩网页轮询每轮 2.5s 慢慢
+    // 数，永远显示统计中；现在阶段粒度即新请求最长等待
+    // （fonts 无客户端 10s 预算、有客户端降到 2.5s，阶段间
+    // handleClient 先服务排队请求）。仅 SD 正在书写/上传
+    // （BusyPrinting/BusyUploading）时暂停，不抢卡。阶段撞上
+    // 挂载/解析（busy）不推进、500ms 后重试本阶段——开机首
+    // 扫常撞后台挂载，跳过整轮要等 60s 才有快照。fonts 字
+    // 数未数完（glyphsPending）时本轮立即结束、只重跑 fonts
+    // 阶段续数（不等 SD 整树/Flash 阶段、不等 60s）直到数完
+    // 为止，整树/Flash 快照在数完后的下一整轮补。
     // 注：待接入的 HTTP 连接在 handleClient 接受前不可见，阶
     // 段粒度（发现上限 4s/字数 2.5s）即新请求的最长等待，与
     // 现扫 handler 同量级；阶段一结束 handle() 先服务它。
@@ -5214,9 +5350,6 @@ namespace WebUI {
             if ((int32_t)(now - nextRoundMs) < 0) {
                 return;
             }
-            if (_webserver->client().connected()) {
-                return;  // 有客户端在用，下个 tick 再试，不推迟整轮
-            }
             SDState state = get_sd_state(false);
             if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
                 return;
@@ -5227,9 +5360,8 @@ namespace WebUI {
             roundFontsPending = false;
             roundMounted      = true;
         }
-        if ((int32_t)(now - nextStageMs) < 0 ||
-            _webserver->client().connected()) {
-            return;  // 暂停：stage 不动，下轮 tick 续
+        if ((int32_t)(now - nextStageMs) < 0) {
+            return;  // busy 退避中：stage 不动，下轮 tick 续
         }
         SDState state = get_sd_state(false);
         if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
@@ -5246,7 +5378,11 @@ namespace WebUI {
                 }
                 break;
             case 1:
-                build = build_fonts_json(json, false, false);
+                // 无客户端给 10s 预算上电尽快数完；有客户端
+                // 降到 2.5s，排队请求最长等这一阶段
+                build = build_fonts_json(
+                    json, false, false,
+                    _webserver->client().connected() ? 2500 : 10000);
                 if (!build.busy) {
                     snap_store(snap_fonts, json, build);
                     roundFontsPending = build.glyphsPending;
@@ -5268,7 +5404,9 @@ namespace WebUI {
         if (stage < 3) {  // Flash 阶段 mounted 恒 true，不算 SD 挂载状态
             roundMounted = roundMounted && build.mounted;
         }
-        stage = fontsOnly ? 4 : stage + 1;
+        // 字数未数完优先续数：跳过整树/Flash 阶段本轮结束，
+        // 下一轮 fontsOnly 只跑 fonts（见轮末 nextRoundMs）
+        stage = (fontsOnly || roundFontsPending) ? 4 : stage + 1;
         if (stage < 4) {
             return;
         }
@@ -5282,7 +5420,7 @@ namespace WebUI {
                        roundMounted ? 1 : 0, roundFontsPending ? 1 : 0);
         }
         fontsOnly   = roundFontsPending;
-        nextRoundMs = millis() + (roundFontsPending ? 200 : 60000);
+        nextRoundMs = millis() + (roundFontsPending ? 100 : 60000);
     }
 #    endif
 

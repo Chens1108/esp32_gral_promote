@@ -9411,9 +9411,11 @@
           box.appendChild(d);
         }
         for (const lib of libs) {
-          const glyphs = lib.glyphs != null
-            ? lib.glyphs + " 字" + (data.glyphsPending ? "（统计中）" : "")
-            : "字数统计中";
+          // 按库标统计中：别的库没数完不连累已数完的库；
+          // 还没开始数的库显示「统计中」不显示误导的 0 字
+          const glyphs = lib.glyphsPending
+            ? (lib.glyphs > 0 ? lib.glyphs + " 字（统计中）" : "统计中")
+            : (lib.glyphs != null ? lib.glyphs + " 字" : "字数统计中");
           row("SD · " + lib.name,
             glyphs + " · " + formatFileSize(lib.bytes || 0)
               + " · " + (lib.complete ? "完整" : "缺失"),
@@ -9576,7 +9578,11 @@
           name.textContent = lib.name + "（" + lib.path + "）";
           const size = document.createElement("span");
           size.className = "sd-file-size";
-          size.textContent = (lib.glyphs != null ? lib.glyphs + " 字 · " : "")
+          size.textContent = (lib.glyphsPending && !(lib.glyphs > 0)
+              ? "统计中 · "
+              : lib.glyphs != null
+                ? lib.glyphs + " 字" + (lib.glyphsPending ? "（统计中）" : "") + " · "
+                : "")
             + formatFileSize(lib.bytes || 0) + " · "
             + (lib.complete ? "完整" : "不全，缺 " + (lib.missing || []).join("、"));
           meta.append(name, size);
