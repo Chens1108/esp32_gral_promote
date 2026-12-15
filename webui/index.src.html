@@ -8989,7 +8989,8 @@
       let fontLibsToken = 0;
       let fontLibsLoading = false, fontLibsQueued = false;
       let fontLibsQueuedForce = false;
-      let fontLibsPolls = 0;  // 字数统计续数轮询次数（防无限轮询）
+      let fontLibsPolls = 0;  // 字数无进展轮询次数（防无限轮询）
+      let fontLibsLastGlyphs = -1;
       // 首次刷新成功且字数统计完成的结果缓存下来：切页签
       // 不再自动重拉/重扫，只有手动刷新、上传或删库后才
       // 强制重新拉；统计未完成（glyphsPending）不进缓存，
@@ -9070,14 +9071,19 @@
         renderFontFilesBox(data);
         hint.textContent = "SD 上 " + libs.length + " 个字体库。"
           + (data.glyphsPending ? "字数统计中…" : "");
-        if (data.glyphsPending && fontLibsPolls < 90) {
-          // 固件每请求只数一小片（不堵服务器），隔一会儿再问
-          fontLibsPolls++;
+        // 字数有进展就续命轮询：旧写法固定上限 90 次，慢卡
+        // 上 6MB 分片没数完就停轮询，字数永远停在半截。
+        const glyphTotal = libs.reduce((a, l) => a + (l.glyphs || 0), 0);
+        if (data.glyphsPending
+            && (glyphTotal !== fontLibsLastGlyphs || fontLibsPolls < 120)) {
+          fontLibsPolls = glyphTotal !== fontLibsLastGlyphs ? 0 : fontLibsPolls + 1;
+          fontLibsLastGlyphs = glyphTotal;
           setTimeout(() => {
             if (token === fontLibsToken) refreshFontLibs(true);
-          }, 1000);
+          }, 300);
         } else {
           fontLibsPolls = 0;
+          fontLibsLastGlyphs = -1;
         }
         listEl.innerHTML = libs.length ? "" : '<div class="sd-empty">还没有字体库，上传一个。</div>';
         const frag = document.createDocumentFragment();

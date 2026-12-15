@@ -462,12 +462,13 @@ static bool sd_verify_mounted(bool file_required) {
         // 单个文件/FAT 局部损坏就会让整张卡永远"断开"。
         return true;
     }
-    // 同一文件读两遍比对：单遍读成功不代表数据没错位。
-    // 4KB 两遍比对（8 个扇区）：512B 只验一个扇区，信号问题
+    // 同一文件读两遍比对哈希：单遍读成功不代表数据没错位。
+    // 读前 16KB（32 个扇区）：512B 只验一个扇区，信号问题
     // 常在多扇区连续传输才暴露，字体分片就是这种读法。
-    static uint8_t bufA[4096];
-    static uint8_t bufB[4096];
-    size_t         want = firstSize > sizeof(bufA) ? sizeof(bufA) : firstSize;
+    // 单缓冲算哈希省 4KB BSS（网页 IO 缓冲扩容后 BSS 紧张）。
+    static uint8_t buf[4096];
+    size_t         want = firstSize > 16384 ? 16384 : firstSize;
+    uint32_t       prevFileHash = 0;
     for (int pass = 0; pass < 2; pass++) {
         File f = SD.open(firstFile, FILE_READ);
         if (!f || f.isDirectory()) {
@@ -476,13 +477,28 @@ static bool sd_verify_mounted(bool file_required) {
             }
             return false;
         }
-        int v = f.read(pass == 0 ? bufA : bufB, want);
+        uint32_t hash = 2166136261u;
+        size_t   done = 0;
+        while (done < want) {
+            size_t chunk = want - done > sizeof(buf) ? sizeof(buf) : want - done;
+            int    v     = f.read(buf, chunk);
+            if (v != (int)chunk) {
+                f.close();
+                return false;
+            }
+            for (size_t i = 0; i < chunk; i++) {
+                hash = (hash ^ buf[i]) * 16777619u;
+            }
+            done += chunk;
+        }
         f.close();
-        if (v != (int)want) {
+        if (pass == 0) {
+            prevFileHash = hash;
+        } else if (hash != prevFileHash) {
             return false;
         }
     }
-    return memcmp(bufA, bufB, want) == 0;
+    return true;
 }
 
 bool SdMmcFS::begin() {
@@ -735,9 +751,9 @@ static SDState sd_mount_ladder() {
     const uint32_t maxKhz = GRBL_SPI_FREQ / 1000;
     uint32_t       start  = maxKhz;
     if (sd_suspect_freq_khz) {
-        const uint32_t steps[4] = { 4000, 2000, 1000, 400 };
+        const uint32_t steps[5] = { 10000, 4000, 2000, 1000, 400 };
         start                   = 400;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             if (steps[i] < sd_suspect_freq_khz) {
                 start = steps[i];
                 break;
@@ -749,10 +765,10 @@ static SDState sd_mount_ladder() {
     } else if (sd_last_good_freq_khz) {
         start = sd_last_good_freq_khz;
     }
-    uint32_t cand[5] = { start, start, 2000, 1000, 400 };
-    uint32_t plan[5];
+    uint32_t cand[6] = { start, start, 4000, 2000, 1000, 400 };
+    uint32_t plan[6];
     int      planCount = 0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (cand[i] > start) {
             continue;  // 只降不升，见上
         }
@@ -765,7 +781,7 @@ static SDState sd_mount_ladder() {
             plan[planCount++] = cand[i];
         }
     }
-    const uint32_t backoffMs[5] = { 0, 100, 200, 300, 500 };
+    const uint32_t backoffMs[6] = { 0, 100, 200, 300, 500, 500 };
     for (int attempt = 0; attempt < planCount; attempt++) {
         if (backoffMs[attempt]) {
             delay(backoffMs[attempt]);

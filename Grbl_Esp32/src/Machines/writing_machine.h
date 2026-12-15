@@ -75,11 +75,12 @@ the Free Software Foundation, either version 3 of the License, or
 #define GRBL_SPI_MISO GPIO_NUM_15
 #define GRBL_SPI_MOSI GPIO_NUM_21
 #define GRBL_SPI_SS GPIO_NUM_22
-// SD SPI 最高频率。旧值 1MHz（照抄 FluidNC 配置）让字体库
-// 扫描/分片下载慢 4 倍；Grbl 默认就是 4MHz。挂载走频率阶梯
-// 4MHz->1MHz->400kHz 并做读校验，信号不行会自动降下来，
-// 不会因为提速挂不上。四个 SPI 脚要改必须连这个一起定义。
-#define GRBL_SPI_FREQ 4000000
+// SD SPI 最高频率。挂载走频率阶梯 10->4->2->1MHz->400kHz
+// 并做读校验，信号不行会自动降下来，不会因为提速挂不上；
+// 校验通过的频率才会被记住复用。SD 卡 SPI 模式规范支持到
+// 25MHz，10MHz 对板上短走线是保守值，字体分片/上传下载
+// 直接受益。四个 SPI 脚要改必须连这个一起定义。
+#define GRBL_SPI_FREQ 10000000
 
 #define SPINDLE_TYPE SpindleType::NONE
 

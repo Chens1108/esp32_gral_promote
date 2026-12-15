@@ -413,16 +413,21 @@ namespace WebUI {
     static bool spiffs_upload_seen     = false;
     static bool spiffs_upload_rejected = false;
 
-    // 网页任务专用 8KB IO 缓冲（发送/查看/数字数/上传聚合共用，
-    // 都只在网页任务串行执行，不会并发重入）。旧代码各处自备
-    // 1~8KB static 或栈缓冲，BSS 合计多占十几 KB。
-    static uint8_t web_io_buf[8192];
+    // 网页任务专用 16KB IO 缓冲（发送/查看/数字数/上传聚合共用，
+    // 都只在网页任务串行执行，不会并发重入）。16KB 让 SD 读/
+    // 写走多扇区连续传输、TCP 一次喂满发送窗口，VFS 调用次数
+    // 降到 8KB 时的 1/2。（32KB 实测 BSS 溢出 7.6KB，16KB 是上限附近的安全值。）
+    static uint8_t web_io_buf[16384];
     // TCP write 可能只写一部分（发送缓冲满）：必须循环补写，
     // 旧代码把部分写当错误断开连接，大分片必 Failed to fetch。
     // 连续 10 秒毫无进展才判死（客户端真断开/卡死）。
     static bool web_write_all(WebServer* srv, const uint8_t* data, size_t len) {
+        // 关 Nagle：小响应/分片尾块不等 40ms 合并定时器，
+        // 局域网直连延迟优先。setNoDelay 重复调用无副作用。
+        srv->client().setNoDelay(true);
         size_t   sent     = 0;
         uint32_t lastProg = millis();
+        int      spins    = 0;
         while (sent < len) {
             if (!srv->client().connected()) {
                 return false;
@@ -431,19 +436,27 @@ namespace WebUI {
             if (n > 0) {
                 sent += n;
                 lastProg = millis();
+                spins    = 0;
             } else {
                 if ((uint32_t)(millis() - lastProg) > 10000) {
                     return false;
                 }
-                vTaskDelay(1);
+                // 发送窗口满：先让出 CPU 等 ACK，连续多次没
+                // 进展才睡 1 tick，避免每块都吃满 1ms 延迟。
+                if (++spins > 8) {
+                    vTaskDelay(1);
+                    spins = 0;
+                } else {
+                    taskYIELD();
+                }
             }
         }
         return true;
     }
 
     // 上传聚合写：multipart 每块只有 1436 字节，逐块 f.write
-    // 要穿过 VFS/stdio/FatFs 三层且扇区不对齐。聚合到 8KB
-    // （16 扇区）再落盘，写调用次数降到约 1/6，SD 上传明显
+    // 要穿过 VFS/stdio/FatFs 三层且扇区不对齐。聚合到 16KB
+    // （32 扇区）再落盘，写调用次数降到约 1/11，SD 上传明显
     // 变快、老卡写放大也小。END/ABORTED 时必须 flush/reset。
     struct UploadBufWriter {
         size_t len = 0;
@@ -950,7 +963,7 @@ namespace WebUI {
         }
         _webserver->sendHeader("Cache-Control", noEtag ? "no-store" : "no-cache");
         _webserver->send(200, getContentType(path), "");
-        // 8KB 块（共用 web_io_buf）。按剩余大小读以区分 EOF
+        // 16KB 块（共用 web_io_buf）。按剩余大小读以区分 EOF
         // 与读错误；client.write 返回值必须查：旧代码不查，
         // 客户端断开/TCP 写不满时静默丢字节，浏览器拿到截断
         // 的分片却以为完整（Content-Length 对不上才报错）。
@@ -974,7 +987,7 @@ namespace WebUI {
                 break;
             }
             sent += (size_t)v;
-            if (++chunks >= 8) {  // 每 64KB 让一次 CPU
+            if (++chunks >= 8) {  // 每 128KB 让一次 CPU
                 chunks = 0;
                 vTaskDelay(1);
             }
@@ -1894,7 +1907,7 @@ namespace WebUI {
                 pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
                 return;
             }
-            // 聚合 8KB 再落盘（见 UploadBufWriter）；旧代码每
+            // 聚合 16KB 再落盘（见 UploadBufWriter）；旧代码每
             // 1436 字节块还 vTaskDelay(1)，上传速度被延时封顶。
             if (!upOpen || !fsUploadFile || !writer.write(fsUploadFile, upload.buf, upload.currentSize)) {
                 _upload_status = UploadStatusType::FAILED;
@@ -2229,10 +2242,6 @@ namespace WebUI {
             FontLibInfo* libs     = font_libs_buf;
             int          libCount = discover_font_libs_cached(
                 _webserver->hasArg("force") && _webserver->arg("force") == "1");
-            // 字数统计时间预算：每请求最多扫约 700ms，未数完
-            // 回 glyphsPending 让网页续问，绝不堵单线程服务器
-            uint32_t countDeadline = millis() + 700;
-            bool     anyPending    = false;
             FontLibScan fontdataScan;
             for (int i = 0; i < libCount; i++) {
                 if (libs[i].lib == "fontdata") {
@@ -2423,7 +2432,7 @@ namespace WebUI {
         _webserver->sendHeader("X-Truncated", total > toSend ? "1" : "0");
         _webserver->sendHeader("Cache-Control", "no-cache");
         _webserver->send(200, "text/plain; charset=utf-8", "");
-        // 8KB 共用缓冲（旧 1KB 栈缓冲+每块延时，256KB 查看
+        // 16KB 共用缓冲（旧 1KB 栈缓冲+每块延时，256KB 查看
         // 光延时 256ms）；write 返回值要查，断开即停并断连接
         // 表明截断（同 send_sd_file）。
         size_t sent   = 0;
@@ -3095,7 +3104,7 @@ namespace WebUI {
                                   uint32_t deadlineMs, uint32_t& outCount) {
         const char* pat    = latin ? "\":{\"o\"" : "\":[[";
         size_t      patLen = strlen(pat);
-        char*       buf    = (char*)web_io_buf;  // 共用 8KB
+        char*       buf    = (char*)web_io_buf;  // 共用 16KB
         uint32_t    fileSize = f.size();
         if (!glyph_job.active || glyph_job.path != path ||
             glyph_job.size != fileSize) {
@@ -3139,6 +3148,10 @@ namespace WebUI {
                 (int32_t)(millis() - deadlineMs) >= 0) {
                 memcpy(glyph_job.carry, buf, carry);
                 glyph_job.carryLen = (uint8_t)carry;
+                // 部分计数也回给调用方显示进度（不缓存）：旧
+                // 写法大分片数完前整片不计入，字数长时间停在
+                // 小分片之和（如 448），看起来像统计卡死。
+                outCount = glyph_job.count;
                 return 0;  // 本轮预算用完，下轮从 offset 续
             }
         }
@@ -3330,9 +3343,12 @@ namespace WebUI {
             FontLibInfo* libs     = font_libs_buf;
             int          libCount = discover_font_libs_cached(
                 _webserver->hasArg("force") && _webserver->arg("force") == "1");
-            // 字数统计时间预算：每请求最多扫约 700ms，未数完
-            // 回 glyphsPending 让网页续问，绝不堵单线程服务器
-            uint32_t countDeadline = millis() + 700;
+            // 字数统计时间预算：每请求最多扫约 2.5s，未数完
+            // 回 glyphsPending 让网页续问。700ms 时每轮往返
+            // （发现扫描+seek+轮询等待）占比太高，6MB 分片
+            // 要上百轮；2.5s 仍远低于网页 30s 超时，期间
+            // WS 状态查询排队但不丢。
+            uint32_t countDeadline = millis() + 2500;
             bool     anyPending    = false;
             for (int i = 0; i < libCount; i++) {
                 String   missing;
@@ -3382,6 +3398,7 @@ namespace WebUI {
                             glyph_cache_put(full, scan.size[idx], n);
                             glyphs += n;
                         } else if (r == 0) {
+                            glyphs += n;  // 已数部分计入显示进度，不缓存
                             libPending = true;
                             anyPending = true;
                         }
@@ -3571,7 +3588,7 @@ namespace WebUI {
                     return;
                 }
             }
-            // 聚合 8KB 落盘（见 UploadBufWriter），字体分片
+            // 聚合 16KB 落盘（见 UploadBufWriter），字体分片
             // 1.4MB 的写调用从约 1000 次降到约 175 次。
             if (!writer.write(upFile, upload.buf, upload.currentSize)) {
                 font_upload_error = "write failed (SD full?)";
@@ -3970,7 +3987,7 @@ namespace WebUI {
                 pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected, not enough space");
                 return;
             }
-            // 聚合 8KB 落盘；旧代码每 1436 字节块还延时 1ms，
+            // 聚合 16KB 落盘；旧代码每 1436 字节块还延时 1ms，
             // 离线 G-code 上传速度被延时封在约 1.4MB/s 以下，
             // SD 本身 4MHz 能跑更快。
             if (!sdUploadFile || !writer.write(sdUploadFile, upload.buf, upload.currentSize)) {
