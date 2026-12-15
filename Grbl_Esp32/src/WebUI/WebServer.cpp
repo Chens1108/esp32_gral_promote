@@ -454,7 +454,7 @@ namespace WebUI {
     // 都只在网页任务串行执行，不会并发重入）。16KB 让 SD 读/
     // 写走多扇区连续传输、TCP 一次喂满发送窗口，VFS 调用次数
     // 降到 8KB 时的 1/2。（32KB 实测 BSS 溢出 7.6KB，16KB 是上限附近的安全值。）
-    static uint8_t web_io_buf[8192];  // 8KB：16KB BSS 挤堆，SD 挂上后 largest 只剩 8-11KB abort
+    static uint8_t web_io_buf[4096];  // 4KB：与 scan_buf 合计 8KB，防堆碎 abort（曾双 8KB）
     // ---- 双核分工（老老鼠定版重分配）----
     // core 0：WiFi 协议栈 + 网页/WS（clientCheckTask，优先
     // 级 2，见 Serial.cpp）+ 预扫描任务（优先级 1）；core 1：
@@ -540,6 +540,10 @@ namespace WebUI {
     static void string_release(String& s) {
         s.~String();
         new (&s) String();
+    }
+    // scratch 容量上限：大 JSON 拼完发送后真释放，防数 KB 容量常驻
+    static void scratch_trim(String& s) {
+        if (s.length() > 2048) string_release(s); else s = "";
     }
     static volatile bool     http_active  = false;
     static volatile uint32_t last_http_ms = 0;
@@ -647,7 +651,7 @@ namespace WebUI {
         // FATFS/SPI 事务，慢卡上事务开销占大头、6MB 分片数
         // 几分钟。开机堆整时一次分配常驻（heap_prealloc），
         // 不反复分配打碎堆；分配不到逐级降档保底能跑。
-        for (size_t want : {(size_t)8192, (size_t)4096, (size_t)2048}) {
+        for (size_t want : {(size_t)4096, (size_t)2048, (size_t)1024}) {
             scan_buf_ptr = (uint8_t*)malloc(want);
             if (scan_buf_ptr) {
                 scan_buf_size = want;
@@ -902,9 +906,9 @@ namespace WebUI {
     struct FontLibScan {
         bool     dirExists    = false;
         bool     present[9]   = {};
+        bool     gz[9]        = {};  // 只记是否 .gz，路径按 canonical 现拼（曾 9 String/库常驻打碎堆）
         uint32_t size[9]      = {};
         uint32_t mtime[9]     = {};
-        String   rel[9];
         int      presentCount = 0;
         bool     complete() const { return presentCount == 9; }
     };
@@ -913,6 +917,10 @@ namespace WebUI {
                                        "medians/4.json", "medians/5.json", "medians/6.json",
                                        "medians/7.json", "medians/8.json", "medians/9.json" };
         return rels[idx];
+    }
+    static void font_rel_append(String& out, int idx, bool gz) {
+        out += font_rel_canonical(idx);
+        if (gz) out += ".gz";
     }
     // 目录条目名取基名（VFSImpl 的 name() 是完整路径）。
     static String entry_basename(const String& name) {
@@ -959,9 +967,6 @@ namespace WebUI {
     // 不受限，慢卡上 4 秒上限形同虚设、单线程服务器被堵死。
     static FontLibScan scan_font_lib(const String& path, uint32_t deadline = 0) {
         FontLibScan scan;
-        for (int i = 0; i < 9; i++) {
-            scan.rel[i] = font_rel_canonical(i);
-        }
         // 库根目录：找 latin.json(.gz)；.gz 只在没有 plain 时用。
         File dir = SD.open(path);
         if (!dir || !dir.isDirectory()) {
@@ -988,14 +993,14 @@ namespace WebUI {
                     scan.present[0] = true;
                     scan.size[0]    = entry.size();
                     scan.mtime[0]   = (uint32_t)entry.getLastWrite();
-                    if (scan.rel[0] != base) scan.rel[0] = base;
+                    scan.gz[0] = false;
                     entry.close();
                     break;  // plain latin 已找到，根目录其余条目无关
                 } else if (strcasecmp(base, "latin.json.gz") == 0 && entry.size() > 0 && !scan.present[0]) {
                     scan.present[0] = true;
                     scan.size[0]    = entry.size();
                     scan.mtime[0]   = (uint32_t)entry.getLastWrite();
-                    scan.rel[0]     = base;
+                    scan.gz[0]      = true;
                 }
             }
             entry.close();
@@ -1047,13 +1052,13 @@ namespace WebUI {
                             scan.present[idx] = true;
                             scan.size[idx]    = entry.size();
                             scan.mtime[idx]   = (uint32_t)entry.getLastWrite();
-                            scan.rel[idx] = "medians/"; scan.rel[idx] += base;
+                            scan.gz[idx] = gz;
                         }
                         if (!gz) {
                             int plain = 0;
                             for (int k = 1; k < 9; k++) {
                                 plain += (scan.present[k] &&
-                                          !scan.rel[k].endsWith(".gz")) ? 1 : 0;
+                                          !scan.gz[k]) ? 1 : 0;
                             }
                             if (plain == 8) {
                                 entry.close();
@@ -1182,16 +1187,13 @@ namespace WebUI {
         // 一层时外层只有内层目录、9 片全缺，内层才是真库）。
         auto pickBest = [&](const String& base, const String& nestedName,
                             FontLibScan& bestScan) -> String {
-            static FontLibScan scan;
-            scan = scan_font_lib(base, deadline);
+            FontLibScan scan = scan_font_lib(base, deadline);
             if (!scan.complete() && nestedName.length() > 0) {
                 if (font_discover_expired(deadline)) {
                     font_discover_incomplete = true;  // 嵌套层没来得及看
                 } else {
-                    static String nestedPath;
-                    nestedPath = base; nestedPath += "/"; nestedPath += nestedName;
-                    static FontLibScan nested;
-                    nested = scan_font_lib(nestedPath, deadline);
+                    String nestedPath = base; nestedPath += "/"; nestedPath += nestedName;
+                    FontLibScan nested = scan_font_lib(nestedPath, deadline);
                     if (nested.presentCount > scan.presentCount) {
                         bestScan = nested;
                         return nestedPath;
@@ -1297,7 +1299,8 @@ namespace WebUI {
     // 发现结果缓冲：17 个库带 String 数组放栈上要几 KB，网页
     // 任务栈总共 8KB，所以 static。只在网页任务、且 claim SD
     // 期间使用，不存在并发重入。
-    static FontLibInfo font_libs_buf[17];
+    static const int FONT_LIB_MAX = 8;  // 内存优先：8 库够用（曾 17）
+    static FontLibInfo font_libs_buf[FONT_LIB_MAX];
     // 发现结果按卡常驻缓存（老老鼠定版策略）：字体库只在
     // 上电（或换卡）时全扫一次，之后不周期重扫——扫根目录
     // +每库两级目录在慢卡上要秒级、字数统计更久。上传/删除
@@ -1344,7 +1347,7 @@ namespace WebUI {
         // 对比基线：旧清单先拷出，发现结果写回同一缓冲
         FontLibInfo* oldLibs = nullptr;  // 只为增量对比临时拷，完事释放
         if (font_insert_compare && font_libs_cache_valid) {
-            oldLibs = new (std::nothrow) FontLibInfo[17];
+            oldLibs = new (std::nothrow) FontLibInfo[FONT_LIB_MAX];
         }
         int oldCount = 0;
         if (oldLibs) {
@@ -1353,7 +1356,7 @@ namespace WebUI {
                 oldLibs[i] = font_libs_buf[i];
             }
         }
-        font_libs_cache_count = discover_font_libs(font_libs_buf, 17);
+        font_libs_cache_count = discover_font_libs(font_libs_buf, FONT_LIB_MAX);
         if (font_insert_compare && !font_discover_incomplete) {
             font_insert_compare = false;
             int added = 0, removed = 0, changed = 0, same = 0;
@@ -1571,7 +1574,7 @@ namespace WebUI {
     // 回缓存时注入标记（snap_cached_json_locked），实测能
     // 看出是快照及年龄；一律经 snap_fresh_copy 同锁拷贝。
     // SD 整树快照：每目录一份（path 无尾斜杠，根为 "/"）。
-    static const int SD_SNAP_DIR_MAX = 32;  // 96 份 x3 数组常驻太占堆
+    static const int SD_SNAP_DIR_MAX = 24;  // 96 份 x3 数组常驻太占堆
     struct SdDirSnap {
         String      path;
         PrescanSnap snap;
@@ -3195,6 +3198,7 @@ namespace WebUI {
         snap_store(snap_fontdata, json, build);
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
+        scratch_trim(json);
     }
 
     static SnapBuild build_fontdata_json(String& out, bool force, bool waitClaim) {
@@ -3623,6 +3627,7 @@ namespace WebUI {
         snap_store(snap_flash, json, build);
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
+        scratch_trim(json);
     }
 
     static SnapBuild build_flash_json(String& out) {
@@ -3773,6 +3778,7 @@ namespace WebUI {
         }
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
+        scratch_trim(json);
     }
 
     // 递归扫整棵 SD 目录树：迭代队列（不递归、不嵌套持 File
@@ -5187,7 +5193,7 @@ namespace WebUI {
     static int               font_preview_count = 0;
     static bool font_preview_ensure_buf() {
         if (!font_preview_cache) {
-            font_preview_cache = new (std::nothrow) FontPreviewEntry[17];
+            font_preview_cache = new (std::nothrow) FontPreviewEntry[FONT_LIB_MAX];
         }
         return font_preview_cache != nullptr;
     }
@@ -5214,7 +5220,7 @@ namespace WebUI {
             sig = (sig ^ (scan.size[idx] + (scan.present[idx] ? 1 : 0))) *
                   16777619u;
             sig = (sig ^ scan.mtime[idx]) * 16777619u;
-            sig = (sig ^ (scan.rel[idx].endsWith(".gz") ? 0x677au : 0u)) * 16777619u;
+            sig = (sig ^ (scan.gz[idx] ? 0x677au : 0u)) * 16777619u;
         }
         return sig;
     }
@@ -5498,6 +5504,7 @@ namespace WebUI {
         snap_store(snap_fonts, json, build);
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
+        scratch_trim(json);
     }
 
     static SnapBuild build_fonts_json(String& out, bool force, bool waitClaim,
@@ -5564,12 +5571,15 @@ namespace WebUI {
                     for (int i = 0; i < libCount && !jobAlive; i++) {
                         for (int idx = 0; idx < 9; idx++) {
                             const FontLibScan& scan = libs[i].scan;
-                            if (!scan.present[idx] ||
-                                scan.rel[idx].endsWith(".gz") ||
+                            if (!scan.present[idx] || scan.gz[idx] ||
                                 scan.size[idx] != glyph_job.size ||
-                                scan.mtime[idx] != glyph_job.mtime ||
-                                libs[i].path + "/" + scan.rel[idx] != glyph_job.path) {
+                                scan.mtime[idx] != glyph_job.mtime) {
                                 continue;
+                            }
+                            {
+                                String full = libs[i].path; full += "/";
+                                font_rel_append(full, idx, false);
+                                if (full != glyph_job.path) continue;
                             }
                             uint32_t cached = 0;
                             jobAlive = !glyph_cache_get(glyph_job.path,
@@ -5617,11 +5627,11 @@ namespace WebUI {
                     for (int i = 0; i < libCount; i++) {
                         for (int idx = 0; idx < 9; idx++) {
                             const FontLibScan& scan = libs[i].scan;
-                            if (!scan.present[idx] ||
-                                scan.rel[idx].endsWith(".gz")) {
+                            if (!scan.present[idx] || scan.gz[idx]) {
                                 continue;
                             }
-                            String full = libs[i].path; full += "/"; full += scan.rel[idx];
+                            String full = libs[i].path; full += "/";
+                            font_rel_append(full, idx, false);
                             bool failed = false;
                             for (int fi = 0; fi < failedCount; fi++)
                                 failed = failed || failedPaths[fi] == full;
@@ -5713,8 +5723,9 @@ namespace WebUI {
                         continue;
                     }
                     bytes += scan.size[idx];
-                    String full = libs[i].path; full += "/"; full += scan.rel[idx];
-                    if (scan.rel[idx].endsWith(".gz")) {
+                    String full = libs[i].path; full += "/";
+                    font_rel_append(full, idx, scan.gz[idx]);
+                    if (scan.gz[idx]) {
                         continue;  // gz 分片不数字数（解压计数不划算）
                     }
                     uint32_t cached = 0;
@@ -5805,7 +5816,7 @@ namespace WebUI {
                 return false;  // 忙，队列保留下轮再扫
             }
             font_discover_incomplete = false;
-            FontLibInfo* libsBackup = new (std::nothrow) FontLibInfo[17];
+            FontLibInfo* libsBackup = new (std::nothrow) FontLibInfo[FONT_LIB_MAX];
             struct LibsBackupGuard { FontLibInfo* p; ~LibsBackupGuard() { delete[] p; } } libsGuard{libsBackup};
             int libsBackupCount = libsBackup ? font_libs_cache_count : 0;
             for (int i = 0; i < libsBackupCount; i++) libsBackup[i] = font_libs_buf[i];
@@ -5858,7 +5869,7 @@ namespace WebUI {
                 } else if (found >= 0) {
                     font_libs_buf[found].path = bestPath;
                     font_libs_buf[found].scan = scan;
-                } else if (font_libs_cache_count < 17) {
+                } else if (font_libs_cache_count < FONT_LIB_MAX) {
                     FontLibInfo& e = font_libs_buf[font_libs_cache_count++];
                     e.lib          = lib;
                     e.path         = bestPath;

@@ -657,7 +657,7 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     mount_config.format_if_mount_failed     = false;  // 绝不格式化用户的卡
     // 同时打开的文件数上限。目录遍历每层占 1 个句柄、deleteRecursive
     // 类似，5 个只够两三层深；12 个每份 FIL 约几百字节，堆上可接受。
-    mount_config.max_files                  = 12;  // deleteRecursive 深目录每层占 1 个
+    mount_config.max_files                  = 8;  // deleteRecursive 先关目录再递归，不占层句柄；省 FIL 表堆
     // 只在 format_if_mount_failed 时才用得上，这里不格式化，无影响；
     // 128/256MB 老卡的 FAT12/16 由 f_mount 直接识别，不靠这个参数。
     mount_config.allocation_unit_size       = 0;
