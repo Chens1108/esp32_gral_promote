@@ -561,9 +561,12 @@ namespace WebUI {
                xTaskGetCurrentTaskHandle() == prescan_task_handle;
     }
     static bool web_client_active() {
-        if (ws_connected_count > 0 || http_active) return true;
-        uint32_t last = last_http_ms;
-        return last && (uint32_t)(millis() - last) < 5000;
+        // 只认真正在处理 HTTP 请求：WS 常连/状态轮询不算忙，
+        // 否则打开网页后预扫描被无限让行、上电缓存永远建不
+        // 好（老老鼠 2026-12-15 实测切换目录还要现读）。
+        // 网页与预扫描同在 core 0 且网页优先级更高，请求本
+        // 就先跑，扫描在请求间隙推进即可。
+        return http_active;
     }
     // core0 扫描中途让出判断：网页客户端在场就停本切片。
     static bool scan_yield_to_web() {
@@ -640,9 +643,19 @@ namespace WebUI {
     static size_t   scan_buf_size = 0;
     static bool scan_io_buf_init() {
         if (scan_buf_ptr) return true;
-        scan_buf_ptr = (uint8_t*)malloc(2048);
-        scan_buf_size = scan_buf_ptr ? 2048 : 0;
-        return scan_buf_ptr != nullptr;
+        // 8KB 与网页缓冲同级：旧 2KB 时字数统计每 2KB 一次
+        // FATFS/SPI 事务，慢卡上事务开销占大头、6MB 分片数
+        // 几分钟。开机堆整时一次分配常驻（heap_prealloc），
+        // 不反复分配打碎堆；分配不到逐级降档保底能跑。
+        for (size_t want : {(size_t)8192, (size_t)4096, (size_t)2048}) {
+            scan_buf_ptr = (uint8_t*)malloc(want);
+            if (scan_buf_ptr) {
+                scan_buf_size = want;
+                return true;
+            }
+        }
+        scan_buf_size = 0;
+        return false;
     }
     static uint8_t* scan_io_buf() { return scan_buf_ptr; }
     static size_t io_buf_size_for_task() {
@@ -4613,8 +4626,10 @@ namespace WebUI {
                 return 0;  // 运动/网页客户端在场，释放 claim 下轮续数
             }
             Web_Server::ws_pump();
-            scan_wait_http();  // 网页处理中暂停计数分配/读卡
-            if (++chunks >= 16) {  // 每 256KB 让一次 CPU
+            // 不再每块 scan_wait_http：预扫描时网页在场上面
+            // scan_yield_to_web 已整片让出，handler 计数时它
+            // 是 no-op，纯属每块多一次判断/节流开销。
+            if (++chunks >= 32) {  // 每 256KB 让一次 CPU（8KB 块）
                 chunks = 0;
                 COMMANDS::wait(0);
                 vTaskDelay(1);
@@ -4626,17 +4641,21 @@ namespace WebUI {
             }
             glyph_job.offset += (uint32_t)v;
             size_t total = carry + (size_t)v;
-            size_t i     = 0;
-            while (i + patLen <= total) {
-                const char* hit = (const char*)memchr(buf + i, pat[0],
-                                                      total - patLen + 1 - i);
+            // 以 ':'（pat[1]）为锚点搜：每字形引号有 2~4 个、
+            // 冒号只有 1~2 个，memchr 命中次数减半，慢卡上
+            // CPU 扫描不再拖读卡。模式起点 = 锚点-1，跨块靠
+            // carry 保留尾部，起点不会落到 buf 之前。
+            size_t i     = 1;
+            while (i + patLen - 1 <= total) {
+                const char* hit = (const char*)memchr(buf + i, pat[1],
+                                                      total - patLen + 2 - i);
                 if (!hit) {
                     break;
                 }
                 i = (size_t)(hit - buf);
-                if (memcmp(buf + i, pat, patLen) == 0) {
+                if (memcmp(buf + i - 1, pat, patLen) == 0) {
                     glyph_job.count++;
-                    i += patLen;
+                    i += patLen - 1;
                 } else {
                     i++;
                 }
@@ -7030,10 +7049,11 @@ namespace WebUI {
         }
     }
     void Web_Server::prescan_tick() {
-        static uint32_t nextRoundMs       = 5000;  // 开机 5s 后首扫，网页首屏优先错峰
+        static uint32_t nextRoundMs       = 500;   // 开机 0.5s 首扫，先建缓存再等网页来读
         static uint32_t nextStageMs       = 0;     // busy 重试退避
         static uint32_t roundStartMs      = 0;
         static int      stage             = 0;     // 0..3，见下
+        static int      roundEndStage     = 3;
         static bool     roundActive       = false;
         static bool     fontsOnly         = false;  // 字数续数轮
         static bool     roundFontsPending = false;
@@ -7150,8 +7170,12 @@ namespace WebUI {
                 return;
             }
             prescan_set(true, 4, 50);
+            // 单库待扫给 6s 预算：旧 1.5s 数+歇 1s 占空比
+            // 只有六成，大库字数拖几分钟。网页在场时上面已
+            // 让行、计数中途 scan_yield 也会整片让出，长预算
+            // 不堵网页。
             bool done = font_apply_pending_rescan(
-                false, 1500);
+                false, 6000);
             if (done) {
                 prescan_set(false, -1, 100);
             }
@@ -7160,7 +7184,7 @@ namespace WebUI {
                            "[MSG:Font lib rescan done]\r\n");
             } else {
                 nextFontRescanMs =
-                    millis() + (snap_glyphs_pending() ? 1000 : 2000);
+                    millis() + (snap_glyphs_pending() ? 100 : 2000);
             }
             return;
         }
@@ -7175,9 +7199,12 @@ namespace WebUI {
             }
             roundActive       = true;
             prescan_set(true, -1, 5);
-            // 字体上电全扫已完成（同卡）时周期轮只扫 SD
-            // 整树/Flash 两阶段，不再碰字体库。
-            stage             = fontsOnly ? 1 : font_boot_current() ? 2 : 0;
+            // 顺序：SD 整树→Flash→字体发现→字数。文件缓存
+            // 先建好，数字数再久也不挡网页读列表。字体上电
+            // 全扫已完成（同卡）时周期轮只扫 SD/Flash 两阶段。
+            stage             = fontsOnly ? 3 : 0;
+            roundEndStage     = fontsOnly ? 3
+                                : font_boot_current() ? 1 : 3;
             roundStartMs      = now;
             roundFontsPending = false;
             roundFontsIncomplete = false;
@@ -7186,18 +7213,8 @@ namespace WebUI {
         if ((int32_t)(now - nextStageMs) < 0) {
             return;  // busy 退避中：stage 不动，下轮 tick 续
         }
-        // 与网页隔离（无封顶）：WS 已连接或 5 秒内有 HTTP
-        // 请求就不跑扫描阶段。旧写法让行封顶 10s 后照常跑，
-        // 实测 stage1 计数中途网页连上、WS 握手完成瞬间
-        // core1 abort（heap 54KB/largest 15KB）。字数靠
-        // handler 轮询 fonts/list 自己续数，进度不丢；整树/
-        // Flash 快照等客户端离开后补扫，期间 handler 现扫
-        // 或回旧快照。热插拔探测在 tick 前部不受此影响。
-        if (web_client_active()) {
-            prescan_pause_clear();
-            nextStageMs = now + 500;
-            return;
-        }
+        // 不再因网页在场停扫描：同核网页优先级更高，
+        // 请求间隙扫描推进，上电缓存必须能建完。
         SDState state = get_sd_state(false);
         if (state == SDState::BusyPrinting || state == SDState::BusyUploading) {
             prescan_pause_clear();
@@ -7216,56 +7233,56 @@ namespace WebUI {
         SnapBuild build;
         bool      notDir = false;
         grbl_sendf(CLIENT_SERIAL, "[MSG:Prescan stage %d heap %u min %u largest %u stack %u]\r\n", stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)uxTaskGetStackHighWaterMark(NULL));
-        prescan_set(true, stage, stage == 0 ? 10 : stage == 1 ? 30
-                        : stage == 2 ? 80 : 95);
+        prescan_set(true, stage, stage == 0 ? 20 : stage == 1 ? 40
+                        : stage == 2 ? 55 : 70);
         switch (stage) {
             case 0:
+                // 整树递归预扫描，全部子目录快照一次刷好
+                build = build_sd_tree("/", json, false, notDir);
+                break;
+            case 1:
+                build = build_flash_json(json);
+                snap_store(snap_flash, json, build);
+                break;
+            case 2:
                 build = build_fontdata_json(json, false, false);
                 if (!build.busy) {
                     snap_store(snap_fontdata, json, build);
                 }
                 break;
-            case 1:
-                // 无客户端给 10s 预算上电尽快数完；有客户端
-                // 降到 2.5s，排队请求最长等这一阶段
+            default:
+                // 预扫描计数预算 6s（旧 1.5s）：无网页时尽快
+                // 数完进持久缓存；网页连上计数中途让出续数，
+                // 不堵请求。handler 轮询仍 2.5s/请求。
                 build = build_fonts_json(
                     json, false, false,
-                    1500);
+                    6000);
                 if (!build.busy) {
                     snap_store(snap_fonts, json, build);
-                    // 字数进度：当前分片已数比例折进总进度
                     if (build.glyphsPending && glyph_job.active &&
                         glyph_job.size > 0) {
-                        prescan_set(true, 1, 30 + (int)(45ULL * glyph_job.offset /
+                        prescan_set(true, 3, 70 + (int)(25ULL * glyph_job.offset /
                                                  glyph_job.size));
                     } else if (!build.glyphsPending) {
-                        prescan_set(true, 1, 75);
+                        prescan_set(true, 3, 95);
                     }
                     roundFontsPending = build.glyphsPending;
                     roundFontsIncomplete =
                         build.mounted && !build.cacheable;
                 }
                 break;
-            case 2:
-                // 整树递归预扫描，全部子目录快照一次刷好
-                build = build_sd_tree("/", json, false, notDir);
-                break;
-            default:
-                build = build_flash_json(json);
-                snap_store(snap_flash, json, build);
-                break;
         }
         if (build.busy) {
             nextStageMs = millis() + 500;  // 挂载/解析中，稍后重试本阶段
             return;
         }
-        if (stage < 3) {  // Flash 阶段 mounted 恒 true，不算 SD 挂载状态
+        if (stage != 1) {  // Flash 阶段 mounted 恒 true，不算 SD 挂载状态
             roundMounted = roundMounted && build.mounted;
         }
         // 字数未数完/发现不完整优先续：跳过整树/Flash 阶段
         // 本轮结束，下一轮 fontsOnly 只跑 fonts（见轮末）
         stage = (fontsOnly || roundFontsPending ||
-                 roundFontsIncomplete)
+                 roundFontsIncomplete || stage >= roundEndStage)
                     ? 4
                     : stage + 1;
         if (stage < 4) {
@@ -7293,10 +7310,10 @@ namespace WebUI {
         // 续数轮刚数完立刻补一轮 SD 整树/Flash（上电那轮
         // 被续数跳过了）；完整周期轮隔 10 分钟且只扫 SD
         // 整树/Flash；未挂载 60s 后重试认卡（只试挂载）。
-        nextRoundMs = millis() + (roundFontsPending    ? 1000
+        nextRoundMs = millis() + (roundFontsPending    ? 100
                                   : roundFontsIncomplete ? 2000
                                   : wasFontsOnly && roundMounted ? 100
-                                  : roundMounted       ? 86400000  // 不周期重扫 SD/Flash，只靠失效/热插拔/手动刷新
+                                  : roundMounted       ? 600000  // SD/Flash 后台 10 分钟一轮换快照，网页只读缓存不现扫
                                                        : 60000);
     }
 #    endif
