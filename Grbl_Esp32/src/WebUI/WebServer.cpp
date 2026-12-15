@@ -1052,17 +1052,29 @@ namespace WebUI {
         _webserver->send_P(200, "text/html", PAGE_NOFILES, PAGE_NOFILES_SIZE);
     }
 
-    // Captive portal 探针（手机连热点后系统自动发的连通性
-    // 检查）：只回一个小重定向，绝不能走 handle_root 把
-    // 72KB 整页发给探针——HTTP 服务单线程，探针周期性来
-    // 一次就堵住真人打开网页的请求，探针客户端中途断开
-    // 还会让 streamFile 等 ACK 超时。302 到热点首页即可
-    // 触发系统的 captive portal 提示。
+    // 系统连通性探针（电脑/手机连热点后自动发）：按各系统
+    // 期望的成功响应回复。旧写法回 302 重定向，Windows/
+    // Android 会把热点判定为"无 Internet/受限"，进而自动
+    // 切回有网的 WiFi——表现为热点经常断开。回成功响应后
+    // 系统不再主动切走；代价是不再自动弹出 captive portal
+    // 页面，用户手动打开 192.168.0.1（写字机固定地址）。
+    // 响应必须小：HTTP 单线程，绝不能发整页堵住真人请求。
     void Web_Server::handle_captive_probe() {
-        String loc = "http://" + WiFi.softAPIP().toString() + "/";
-        _webserver->sendHeader("Location", loc);
+        String uri = _webserver->uri();
         _webserver->sendHeader("Cache-Control", "no-store");
-        _webserver->send(302, "text/html", "<a href=\"" + loc + "\">open</a>");
+        if (uri == "/ncsi.txt") {
+            _webserver->send(200, "text/plain", "Microsoft NCSI");
+        } else if (uri == "/connecttest.txt") {
+            _webserver->send(200, "text/plain", "Microsoft Connect Test");
+        } else if (uri == "/generate_204" || uri == "/gen_204") {
+            _webserver->send(204, "text/plain", "");
+        } else if (uri == "/hotspot-detect.html") {
+            _webserver->send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
+        } else {
+            String loc = "http://" + WiFi.softAPIP().toString() + "/";
+            _webserver->sendHeader("Location", loc);
+            _webserver->send(302, "text/html", "<a href=\"" + loc + "\">open</a>");
+        }
     }
 
     //Handle not registred path on SPIFFS neither SD ///////////////////////

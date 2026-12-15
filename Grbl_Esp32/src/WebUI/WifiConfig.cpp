@@ -233,6 +233,14 @@ namespace WebUI {
             case SYSTEM_EVENT_STA_DISCONNECTED:
                 grbl_send(CLIENT_ALL, "[MSG:Disconnected]\r\n");
                 break;
+            case SYSTEM_EVENT_AP_STACONNECTED:
+                grbl_send(CLIENT_ALL, "[MSG:AP client connected]\r\n");
+                break;
+            case SYSTEM_EVENT_AP_STADISCONNECTED:
+                // 串口留痕：热点掉线时能区分是客户端主动断开
+                // 还是固件重启（重启会有完整启动日志）。
+                grbl_send(CLIENT_ALL, "[MSG:AP client disconnected]\r\n");
+                break;
             default:
                 break;
         }
@@ -368,6 +376,43 @@ namespace WebUI {
         if ((WiFi.getMode() == WIFI_AP) || (WiFi.getMode() == WIFI_AP_STA)) {
             WiFi.softAPdisconnect();
         }
+        // 信道自动选择：默认信道 1 在宿舍/教学楼通常最挤，
+        // 同频干扰表现为电脑连热点频繁掉线。配置为默认值 1
+        // 时先扫一遍周边 AP，在 1/6/11 三个互不重叠信道里
+        // 选干扰最小的；用户用 ESP108 明确设了其他信道则
+        // 尊重设置不扫描。扫描约 2 秒，只在开机/重启时发生。
+        int8_t configuredChannel = wifi_ap_channel->get();
+        int8_t channel           = configuredChannel;
+        if (channel == 0 || channel == DEFAULT_AP_CHANNEL) {
+            WiFi.mode(WIFI_STA);
+            int16_t found = WiFi.scanNetworks(false, false, false, 150);
+            if (found > 0) {
+                const int8_t candidates[3] = { 1, 6, 11 };
+                int32_t      bestScore     = INT32_MAX;
+                for (int c = 0; c < 3; c++) {
+                    int32_t score = 0;
+                    for (int i = 0; i < found; i++) {
+                        int dist = abs((int)WiFi.channel(i) - (int)candidates[c]);
+                        if (dist < 5) {
+                            // RSSI -100..-30 映射强度 0..70，
+                            // 距离越近权重越大（重叠信道干扰）
+                            int32_t strength = WiFi.RSSI(i) + 100;
+                            if (strength > 0) {
+                                score += strength * (5 - dist);
+                            }
+                        }
+                    }
+                    if (score < bestScore) {
+                        bestScore = score;
+                        channel   = candidates[c];
+                    }
+                }
+                grbl_sendf(CLIENT_ALL, "[MSG:AP channel auto-selected %d]\r\n", (int)channel);
+            } else {
+                channel = DEFAULT_AP_CHANNEL;
+            }
+            WiFi.scanDelete();
+        }
         WiFi.enableSTA(false);
         WiFi.mode(WIFI_AP);
         //Get parameters for AP
@@ -378,11 +423,6 @@ namespace WebUI {
         }
 
         String password = wifi_ap_password->get();
-
-        int8_t channel = wifi_ap_channel->get();
-        if (channel == 0) {
-            channel = DEFAULT_AP_CHANNEL;
-        }
 
         int32_t   IP = wifi_ap_ip->get();
         IPAddress ip(IP);
@@ -404,9 +444,41 @@ namespace WebUI {
             grbl_send(CLIENT_ALL, "[MSG:AP password too short, starting open AP]\r\n");
             password = "";
         }
-        //Start AP
-        if (WiFi.softAP(SSID.c_str(), (password.length() > 0) ? password.c_str() : NULL, channel)) {
-            grbl_sendf(CLIENT_ALL, "\n[MSG:Local access point %s started, %s]\r\n", SSID.c_str(), WiFi.softAPIP().toString().c_str());
+        //Start AP（最大连接数 IDF3.2 上限就是 4，显式传满）
+        if (WiFi.softAP(SSID.c_str(), (password.length() > 0) ? password.c_str() : NULL, channel, 0, 4)) {
+            // 回读后明确设 WPA2（IDF3.2 的 AP 配置无
+            // pairwise_cipher 字段，WPA2 即 AES/CCMP）、
+            // beacon 100ms、最大连接 4 再写回，确保不是
+            // WPA/WPA2 混合模式（Windows 对混合模式易掉线）。
+            // 此时还没有客户端连入，AP 内部重启无影响。
+            wifi_config_t conf;
+            if (esp_wifi_get_config(WIFI_IF_AP, &conf) == ESP_OK) {
+                conf.ap.max_connection  = 4;
+                conf.ap.beacon_interval = 100;
+                if (password.length() > 0) {
+                    conf.ap.authmode = WIFI_AUTH_WPA2_PSK;
+                }
+                esp_wifi_set_config(WIFI_IF_AP, &conf);
+            }
+            // 关 WiFi 休眠：AP 不省电，beacon/响应不迟到；
+            // 带宽锁 HT20，避免 HT40 占两个信道加重干扰；
+            // 功率 17dBm（默认 19.5）：近距离足够，减小发射
+            // 电流尖峰对 5V 供电的冲击和发热，掉线更少。
+            esp_wifi_set_ps(WIFI_PS_NONE);
+            esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+            WiFi.setTxPower(WIFI_POWER_17dBm);
+            // DHCP 租期默认约 2 小时，续租失败/冲突时电脑会
+            // 掉线重连。延长到 24 小时（单位分钟），一次
+            // 书写任务内不会触发续租。须停 dhcps 改选项再启。
+            tcpip_adapter_dhcps_stop(TCPIP_ADAPTER_IF_AP);
+            uint32_t leaseMinutes = 24 * 60;
+            tcpip_adapter_dhcps_option(TCPIP_ADAPTER_OP_SET, TCPIP_ADAPTER_IP_ADDRESS_LEASE_TIME, &leaseMinutes, sizeof(leaseMinutes));
+            tcpip_adapter_dhcps_start(TCPIP_ADAPTER_IF_AP);
+            grbl_sendf(CLIENT_ALL,
+                       "\n[MSG:Local access point %s started, %s, channel %d]\r\n",
+                       SSID.c_str(),
+                       WiFi.softAPIP().toString().c_str(),
+                       (int)channel);
             return true;
         } else {
             grbl_send(CLIENT_ALL, "[MSG:Starting AP failed]\r\n");

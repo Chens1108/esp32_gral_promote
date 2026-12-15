@@ -1363,6 +1363,11 @@
               st.hidden = false;
               st.classList.add("error");
               st.textContent = "页面脚本出错：" + msg;
+              // 提醒只显示 5 秒自动消失，详情留在日志区
+              clearTimeout(st._hideTimer);
+              st._hideTimer = setTimeout(function () {
+                st.hidden = true;
+              }, 5000);
             }
           } catch (e) { /* 兜底本身不再抛错 */ }
         }
@@ -5275,7 +5280,12 @@
       function setFontStatus(text, isError, showRetry) {
         const el = $("fontStatus");
         if (!el) return;
+        clearTimeout(el._hideTimer);
         if (!text) { el.hidden = true; el.textContent = ""; return; }
+        // 错误提醒显示 5 秒自动消失，不常驻挡纸面（日志里有详情）
+        if (isError) {
+          el._hideTimer = setTimeout(() => { el.hidden = true; }, 5000);
+        }
         // 非阻塞横幅：同一提示关掉后不再循环弹出（SD 未插等）
         if (isError && dismissedFontStatus.has(text)) { el.hidden = true; return; }
         el.hidden = false;
