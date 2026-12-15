@@ -8919,7 +8919,9 @@
           const result = await Backend.sendJob(gcode, filename);
           // writing.gcode 已落 SD 根目录：文件列表缓存作废，
           // 切到机器页能看到新文件，不用手动刷新
-          if (typeof fileListCache !== "undefined") {
+          if (typeof clearSdFileCache !== "undefined") {
+            clearSdFileCache();  // 上传了 G-code，下次切文件管理读一次
+          } else if (typeof fileListCache !== "undefined") {
             fileListCache.delete("sd|/");
             fileListCache.delete("sd|/gcode/");
           }
@@ -9020,15 +9022,16 @@
       let fileListQueuedForce = false;
       // 首次刷新成功的结果按来源+目录缓存：切 SD/Flash、进出
       // 目录、切页签都直接用缓存秒显；点「刷新列表」/删文件后
-      // force 强制固件重扫，60 秒静默刷新非 force 读固件快照
-      // 更新缓存（见下方定时器），启动/切页签读快照不重扫
+      // force 强制固件重扫；无周期静默刷新，启动/切页签/
+      // 切换来源/进出目录只读缓存，不重读 SD
       const fileListCache = new Map();
-      // SD 任一目录真刷新（force/静默读快照）后，其余 SD 目录
-      // 的网页缓存作废：固件已整树重扫，进子目录时重新读固件
-      // 快照（秒回），不吃刷新前的旧列表
-      function clearOtherSdFileCache(keepKey) {
+      // SD 各目录缓存互不作废：上电预扫描整树进固件快照，
+      // 网页首次读各目录后本地缓存，切换/进出目录直接秒显；
+      // 只有手动刷新、删/加字体库、上传 G-code、删文件、
+      // 拔插卡才失效重读一次
+      function clearSdFileCache() {
         for (const k of Array.from(fileListCache.keys())) {
-          if (k.startsWith("sd|") && k !== keepKey) fileListCache.delete(k);
+          if (k.startsWith("sd|")) fileListCache.delete(k);
         }
       }
       const FILE_TEXT_EXT = /\.(gcode|nc|txt|json|ya?ml|md|log|cfg|ini|html?|css|js)$/i;
@@ -9152,7 +9155,6 @@
             const changed = snapshotChanged(old.data, r.data)
               || !!old.legacy !== !!r.legacy;
             fileListCache.set(key, r);
-            if (src === "sd") clearOtherSdFileCache(key);
             if (changed) renderFileList(src, dir, r, true);
           }
           return;
@@ -9161,11 +9163,9 @@
         if (r.ok && !(src === "sd" && data0.mounted === false)
             && !data0.busy) {
           fileListCache.set(key, r);
-          if (src === "sd") clearOtherSdFileCache(key);
         } else if (force) {
           // 手动刷新失败/忙/未挂载：旧缓存作废，下次切回来重试
           fileListCache.delete(key);
-          if (src === "sd") clearOtherSdFileCache(key);
         }
         renderFileList(src, dir, r, false);
       }
@@ -9897,6 +9897,7 @@
                 .catch(() => {});
               fontLibsCache = null;
               refreshFontLibs(false);
+              if (typeof clearSdFileCache !== "undefined") clearSdFileCache();
               refreshStrokes().catch(() => {});
             } else {
               del.disabled = false;
@@ -9933,12 +9934,14 @@
             fontHotplugChanged = false;
             fontLibsCache = null;
             refreshFontLibs(false);
-            refreshFileList(false, true);
+            // 拔插卡已清 SD 文件缓存，切到文件管理时读固件
+            // 上电/插卡预扫描快照一次，之后走本地缓存
           }
         }).catch(() => {});
         if (silentTick % 12 === 0) {
           refreshFontLibs(false, false, true);
-          refreshFileList(false, true);
+          // 文件列表不周期刷新：手动刷新/删加字体库/上传
+          // G-code 时才更新（老老鼠定版）
         }
       }, 5000);
       // 从所选文件里挑字体库文件：latin.json + medians/2~9.json。
@@ -10067,6 +10070,9 @@
         }
         fontLibsCache = null;
         refreshFontLibs(false);
+        if (done > 0 && typeof clearSdFileCache !== "undefined") {
+          clearSdFileCache();  // 加了字体库，文件列表下次读一次新快照
+        }
         } finally {
           fontLibUploading = false;
         }

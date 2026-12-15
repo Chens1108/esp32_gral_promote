@@ -1397,9 +1397,8 @@ namespace WebUI {
     // 扫描策略（老老鼠定版）：字体库只上电（或换卡）全扫一
     // 次、字数全数完进缓冲，之后不周期扫字体库，上传/删除
     // 一个库只扫那一个库更新缓冲；SD 整树/Flash 上电扫一次、
-    // 之后每 10 分钟重扫（见 prescan_tick）。字体快照无 TTL
-    // （按卡身份认，换卡失效）；SD/Flash 快照 TTL 11 分钟
-    // （比预扫描间隔略长，免得撞上刚过期快照现扫）；未挂载
+    // 之后不周期重扫（老老鼠定版）。字体/SD/Flash 快照
+    // 均无 TTL（按卡身份/失效入口认，换卡失效）；未挂载
     // 结果只缓存 5s，插卡后尽快认；busy 结果不缓存；发现
     // 扫描不完整（deadline 到期/截
     // 断）不缓存，免得半截库表被当真；fonts 的
@@ -1445,8 +1444,12 @@ namespace WebUI {
         // Flash 快照不耦合 SD 身份：换卡/拔卡不该让 Flash
         // 列表失效，生成途中卡身份变了也不该拒绝存入
         if (snap.sdBound && snap.gen != sd_card_generation()) return false;
-        return (uint32_t)(millis() - snap.ms) <
-               (snap.mounted ? SNAP_TTL_MS : SNAP_TTL_NOCARD_MS);
+        // 已挂载快照无 TTL（老老鼠定版）：上电预扫描进缓冲，
+        // 切换只回缓冲；手动刷新/删加字体库/上传 G-code/
+        // 删文件/拔插卡由失效入口清掉后才重扫一次。
+        // 未挂载结果仍只缓存 5s，插卡后尽快认。
+        if (snap.mounted) return true;
+        return (uint32_t)(millis() - snap.ms) < SNAP_TTL_NOCARD_MS;
     }
     static bool snap_fresh_font_locked(const PrescanSnap& snap) {
         if (!snap.valid) {
@@ -7293,7 +7296,7 @@ namespace WebUI {
         nextRoundMs = millis() + (roundFontsPending    ? 1000
                                   : roundFontsIncomplete ? 2000
                                   : wasFontsOnly && roundMounted ? 100
-                                  : roundMounted       ? 600000
+                                  : roundMounted       ? 86400000  // 不周期重扫 SD/Flash，只靠失效/热插拔/手动刷新
                                                        : 60000);
     }
 #    endif
