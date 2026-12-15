@@ -82,7 +82,7 @@ static bool sd_path_bad(const char* path) {
 // 每字节一次 VFS/fread 调用，一行 G-code 几十次系统调用；
 // 现在一次 fread 4KB（8 个扇区）供几百行用。只在主任务
 // （Protocol/WebSettings 的 readFileLine）使用，无并发。
-static uint8_t sd_line_buf[4096];
+static uint8_t sd_line_buf[1024];  // 4KB->1KB BSS 让堆，G-code 读调用增至 4 倍仍远胜逐字节
 static size_t  sd_line_pos   = 0;  // 缓冲内下一个未读字节
 static size_t  sd_line_len   = 0;  // 缓冲内有效字节数
 static size_t  sd_file_size  = 0;  // openFile 时缓存，免每 4KB 查 size()
@@ -575,7 +575,7 @@ static bool sd_verify_mounted(bool file_required) {
     // 读前 8KB（16 个扇区）：512B 只验一个扇区，信号问题
     // 常在多扇区连续传输才暴露，字体分片就是这种读法。
     // 单缓冲算哈希省 4KB BSS（网页 IO 缓冲扩容后 BSS 紧张）。
-    static uint8_t buf[4096];
+    static uint8_t buf[1024];  // 挂载校验读缓冲 4KB->1KB BSS，校验总长不变
     for (int c = 0; c < candCount; c++) {
     size_t         want = candSize[c] > 8192 ? 8192 : candSize[c];
     uint32_t       prevFileHash = 0;
@@ -891,7 +891,7 @@ static bool sd_probe_alive() {
     if (!sd_mounted || sd_card == NULL) {
         return false;
     }
-    static uint8_t sector[4096];  // >= csd.sector_size（通常 512）
+    static uint8_t sector[512];  // 探活只读 1 扇区，sector_size>512 走目录探活回退
     if (sd_card->csd.sector_size > sizeof(sector)) {
         File root = SD.open("/");
         bool alive = root && root.isDirectory();

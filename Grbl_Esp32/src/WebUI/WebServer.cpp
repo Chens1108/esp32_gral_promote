@@ -1266,6 +1266,7 @@ namespace WebUI {
                     count++;
                 }
             }
+            for (int i = 0; i < 16; i++) string_release(names[i]);
         }
         // 3) 根目录下其他含字体分片的目录（整个字体文件夹直接
         // 放根目录的拷法）。含 latin 或至少 4 个 medians 才算库，
@@ -1290,6 +1291,7 @@ namespace WebUI {
                 count++;
             }
         }
+        for (int i = 0; i < 32; i++) string_release(rootDirs[i]);
         return count;
     }
     // 发现结果缓冲：17 个库带 String 数组放栈上要几 KB，网页
@@ -2583,8 +2585,8 @@ namespace WebUI {
             }
         }
 
-        static String jsonfile; jsonfile = "";
-        jsonfile.reserve(4096);
+        String jsonfile;  // 局部串，发送后释放容量（旧 static 两份各预留 4KB 常驻）
+        jsonfile.reserve(1024);
         jsonfile += "{";
         String ptmp = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
         File   dir  = SPIFFS.open(ptmp);
@@ -3865,6 +3867,8 @@ namespace WebUI {
         int totalScanned  = 0;
         const uint32_t treeDeadline = millis() + 8000;  // 慢卡整树上限，超限截断下轮补
         int dirsChanged   = 0, dirsSame = 0;
+        static String json;   // 函数作用域声明，扫完在尾部真释放
+        static String child;
         bool treeTruncated = false;  // 任一目录截断：整树结果不完整
         bool rootFailed    = false;  // 根目录打不开：结果不可信
         while (qHead < qTail) {
@@ -3884,7 +3888,6 @@ namespace WebUI {
                 }
                 continue;
             }
-            static String json;
             json_head(json, path);
             bool   first     = true;
             int    count     = 0;
@@ -3929,7 +3932,6 @@ namespace WebUI {
                     json += isDir ? "true" : "false";
                     json += "}";
                     if (isDir) {
-                        static String child;
                         child = path;
                         if (path != "/") child += "/";
                         // append name segment without temp String
@@ -4036,7 +4038,14 @@ namespace WebUI {
                 string_release(stageDirs[i].snap.json);
                 stageDirs[i].snap.valid = false;
             }
+            delete[] stageDirs;  // 备用数组本身也不常驻，下轮重分配
+            stageDirs = nullptr;
         }
+        for (int i = 0; i < SD_SNAP_DIR_MAX; i++) {
+            string_release(queue[i]);  // 整树队列路径容量用完释放
+        }
+        string_release(json);   // 整树单目录 JSON 临时串
+        string_release(child);
         return build;
     }
 
@@ -4694,7 +4703,7 @@ namespace WebUI {
         uint32_t glyphs = 0;
         bool     valid  = false;
     };
-    static GlyphCacheEntry glyph_cache[160];
+    static GlyphCacheEntry glyph_cache[72];  // 8 库x9 片，160 条 BSS 白占约 3KB
     static int             glyph_cache_next   = 0;
     static bool            glyph_cache_loaded = false;
     static bool            glyph_cache_dirty  = false;
@@ -4746,7 +4755,7 @@ namespace WebUI {
             return;
         }
         int lines = 0;
-        while (f.available() && lines < 320) {  // 条目上限 160，坏文件不无限读
+        while (f.available() && lines < 144) {  // 条目上限 72，坏文件不无限读
             lines++;
             String line = f.readStringUntil('\n');
             if (line.length() > 256) {
@@ -4776,7 +4785,7 @@ namespace WebUI {
                 continue;
             }
             GlyphCacheEntry& e = glyph_cache[glyph_cache_next];
-            glyph_cache_next   = (glyph_cache_next + 1) % 160;
+            glyph_cache_next   = (glyph_cache_next + 1) % 72;
             e.path             = path;
             e.card             = card;
             e.size             = size;
@@ -4822,7 +4831,7 @@ namespace WebUI {
             }
         }
         GlyphCacheEntry& e = glyph_cache[glyph_cache_next];
-        glyph_cache_next   = (glyph_cache_next + 1) % 160;
+        glyph_cache_next   = (glyph_cache_next + 1) % 72;
         e.path             = path;
         e.card             = card;
         e.size             = size;
@@ -4934,9 +4943,12 @@ namespace WebUI {
     // null 不是真缺字）：预览缓冲据此不置 valid 下轮重试，
     // 抽字接口据此回 fallback 让网页走整片。
     struct GlyphReq {
-        String ch;
-        String pat;    // "\"字\":"
-        String value;  // 截取的 [[...]] 原文
+        // ch/pat 定长数组不走堆：旧版每条 3 个 String，128 条
+        // 光 ch/pat 就 256 次小分配常驻打碎堆。字最多 4 字节
+        // UTF-8，pat = 引用号+字+引用号+冒号 <= 7 字节。
+        char   ch[5]  = {};
+        char   pat[9] = {};
+        String value;  // 截取的 [[...]] 原文，用完真释放容量
         int    shard = 0;
         bool   found = false;
     };
@@ -4999,14 +5011,14 @@ namespace WebUI {
         if (shard < 2 || shard > 9) continue;
         bool dup = false;
         for (int k = 0; k < reqCount; k++) {
-            if (reqs[k].ch == ch) { dup = true; break; }
+            if (strcmp(reqs[k].ch, ch) == 0) { dup = true; break; }
         }
         if (dup) continue;
         reqs[reqCount].found = false;
-        reqs[reqCount].value = "";
-        reqs[reqCount].ch    = ch;
-        reqs[reqCount].pat   = "\""; reqs[reqCount].pat += ch;
-        reqs[reqCount].pat  += "\":";
+        string_release(reqs[reqCount].value);
+        snprintf(reqs[reqCount].ch, sizeof(reqs[reqCount].ch), "%s", ch);
+        snprintf(reqs[reqCount].pat, sizeof(reqs[reqCount].pat),
+                 "\"%s\":", ch);
         reqs[reqCount].shard = shard;
         reqCount++;
     }
@@ -5017,7 +5029,8 @@ namespace WebUI {
         for (int k = 0; k < reqCount; k++) {
             if (reqs[k].shard == shard && !reqs[k].found) {
                 pending++;
-                if (reqs[k].pat.length() > maxPat) maxPat = reqs[k].pat.length();
+                size_t pl = strlen(reqs[k].pat);
+                if (pl > maxPat) maxPat = pl;
             }
         }
         if (!pending) continue;
@@ -5085,7 +5098,7 @@ namespace WebUI {
                         val = ""; captureIdx = -1; pending--;
                         readError = true; pos = i; continue;
                     }
-                    if (!val.length()) val.reserve(512);
+                    if (!val.length()) val.reserve(256);
                     string_append_range(val, (const char*)iobuf + segStart, i - segStart);
                     pos = i;
                     if (started && depth == 0) {
@@ -5098,8 +5111,8 @@ namespace WebUI {
                 size_t hitPos = total;
                 for (int k = 0; k < reqCount; k++) {
                     if (reqs[k].shard != shard || reqs[k].found) continue;
-                    const char* pat    = reqs[k].pat.c_str();
-                    size_t      patLen = reqs[k].pat.length();
+                    const char* pat    = reqs[k].pat;
+                    size_t      patLen = strlen(pat);
                     if (patLen == 0 || pos + patLen > total) continue;
                     for (size_t at = pos; at + patLen <= total; at++) {
                         const char* q = (const char*)memchr(
@@ -5125,7 +5138,7 @@ namespace WebUI {
                 reqs[captureIdx].value = "";
                 depth                  = 0;
                 started                = false;
-                pos = hitPos + reqs[hitIdx].pat.length();
+                pos = hitPos + strlen(reqs[hitIdx].pat);
             }
         }
         f.close();
@@ -5134,17 +5147,19 @@ namespace WebUI {
     glyphsJson = "{";
     for (int k = 0; k < reqCount; k++) {
         if (k) glyphsJson += ",";
-        glyphsJson += "\""; json_escape_into(glyphsJson, reqs[k].ch);
+        glyphsJson += "\""; json_escape_into(glyphsJson, reqs[k].ch, strlen(reqs[k].ch));
         glyphsJson += "\":";
         glyphsJson += reqs[k].found ? reqs[k].value : "null";
     }
     glyphsJson += "}";
-    // reqs 平时常驻复用；堆碎片严重时释放整表（core1 128 条
-    // value 容量可达数十 KB），下次抽字重新分配，优先保网页。
-    if (heap_largest() < 12288) {
-        delete[] extract_reqs_by_task[slot];
-        extract_reqs_by_task[slot] = nullptr;
+    // 用完真释放：128 条 value 容量（每条预留 256B 起）常驻
+    // 可达数十 KB，是 WS 连上 abort 的头号常驻。整表一起删，
+    // 下次抽字重新分配（分配失败走 fallback，不 abort）。
+    for (int k = 0; k < reqCount; k++) {
+        string_release(reqs[k].value);
     }
+    delete[] extract_reqs_by_task[slot];
+    extract_reqs_by_task[slot] = nullptr;
 }
 
     // ---- 字体样式预览字笔画缓冲区 ----
@@ -5188,14 +5203,9 @@ namespace WebUI {
     // value 不再预热 512x16。挂载本身另有 SDCard.cpp 的
     // 预留块保底，这里只把常驻量压到约 24KB。
     static void heap_prealloc() {
-        // 砍常驻（SD 挂上后 heap 50KB/largest 8-11KB abort）：
-        // 只预分配 core0 抽字表+扫描缓冲；scratch/快照/整树/
-        // 预览/core1 抽字表全部用时再分配（nothrow 降级），
+        // 砍常驻：只预分配扫描缓冲；抽字表/scratch/快照/整树/
+        // 预览全部用时再分配、用完释放（nothrow 降级），
         // 开机堆留给 SD 挂载与网页首屏。
-        if (!extract_reqs_by_task[0]) {
-            extract_reqs_by_task[0] =
-                new (std::nothrow) GlyphReq[extract_req_cap[0]];
-        }
         scan_io_buf_init();
     }
     static uint32_t font_preview_sig(const FontLibScan& scan) {
@@ -5312,7 +5322,7 @@ namespace WebUI {
                 e.gen               = gen;
                 e.valid             = false;  // 抽完再置位，读方不拿半截
             }
-            static String glyphs; glyphs = "";
+            String glyphs;  // 局部串，拷进预览缓存后即释放
             bool   fallback  = false;
             bool   readError = false;
             uint32_t remain = (uint32_t)(previewDeadline - millis());
@@ -5352,7 +5362,7 @@ namespace WebUI {
     static String font_preview_json(bool mounted, bool busy) {
         MuxLock  lock(preview_mux);
         uint32_t card = sd_card_id();
-        static String json;  // core1 handler 串行，容量常驻
+        String json;  // 局部串返回移动语义，旧 static 与返回值双份常驻
         json.reserve(1024);  // 用时扩容，勿预占 8KB 挤 SD 挂载
         json = "{\"mounted\":";
         json += mounted ? "true" : "false";
@@ -5594,7 +5604,7 @@ namespace WebUI {
             static String failedPaths[16];
             int failedCount = 0;
             while ((int32_t)(millis() - countDeadline) < 0) {
-                static String target; target = "";
+                String target;  // 局部串不常驻
                 uint32_t targetSize = 0;
                 uint32_t targetMtime = 0;
                 bool     targetLatin = false;
@@ -5611,8 +5621,7 @@ namespace WebUI {
                                 scan.rel[idx].endsWith(".gz")) {
                                 continue;
                             }
-                            static String full;
-                            full = libs[i].path; full += "/"; full += scan.rel[idx];
+                            String full = libs[i].path; full += "/"; full += scan.rel[idx];
                             bool failed = false;
                             for (int fi = 0; fi < failedCount; fi++)
                                 failed = failed || failedPaths[fi] == full;
@@ -5676,10 +5685,11 @@ namespace WebUI {
                            glyph_job.path.c_str(),
                            (unsigned long)SD.mountedFreqKhz());
             }
+            for (int i = 0; i < 16; i++) string_release(failedPaths[i]);
             bool anyPending = false;
             for (int i = 0; i < libCount; i++) {
-                static String missing;   missing = "";
-                static String filesJson; filesJson = "";
+                String missing;    // 局部串，拼完即释放（旧 static 双份常驻）
+                String filesJson;
                 filesJson.reserve(1024);
                 uint64_t bytes  = 0;
                 uint32_t glyphs = 0;
@@ -5703,8 +5713,7 @@ namespace WebUI {
                         continue;
                     }
                     bytes += scan.size[idx];
-                    static String full;
-                    full = libs[i].path; full += "/"; full += scan.rel[idx];
+                    String full = libs[i].path; full += "/"; full += scan.rel[idx];
                     if (scan.rel[idx].endsWith(".gz")) {
                         continue;  // gz 分片不数字数（解压计数不划算）
                     }
@@ -5938,7 +5947,7 @@ namespace WebUI {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
         }
-        static String glyphsJson; glyphsJson = "";
+        String glyphsJson;  // 局部串，响应拼完即释放，不与 http_scratch 双份常驻
         bool   fallback  = false;
         bool   readError = false;
         extract_glyphs(path, body, glyphsJson, fallback, readError);
@@ -5951,6 +5960,7 @@ namespace WebUI {
         sd_release_claim(SDState::BusyReading);
         _webserver->sendHeader("Cache-Control", "no-store");
         web_send_reliable(_webserver, 200, "application/json", json);
+        string_release(json);  // 抽字响应可达数十 KB，容量不常驻
     }
 
     // 上传结果由 handle_fonts_upload 在 multipart 解析完后回 JSON；
@@ -6317,8 +6327,8 @@ namespace WebUI {
             list_files = false;
         }
 
-        static String jsonfile; jsonfile = "";
-        jsonfile.reserve(4096);
+        String jsonfile;  // 局部串，发送后释放容量（旧 static 两份各预留 4KB 常驻）
+        jsonfile.reserve(1024);
         jsonfile += "{\"files\":[";
         String dirPath = path.length() > 1 ? path.substring(0, path.length() - 1) : path;
         if (dirPath != "/" && !SD.exists(dirPath)) {
@@ -7020,9 +7030,9 @@ namespace WebUI {
     // 预扫描任务：固定 core 0、优先级 1（WiFi 栈在 core 0
     // 高优先级，扫描不抢它；运动/步进 ISR 在 core 1 不受影
     // 响）。tick 内部按阶段/退避节奏自调度，这里 50ms 醒一
-    // 次看有没有活，没活立刻睡，不空转占 CPU。栈 12KB：
-    // builder 里有目录队列/字体扫描等大局部量，网页任务
-    // 8KB 栈跑得下，这里多留余量。
+    // 次看有没有活，没活立刻睡，不空转占 CPU。栈 8KB：
+    // 实测水位最低余约 7.7KB（实际用量约 4.3KB），12KB
+    // 白占 4KB 连续堆正是 abort 时 largest 的缺口。
     // GET /prescan/status：扫描进度，网页角落角标轮询 +
     // 互斥操作弹窗等待用。不拿 scan 锁，扫描中也秒回。
     void Web_Server::handle_prescan_status() {
@@ -7061,7 +7071,7 @@ namespace WebUI {
             return;
         }
         heap_prealloc();  // 堆整时预分配常驻缓冲
-        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 12288,
+        if (xTaskCreatePinnedToCore(prescan_task, "prescan", 8192,
                                     NULL, 1, &prescan_task_handle,
                                     0) == pdPASS) {
             started = true;
