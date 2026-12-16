@@ -5652,7 +5652,8 @@
         // 走 force 才真查。忙/未挂载只缓存 3 秒（书写结束/
         // 插卡后尽快恢复，别把 busy+空库钉死）
         const ttl = fontStatusInfo && fontStatusInfo.mounted
-          && !fontStatusInfo.busy ? Infinity : 3000;
+          && !fontStatusInfo.busy && !fontStatusInfo.incomplete
+          ? Infinity : 3000;
         // silent 定时复检绕过本地缓存读固件快照：插卡后下拉
         // 自动出现、拔卡后 SD 库选项自动删除（只删选项，
         // 不删卡上文件），不用手动刷新
@@ -5693,6 +5694,16 @@
             if (info.busy && prevInfo
                 && Array.isArray(prevInfo.libraries)
                 && prevInfo.libraries.length) {
+              info.libraries = prevInfo.libraries;
+            }
+            // 发现被让行截断（incomplete）：名单可能漏片，
+            // 保留上次完整名单，不把截断结果报成「缺
+            // medians/6~9」误导选库/查字；无旧名单才用
+            // 本次部分结果，日志只说扫描中。
+            if (info.incomplete && prevInfo
+                && Array.isArray(prevInfo.libraries)
+                && prevInfo.libraries.length
+                && !prevInfo.incomplete) {
               info.libraries = prevInfo.libraries;
             }
             if (!info.mounted && !info.busy) info.libraries = [];
@@ -5770,9 +5781,11 @@
               if (logChanged) log("warn", "SD 忙，稍后再检测字体库");
             } else {
               const libs = info.libraries;
-              const bad = libs.filter((l) => !l.complete);
+              const bad = info.incomplete ? []
+                : libs.filter((l) => !l.complete);
               if (logChanged) log(libs.length && !bad.length ? "ok" : "warn",
                 "SD 字体库 " + libs.length + " 个"
+                + (info.incomplete ? "（扫描中，稍后自动更新）" : "")
                 + (bad.length ? "，不全：" + bad.map((l) =>
                     l.name + " 缺 " + (l.missing || []).join("、")).join("；") : ""));
               const cur = libs.find((l) => l.id === fontPrimary);
@@ -5917,6 +5930,16 @@
         });
         return flashFontPromise;
       }
+      // SD 忙 503 重试：预扫描占卡时固件回 503（旧版回
+      // 404 假报缺文件）。等 1.2s 重试两次，预扫描见
+      // handler 等 claim 会让行，通常第二次就通。
+      async function fetchFontFile(url) {
+        for (let attempt = 0; ; attempt++) {
+          const res = await fetchWithTimeout(url, 120000);
+          if (res.status !== 503 || attempt >= 2) return res;
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
       // 某 SD 库的 latin.json（英文/数字/ASCII 标点），按库缓存。
       // 主要库的 latin 同时设为全局 LATIN_GLYPHS（排版字宽以它为准）
       function loadLatin(libPath) {
@@ -5939,8 +5962,12 @@
               || !fontStatusInfo.mounted)) {
             throw new Error("SD 忙/未挂载，稍后再试");
           }
-          const res = await fetchWithTimeout(fontLibUrl(libPath, "latin.json"), 120000);
-          if (!res.ok) throw new Error("latin.json HTTP " + res.status);
+          const res = await fetchFontFile(fontLibUrl(libPath, "latin.json"));
+          if (!res.ok) {
+            const e = new Error("latin.json HTTP " + res.status);
+            e.status = res.status;
+            throw e;
+          }
           const data = await res.json();
           if (!data || typeof data !== "object") throw new Error("latin.json 格式不对");
           // 加载期间全量作废过：旧卡数据不回填缓存、不动全局表；
@@ -5960,14 +5987,16 @@
           // 也不回填、不刷日志，免得旧失败压住新源
           const stale = epoch !== fontCacheEpoch
             || !libStillSelected(libPath);
-          if (!stale && !(fontStatusInfo && (fontStatusInfo.busy
+          const busy503 = err && err.status === 503;
+          if (!stale && !busy503 && !(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             fontFailAt.set("latin|" + libPath, Date.now());
           }
           if (!stale && !(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             log("warn", fontLibName("sd:" + libPath)
-              + " 英文字体加载失败：" + err.message + "，插卡后点重新检测");
+              + (busy503 ? " SD 忙，稍后重试加载"
+                : " 英文字体加载失败：" + err.message + "，插卡后点重新检测"));
           }
           return null;
         }).finally(() => {
@@ -6031,9 +6060,13 @@
           if (fontLibPath(fontPrimary) === libPath) {
             setFontStatus(loadingText);
           }
-          const res = await fetchWithTimeout(
-            fontLibUrl(libPath, "medians/" + name + ".json"), 120000);
-          if (!res.ok) throw new Error("medians/" + name + ".json HTTP " + res.status);
+          const res = await fetchFontFile(
+            fontLibUrl(libPath, "medians/" + name + ".json"));
+          if (!res.ok) {
+            const e = new Error("medians/" + name + ".json HTTP " + res.status);
+            e.status = res.status;
+            throw e;
+          }
           const data = await res.json();
           if (!data || typeof data !== "object" || Array.isArray(data)) {
             throw new Error("medians/" + name + ".json 格式不对");
@@ -6060,14 +6093,16 @@
             clearLoading();
             return null;
           }
-          if (!(fontStatusInfo && (fontStatusInfo.busy
+          if (!(err && err.status === 503)
+              && !(fontStatusInfo && (fontStatusInfo.busy
               || !fontStatusInfo.mounted))) {
             fontFailAt.set("shard|" + key, Date.now());
           }
-          if (fontStatusInfo && (fontStatusInfo.busy
-              || !fontStatusInfo.mounted)) {
+          if ((err && err.status === 503)
+              || (fontStatusInfo && (fontStatusInfo.busy
+              || !fontStatusInfo.mounted))) {
             clearLoading();
-            return null; // 暂时状态静默
+            return null; // 暂时状态静默，下次查字重试
           }
           // 次要库失败只记日志不弹横幅；主要库失败弹重试
           if (fontLibPath(fontPrimary) !== libPath) {
@@ -6113,11 +6148,16 @@
               }
               const chars = [...q.waiters.keys()];
               try {
-                const res = await fetchWithTimeout(
-                  "/fonts/glyphs?path=" + encodeURIComponent(libPath),
-                  45000, { method: "POST",
-                    headers: { "Content-Type": "text/plain;charset=utf-8" },
-                    body: chars.join("") });
+                let res = null;
+                for (let attempt = 0; ; attempt++) {
+                  res = await fetchWithTimeout(
+                    "/fonts/glyphs?path=" + encodeURIComponent(libPath),
+                    45000, { method: "POST",
+                      headers: { "Content-Type": "text/plain;charset=utf-8" },
+                      body: chars.join("") });
+                  if (res.status !== 503 || attempt >= 2) break;
+                  await new Promise((r) => setTimeout(r, 1200));
+                }
                 if (!res.ok) throw new Error("glyphs HTTP " + res.status);
                 const data = await res.json();
                 if (!data || data.fallback || !data.glyphs) {

@@ -93,7 +93,8 @@ namespace WebUI {
         static void cancelUpload();
 #ifdef ENABLE_SD_CARD
         // 写字机：从 SD 卡流式发送静态文件（网页/字体分片），成功返回 true
-        static bool send_sd_file(const String& path, bool noEtag = false);
+        static bool send_sd_file(const String& path, bool noEtag = false,
+                                 int* errCode = nullptr);
         // 写字机：SD 卡字体库状态 / G-code 文件管理接口
         static void handle_fontdata_status();
         static void handle_sd_dir();

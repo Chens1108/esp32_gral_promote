@@ -553,6 +553,12 @@ namespace WebUI {
     // 占着，claim 等 4s 超时报 SD busy。传完静默期过后只扫
     // 新库一次（handler 读列表时也可立即单库更新）。
     static volatile bool     sd_upload_claim_waiting = false;
+    // handler 正在等 SD claim（读分片/抽字/列表 builder）：
+    // 预扫描计数/发现/抽预览见到立刻让出本切片放 claim。
+    // 旧写法只有上传等 claim 才让行，读分片等 3s 超时被
+    // 回 404 假报文件不存在（kuaile latin/medians 404 元凶：
+    // 预扫描 6s 计数切片占着卡，handler 等不到 claim）。
+    static volatile int      sd_claim_waiting = 0;
     static volatile uint32_t font_upload_quiet_until = 0;
     static volatile uint32_t last_http_ms = 0;
     // WS 已连接客户端数（core1 事件回调增减，core0 只读）。
@@ -589,7 +595,8 @@ namespace WebUI {
         // 次要字体预览永远「未加载」。同核网页优先级更高，
         // 请求本就先跑，扫描在间隙推进即可。
         return in_prescan_task() &&
-               (scan_handler_waiting > 0 || sd_upload_claim_waiting);
+               (scan_handler_waiting > 0 || sd_upload_claim_waiting ||
+                sd_claim_waiting > 0);
     }
     static void scan_wait_http() {
         if (!in_prescan_task()) return;
@@ -666,7 +673,7 @@ namespace WebUI {
         // FATFS/SPI 事务，慢卡上事务开销占大头、6MB 分片数
         // 几分钟。开机堆整时一次分配常驻（heap_prealloc），
         // 不反复分配打碎堆；分配不到逐级降档保底能跑。
-        for (size_t want : {(size_t)4096, (size_t)2048, (size_t)1024}) {
+        for (size_t want : {(size_t)8192, (size_t)4096, (size_t)2048}) {
             scan_buf_ptr = (uint8_t*)malloc(want);
             if (scan_buf_ptr) {
                 scan_buf_size = want;
@@ -853,9 +860,14 @@ namespace WebUI {
     static SDState claim_sd_wait(SDState busy, bool& claimed, uint32_t wait_ms = 4000) {
         struct UploadWaitGuard {
             bool on;
-            ~UploadWaitGuard() { if (on) sd_upload_claim_waiting = false; }
-        } waitGuard{busy == SDState::BusyUploading};
+            bool claimWait;
+            ~UploadWaitGuard() {
+                if (on) sd_upload_claim_waiting = false;
+                if (claimWait) sd_claim_waiting--;
+            }
+        } waitGuard{busy == SDState::BusyUploading, !in_prescan_task()};
         if (waitGuard.on) sd_upload_claim_waiting = true;
+        if (waitGuard.claimWait) sd_claim_waiting++;
         uint32_t start = millis();
         while (true) {
             SDState state = get_sd_state(true);
@@ -1759,10 +1771,16 @@ namespace WebUI {
     // 文件不存在或 SD 真忙（正在书写/上传）时返回 false，由调用方
     // 决定回退或报错；只是挂载/解析中则等它完成再发，免得开机
     // 首次加载分片撞上挂载就 404。
-    bool Web_Server::send_sd_file(const String& path, bool noEtag) {
+    bool Web_Server::send_sd_file(const String& path, bool noEtag,
+                                  int* errCode) {
+        if (errCode) *errCode = 404;
         bool claimed = false;
         claim_sd_wait(SDState::BusyReading, claimed, 3000);  // 只读发送，见 SDState::BusyReading
         if (!claimed) {
+            // 忙/未挂载回 503 与真不存在 404 分开：旧写法一律
+            // 404，网页把暂时忙当文件缺失进 60s 负缓存，
+            // 字体分片明明在卡上却一直报 404 加载失败。
+            if (errCode) *errCode = 503;
             return false;
         }
         // 直接试开 .gz 再试原文件：旧写法 exists(.gz)+exists(原)
@@ -2018,10 +2036,13 @@ namespace WebUI {
                 return;
             }
             spiffsLock.unlock();  // SD 发送不持 spiffs 锁（顺序反转停滞）
-            if (send_sd_file(sdPath)) {
+            int errCode = 404;
+            if (send_sd_file(sdPath, false, &errCode)) {
                 return;
             }
-            _webserver->send(404, "text/plain", "cannot find " + sdPath + " on SD card (or SD busy)");
+            _webserver->send(errCode, "text/plain",
+                             errCode == 503 ? "SD busy or not present"
+                                            : "cannot find " + sdPath + " on SD card");
             return;
         } else
 #    endif
@@ -3259,6 +3280,9 @@ namespace WebUI {
         json += ",\"card\":"; append_u32(json, sd_card_id());
         json += ",\"gen\":"; append_u32(json, sd_card_generation());
         json += ",\"truncated\":"; json += font_discover_truncated ? "true" : "false";
+        // incomplete 在 claimed 后才知道，先占位 false，尾部
+        // 再补同名字段（JSON 后值覆盖前值）——见函数尾。
+        json += ",\"incomplete\":false";
         if (!mounted) {
             char errCopy[96]; sd_last_mount_error_copy(errCopy, sizeof(errCopy));
             json += ",\"error\":\""; json_escape_into(json, errCopy); json += "\"";
@@ -3331,6 +3355,8 @@ namespace WebUI {
         } else {
             json += ",\"libraries\":[]";
         }
+        json += ",\"incomplete\":";
+        json += (claimed && font_discover_incomplete) ? "true" : "false";
         json += "}";
         SnapBuild build;
         build.busy    = busy;
@@ -3906,7 +3932,9 @@ namespace WebUI {
         if (!stageDirs) stageDirs = new (std::nothrow) SdDirSnap[SD_SNAP_DIR_MAX];
         int stageCount = 0;
         int totalScanned  = 0;
-        const uint32_t treeDeadline = millis() + 8000;  // 慢卡整树上限，超限截断下轮补
+        // 预扫描整树上限 4s（handler 手动刷新 8s）：旧 8s
+        // 一阶段占 claim+scan 锁，网页打开先等它扫完。
+        const uint32_t treeDeadline = millis() + (waitClaim ? 8000 : 4000);
         int dirsChanged   = 0, dirsSame = 0;
         static String json;   // 函数作用域声明，扫完在尾部真释放
         static String child;
@@ -4652,8 +4680,12 @@ namespace WebUI {
         if (!buf || bufSize <= 16) return 0;  // 无独立缓冲不回退互踩，下轮续
         uint32_t    fileSize = f.size();
         if (!glyph_job.active || glyph_job.path != path ||
-            glyph_job.size != fileSize || glyph_job.mtime != mtime ||
+            glyph_job.size != fileSize ||
             glyph_job.card != sd_card_id()) {
+            // mtime 不一致不重置进度：慢卡目录项 mtime 偶发
+            // 读成 0/旧值时旧写法整片重数（offset 反复回退
+            // 到首切片）；同路径同大小同卡续数，上传换文件
+            // 由 glyph_cache_invalidate 清 job 把关。
             glyph_job          = GlyphCountJob();
             glyph_job.path     = path;
             glyph_job.card     = sd_card_id();
@@ -4661,9 +4693,9 @@ namespace WebUI {
             glyph_job.mtime    = mtime;
             glyph_job.active   = true;
         }
+        glyph_job.mtime = mtime;
         if (!f.seek(glyph_job.offset)) {
-            glyph_job.active = false;
-            return -1;
+            return -1;  // seek 毛刺保留进度，下轮续，不整片重数
         }
         size_t carry = glyph_job.carryLen;
         memcpy(buf, glyph_job.carry, carry);
@@ -4686,8 +4718,14 @@ namespace WebUI {
             }
             int v = f.read((uint8_t*)buf + carry, bufSize - carry);
             if (v <= 0) {
-                glyph_job.active = false;
-                return -1;  // 没读完就出错/提前 EOF，不缓存半截
+                // 读错（400kHz 下 CRC 毛刺）保留 offset/carry
+                // 下轮续数：旧写法清 job+持久进度，1MB 分片
+                // 数到一半一个毛刺就从头重数，永远数不完。
+                // 半截计数仍不缓存（只有 r==1 才 put）。
+                memcpy(glyph_job.carry, buf, carry);
+                glyph_job.carryLen = (uint8_t)carry;
+                outCount = glyph_job.count;
+                return -1;
             }
             glyph_job.offset += (uint32_t)v;
             size_t total = carry + (size_t)v;
@@ -5411,7 +5449,8 @@ namespace WebUI {
     static void ensure_font_preview(FontLibInfo* libs, int libCount,
                                     bool force,
                                     const FontRescanReq* onlyQueue = nullptr,
-                                    int onlyCount = 0) {
+                                    int onlyCount = 0,
+                                    uint32_t budgetMs = 3000) {
         // preview 锁只护条目读写（短暂），抽字在锁外跑，网页
         // 读预览缓冲不等 core 0 抽字。调用方持 scan 锁，条目
         // 槽位不会被另一路 ensure 抢。
@@ -5455,7 +5494,7 @@ namespace WebUI {
             }
             font_preview_count = w;
         };
-        const uint32_t previewDeadline = millis() + 3000;
+        const uint32_t previewDeadline = millis() + budgetMs;
         for (int i = 0; i < libCount; i++) {
             if (onlyQueue) {  // 单库模式只抽待扫库，其余吃缓冲
                 bool inOnly = false;
@@ -5535,7 +5574,7 @@ namespace WebUI {
             uint32_t remain = (uint32_t)(previewDeadline - millis());
             // handler 上下文切片短些（堵单线程 HTTP），预扫描
             // 给满 2.5s；没抽完靠续抽下一轮接着扫
-            uint32_t slice = 2500;  // handler 也给满，续抽少跑几轮
+            uint32_t slice = budgetMs;  // 与总预算同口径，续抽下轮续
             extract_glyphs(libs[i].path, FONT_PREVIEW_CHARS, glyphs,
                            fallback, readError,
                            remain < slice ? remain : slice,
@@ -5793,8 +5832,14 @@ namespace WebUI {
             // largest <8KB 时不抽预览：抽字要分配 value/JSON，
             // 碎片堆上只会读错重试并堵 scan 锁；预览下轮补。
             if (force || heap_largest() >= 8192) {
+                // 预览预算：网页在场只给 700ms（续抽下轮续），
+                // 无客户端上电给 2.5s 尽快抽完。旧写法每轮
+                // 预览 3s+计数 6s+发现 2.5s 一阶段占卡十余
+                // 秒，网页请求全超时/404。
+                uint32_t pvBudget = in_prescan_task()
+                    ? (ws_connected_count > 0 ? 700u : 2500u) : 1000u;
                 ensure_font_preview(libs, libCount, force,
-                                    onlyQueue, onlyCount);
+                                    onlyQueue, onlyCount, pvBudget);
             }
             glyph_job_load_persist();  // 重启后先续上次未数完的大分片
             // job 路径失效自愈：正在数的文件被删/改名、库不再
@@ -5810,8 +5855,7 @@ namespace WebUI {
                         for (int idx = 0; idx < 9; idx++) {
                             const FontLibScan& scan = libs[i].scan;
                             if (!scan.present[idx] || scan.gz[idx] ||
-                                scan.size[idx] != glyph_job.size ||
-                                scan.mtime[idx] != glyph_job.mtime) {
+                                scan.size[idx] != glyph_job.size) {
                                 continue;
                             }
                             {
@@ -5828,7 +5872,11 @@ namespace WebUI {
                         }
                     }
                 }
-                if (!jobAlive) {
+                if (!jobAlive && !font_discover_incomplete) {
+                    // 发现不完整（被网页让行截断、漏片）时名单
+                    // 不可信，不能据此判 job 失效清进度——旧
+                    // 写法截断一轮就整片重数。完整发现仍对不
+                    // 上才清（文件真被删/换）。
                     glyph_job = GlyphCountJob();
                     glyph_job_clear_persist();
                 }
@@ -5841,6 +5889,10 @@ namespace WebUI {
             // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
             // 后面显示 0），数完一片预算还有余就接着数下一片。
             uint32_t effBudget = countBudgetMs;
+            if (in_prescan_task() && ws_connected_count > 0 &&
+                effBudget > 1500) {
+                effBudget = 1500;  // 网页在场短切片，请求间隙推进
+            }
             if (!force && heap_largest() < 8192 && effBudget > 500) {
                 effBudget = 500;  // 低堆短切片，尽快放 scan 锁给网页
             }
@@ -5919,13 +5971,11 @@ namespace WebUI {
                     continue;  // 预算还有余，接着数下一片
                 }
                 if (r == -1) {
-                    // 打开/seek/读错：重置 job+持久进度（slice
-                    // 内读错已自清 active，必须连持久文件一起
-                    // 清，否则下一轮 load_persist 又把坏进度续
-                    // 回来死循环），本轮跳过这一片继续数别的
-                    // 分片，不饿死调度；本片下轮再试
-                    glyph_job = GlyphCountJob();
-                    glyph_job_clear_persist();
+                    if (glyph_job.active) {
+                        break;  // 读错保留进度，本轮停，下轮续同一片
+                    }
+                    // 打开失败且无 job：本轮跳过这一片数别的，
+                    // 不饿死调度；本片下轮再试
                     if (failedCount < 16) failedPaths[failedCount++] = target;
                     continue;
                 }
@@ -6013,6 +6063,8 @@ namespace WebUI {
             glyph_cache_save();  // 新数字数落盘，重启免重扫
         }
         json += "],\"glyphsPending\":"; json += glyphsPending ? "true" : "false";
+        json += ",\"incomplete\":";
+        json += (claimed && font_discover_incomplete) ? "true" : "false";
         json += ",\"flash\":{\"exists\":";
         json += flashSize > 0 ? "true" : "false";
         json += ",\"size\":"; append_u32(json, flashSize);
@@ -7394,8 +7446,8 @@ namespace WebUI {
             prescan_pause_clear();  // 暂停清 scanning，见 helper
             return;
         }
-        if (scan_handler_waiting > 0) {
-            return;  // handler 在等 scan 锁，预扫描不插队抢锁
+        if (scan_handler_waiting > 0 || sd_claim_waiting > 0) {
+            return;  // handler 在等 scan 锁/SD claim，预扫描不插队
         }
         MuxLock  scanLock(scan_mux);
         if (glyph_invalidate_pending) {
@@ -7415,7 +7467,7 @@ namespace WebUI {
                 SDState state   = get_sd_state(true);
                 bool    mounted = state == SDState::Idle;
                 uint32_t card   = mounted ? sd_card_id() : 0;
-                nextHotplugMs   = millis() + (mounted ? 2000 : 5000);
+                nextHotplugMs   = millis() + (mounted ? 5000 : 5000);  // 探活降频：每 2s 探一次毛刺就触发重挂阶梯
                 if (!hotplugSeen) {
                     hotplugSeen    = true;
                     hotplugMounted = mounted;
@@ -7500,7 +7552,7 @@ namespace WebUI {
             // 让行、计数中途 scan_yield 也会整片让出，长预算
             // 不堵网页。
             bool done = font_apply_pending_rescan(
-                false, 6000);
+                false, ws_connected_count > 0 ? 1500 : 6000);
             if (done) {
                 prescan_set(false, -1, 100);
             }
@@ -7589,7 +7641,7 @@ namespace WebUI {
                 // 不堵请求。handler 轮询仍 2.5s/请求。
                 build = build_fonts_json(
                     json, false, false,
-                    6000);
+                    ws_connected_count > 0 ? 1500 : 6000);
                 if (!build.busy) {
                     snap_store(snap_fonts, json, build);
                     if (build.glyphsPending && glyph_job.active &&
@@ -7646,7 +7698,8 @@ namespace WebUI {
         // 续数轮刚数完立刻补一轮 SD 整树/Flash（上电那轮
         // 被续数跳过了）；完整周期轮隔 10 分钟且只扫 SD
         // 整树/Flash；未挂载 60s 后重试认卡（只试挂载）。
-        nextRoundMs = millis() + (roundFontsPending    ? 100
+        nextRoundMs = millis() + (roundFontsPending
+                                      ? (ws_connected_count > 0 ? 400 : 100)
                                   : fontsOnly && !roundFontsPending ? 2000
                                   : roundFontsIncomplete ? 2000
                                   : wasFontsOnly && roundMounted ? 100

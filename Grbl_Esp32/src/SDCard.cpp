@@ -695,7 +695,12 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
         return false;
     }
     _impl->mountpoint("/sd");
-    if (!sd_verify_mounted(!last_resort)) {
+    // 校验失败先原地重试一遍再降频：400kHz 初始化阶段都
+    // 有 CRC 毛刺（串口 send_cid CRC failed），一次校验
+    // 撞毛刺就整档放弃会一路降到 400kHz 且再也升不回来
+    // （last_good 黏住低频），字数/分片全程慢速。
+    if (!sd_verify_mounted(!last_resort) &&
+        !sd_verify_mounted(!last_resort)) {
         // 挂上了但目标频率下读数据不可靠：卸掉让调用方降频重试，
         // 不能把这种半通状态报成 Idle（文件/字体会时有时无）。
         _impl->mountpoint(NULL);
@@ -951,10 +956,10 @@ static SDState sd_mount_ladder() {
     } else if (sd_last_good_freq_khz) {
         start = sd_last_good_freq_khz;
     }
-    uint32_t cand[6] = { start, start, 4000, 2000, 1000, 400 };
-    uint32_t plan[6];
+    uint32_t cand[7] = { start, start, 4000, 2000, 2000, 1000, 400 };
+    uint32_t plan[7];
     int      planCount = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if (cand[i] > start) {
             continue;  // 只降不升，见上
         }
@@ -962,12 +967,14 @@ static SDState sd_mount_ladder() {
         for (int j = 0; j < planCount; j++) {
             dup = dup || plan[j] == cand[i];
         }
-        // 首两档同频是故意重试；其余重复档纯属空等，跳过。
-        if (!dup || i == 1) {
+        // 首两档同频、2000 档两次是故意重试（初始化 CRC
+        // 毛刺与频率无关，多给中频一次机会免得直降 400）；
+        // 其余重复档纯属空等，跳过。
+        if (!dup || i == 1 || i == 4) {
             plan[planCount++] = cand[i];
         }
     }
-    const uint32_t backoffMs[6] = { 0, 100, 200, 300, 500, 500 };
+    const uint32_t backoffMs[7] = { 0, 100, 200, 300, 300, 500, 500 };
     int timeouts = 0;
     const uint32_t ladderStart = millis();
     for (int attempt = 0; attempt < planCount; attempt++) {
@@ -1099,7 +1106,10 @@ SDState get_sd_state(bool refresh) {
     if (!doProbe) {
         return sd_mount_ladder();
     }
-    if (sd_probe_alive()) {
+    // 探活失败先隔 200ms 再探一轮：单轮 3 次全撞 CRC 毛刺
+    // 就卸载+走完整挂载阶梯（最长 10s 占卡），网页全超时；
+    // 真拔卡多等 200ms 无影响。
+    if (sd_probe_alive() || (delay(200), sd_probe_alive())) {
         sd_last_ok_ms    = millis();
         sd_last_ok_valid = true;
         portENTER_CRITICAL(&sd_mux);
