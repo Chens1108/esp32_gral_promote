@@ -1534,28 +1534,73 @@
           } else log("warn", "继续未送达：" + r.reason);
           return r;
         },
-        // 停止书写（非急停）：软复位停任务 -> 抬笔 Z8 -> 回原点。
-        // 复位后坐标保持（Grbl 软复位不清零 MPos），回原点安全。
+        // 等状态满足条件：主动发 ? 查询（状态定时器 2 秒一发太慢，
+        // 停止流程等 Hold:0/Idle 靠它会多等数秒），超时返回 false
+        async _waitState(pred, timeoutMs) {
+          const t0 = Date.now();
+          while (Date.now() - t0 < timeoutMs) {
+            if (pred(this._lastState, this._lastStateSub)) return true;
+            if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+              try { this._ws.send("?"); } catch (e) { /* 忽略 */ }
+            }
+            await new Promise((res) => setTimeout(res, 250));
+          }
+          return pred(this._lastState, this._lastStateSub);
+        },
+        // 停止书写（非急停）：先 ! 进给保持减速停稳（Hold:0），
+        // 再软复位清任务，最后抬笔回原点。不能运动中直接软复位：
+        // 固件 mc_reset 在 Cycle/Jog 时置 AbortCycle 报警（ALARM:3）
+        // 并锁定，复位后报警状态保留，抬笔/回原点会被拒。
+        // Hold 停稳后 executeHold 已清，此时复位不报警、坐标不丢。
         async stopJob() {
           if (this._stopInFlight) return { ok: false, reason: "stopping" };
           this._stopInFlight = true;
           try {
           this.abortStream();
           this._penLiftedForPause = false;
-          log("warn", "停止书写：复位停任务，抬笔回原点…");
-          const r = await this.emergencyStop();
-          if (!r.ok) {
-            log("err", "停止失败：复位未送达，请用急停或断电");
-            return r;
-          }
-          // 等固件复位完成（状态回 Idle 或超时 3 秒）再发抬笔/回原点，
-          // 复位瞬间发的指令会被固件丢弃
-          const t0 = Date.now();
-          // 复位前本就是 Idle 时状态不会变，至少等 700ms 让固件
-          // 复位完成，否则紧跟的抬笔/回原点会被复位吞掉
-          while (Date.now() - t0 < 3000) {
-            if (Date.now() - t0 >= 700 && this._lastState === "Idle") break;
-            await new Promise((res) => setTimeout(res, 200));
+          log("warn", "停止书写：减速停稳后抬笔回原点…");
+          // 已报警（如急停后）：复位清不掉报警，先 $X 解锁再抬笔回原点
+          if (this._lastState === "Alarm") {
+            const un = await this.sendCommand("$X",
+              { label: "解除报警", quiet: true });
+            if (!un.ok || !await this._waitState(
+                (st) => st === "Idle", 3000)) {
+              log("err", "报警未解除，请手动抬笔回零");
+              return { ok: false, reason: "alarm-locked" };
+            }
+          } else {
+            if (this._lastState === "Run" || this._lastState === "Jog") {
+              await this.sendCommand("!",
+                { label: "停止减速", quiet: true });
+            }
+            if (this._lastState === "Run" || this._lastState === "Jog"
+                || this._lastState === "Hold"
+                || this._lastState === "Door") {
+              // 等减速停稳 Hold:0；超时也继续复位兜底（可能报警，
+              // 下面 $X 解锁），不能一直等下去不停机
+              await this._waitState(
+                (st, sub) => st === "Idle"
+                  || (st === "Hold" && sub === "0")
+                  || (st === "Door" && sub !== "2" && sub !== "3"), 6000);
+            }
+            const r = await this.sendCommand("\x18",
+              { label: "停止复位", quiet: true });
+            if (!r.ok) {
+              log("err", "停止失败：复位未送达，请用急停或断电");
+              return r;
+            }
+            // 等复位完成回 Idle；若仍报警（减速超时兜底复位），$X 解锁
+            const idle = await this._waitState(
+              (st) => st === "Idle" || st === "Alarm", 3000);
+            if (!idle || this._lastState === "Alarm") {
+              await this.sendCommand("$X",
+                { label: "解除报警", quiet: true });
+              await this._waitState((st) => st === "Idle", 3000);
+            }
+            if (this._lastState !== "Idle") {
+              log("warn", "已停止任务，但机器未回空闲，请手动抬笔回零");
+              return { ok: false, reason: "not-idle" };
+            }
           }
           const up = await this.sendCommand("G0 Z" + PEN_UP_Z,
             { label: "停止抬笔", quiet: true });
@@ -2188,6 +2233,7 @@
         _wsReconnectDelay: 2000,  // 退避：2→5→10→20→30 秒封顶
         _wsLastMsgAt: 0,          // 最近收到 WS 消息时刻（半开连接探活）
         _lastState: null,     // 最近状态报告的状态词（Idle/Run/Hold…）
+        _lastStateSub: null,  // 状态子码（Hold:0 停稳 / Hold:1 减速中）
         _lastStateAt: 0,      // 最近状态报告时刻（判报告是否停更）
         _wsLineBuf: "",       // WS 分片缓冲：ok/error 可能被拆到两条消息
 
@@ -2266,6 +2312,7 @@
             this._statusTimer = null;
             this._ws = null;
             this._lastState = null;
+            this._lastStateSub = null;
             this._wsLineBuf = "";
             // 直连书写中通道断开：立刻中断等待，不要等满
             // 120 秒超时才发现（重连后 ok 也对不上原行了）
@@ -2335,7 +2382,8 @@
         },
         _applyStatusReport(report) {
           const fields = report.slice(1, -1).split("|");
-          const rawState = (fields[0] || "").split(":")[0];
+          const stateParts = (fields[0] || "").split(":");
+          const rawState = stateParts[0];
           if (rawState) {
             if (rawState === "Alarm" && this._lastState !== "Alarm") {
               log("err", "报警：抬笔移开，点停止回原点");
@@ -2346,6 +2394,7 @@
               log("ok", "书写完成");
             }
             this._lastState = rawState;
+            this._lastStateSub = stateParts[1] || null;
             this._lastStateAt = Date.now();
           }
           const stateMap = {
