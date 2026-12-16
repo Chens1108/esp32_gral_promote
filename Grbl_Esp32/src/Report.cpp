@@ -208,7 +208,8 @@ void report_status_message(Error status_code, uint8_t client) {
     switch (status_code) {
         case Error::Ok:  // Error::Ok
 #ifdef ENABLE_SD_CARD
-            if (get_sd_state(false) == SDState::BusyPrinting) {
+            if (get_sd_state(false) == SDState::BusyPrinting &&
+                sd_file_open()) {
                 SD_ready_next = true;  // flag so system_execute_line() will send the next line
             } else {
                 grbl_send(client, "ok\r\n");

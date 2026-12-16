@@ -100,6 +100,8 @@ void sd_last_mount_error_copy(char* out, size_t cap);
 void     sd_space_invalidate();
 // 脱机读是否因读错误/超长行停机（区别于正常 EOF）
 bool     sd_read_failed();
+// 脱机文件是否还开着（停止关文件后 ok 报告不再置 ready_next）
+bool     sd_file_open();
 // 开机后台挂载：System 初始化（user_outputs 已置高）后调用，
 // 先把 CS 拉高防误选，延时等电源稳定再在低优先级任务里挂载，
 // 用户打开网页时卡通常已挂好，不用在请求里现挂现等。

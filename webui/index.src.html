@@ -100,6 +100,9 @@
       .tabbar .app-title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
       .tabbar .tab-seg { min-width: min(430px, 72vw); }
       .tabbar .tab-seg button { min-height: 36px; padding: 5px 18px; font-size: 14px; }
+      /* 预扫描角标：顶栏右格，WiFi 页签右边；不扫描时整格隐藏 */
+      .tabbar .prescan-slot { justify-self: end; min-width: 0;
+        display: none; justify-content: flex-end; }
       .page { flex: 1; min-height: 0; display: grid; }
       #pageWrite, #pageImage { grid-template-columns: 352px minmax(0, 1fr); }
       #pageMachine { grid-template-columns: minmax(480px, 980px) minmax(340px, 1fr); }
@@ -643,7 +646,8 @@
         /* 页签吸顶、状态栏吸底，中间整页纵向滚动 */
         .tabbar { position: sticky; top: 0; padding: 8px 12px;
           grid-template-columns: auto 1fr; }
-        .tabbar > span:last-child { display: none; }
+        /* 窄屏顶栏没空位：角标落第二行右端，不遮页签 */
+        .tabbar .prescan-slot { grid-column: 1 / -1; }
         .tabbar .tab-seg { min-width: 0; }
         .page { display: flex; flex-direction: column; }
         /* 第一页：预览在前，控制区在后 */
@@ -807,7 +811,7 @@
         <button type="button" role="tab" id="tabWifi" data-page="wifi"
           aria-selected="false" aria-pressed="false">WiFi</button>
       </div>
-      <span></span>
+      <span class="prescan-slot" id="prescanSlot"></span>
     </nav>
 
     <!-- ================= 第一页：排版书写 ================= -->
@@ -7125,6 +7129,23 @@
         docImg._trajSegs = segs;
         return segs;
       }
+      // 等文档/单图图片解码完再生成 G-code：图片是异步
+      // Image 解码，导入后立刻生成时 img 还没 complete，
+      // 旧写法直接跳过该图，G-code 里没图片。解码失败/
+      // 超时不堵生成，后面按未描绘报日志。
+      async function waitImagesDecode(entries) {
+        await Promise.all((entries || []).map(async (e) => {
+          const img = e && e.img;
+          if (!img || (img.complete && img.naturalWidth)) return;
+          try {
+            await Promise.race([
+              img.decode ? img.decode()
+                : new Promise((r) => { img.onload = r; img.onerror = r; }),
+              new Promise((r) => setTimeout(r, 10000)),
+            ]);
+          } catch (err) { /* 解码失败，生成时报未描绘 */ }
+        }));
+      }
       function drawPreview(layout) {
         const canvas = $("strokeCanvas");
         const paper = $("paper");
@@ -7692,6 +7713,8 @@
               await ensureStrokes(allPlacements.map((p) => p.ch).join(""));
             }
           }
+          btn.textContent = "正在加载图片…";
+          await waitImagesDecode(state.docImages);
           const s = layout.settings;
           btn.textContent = "正在生成…";
 
@@ -7775,6 +7798,9 @@
                 minY = Math.min(minY, y1, y2); maxY = Math.max(maxY, y1, y2);
                 body.push("G0 X" + f(x1) + " Y" + f(y1) + feed(TRAVEL_FEED));
                 body.push("G1 Z" + PEN_DOWN_Z + feed(600));
+                // 起点再以 G1 发一遍：查看器只记录 G1 点列，
+                // 起点只在 G0 里整条线段会被丢掉、显示不出图片
+                body.push("G1 X" + f(x1) + " Y" + f(y1) + feed(WRITE_FEED));
                 body.push("G1 X" + f(x2) + " Y" + f(y2) + feed(WRITE_FEED));
                 body.push("G0 Z" + PEN_UP_Z, "G4 P0.15"); // 抬笔后停顿等舵机到位再移 XY，防拖笔
               }
@@ -8687,12 +8713,18 @@
       // 斥的操作（开始书写/传删字体库）时弹窗等扫描结束再
       // 自动继续，可取消。
       const prescanBadge = document.createElement("div");
-      prescanBadge.style.cssText = "position:fixed;right:12px;bottom:96px;"
-        + "z-index:9998;background:var(--panel);color:var(--ink);"
+      prescanBadge.style.cssText = "background:var(--panel);color:var(--ink);"
         + "border:1px solid var(--line,#8884);border-radius:999px;"
         + "padding:6px 12px;font-size:13px;box-shadow:var(--shadow);"
-        + "display:none;pointer-events:none";
-      document.body.appendChild(prescanBadge);
+        + "display:none;pointer-events:none;white-space:nowrap;"
+        + "max-width:100%;overflow:hidden;text-overflow:ellipsis";
+      // 放顶栏右格（WiFi 页签右边）；找不到格子才退回 body
+      const prescanSlot = document.getElementById("prescanSlot");
+      (prescanSlot || document.body).appendChild(prescanBadge);
+      function showPrescanBadge(show) {
+        prescanBadge.style.display = show ? "block" : "none";
+        if (prescanSlot) prescanSlot.style.display = show ? "flex" : "none";
+      }
       let prescanState = null;
       async function fetchPrescan() {
         const res = await fetchWithTimeout("/prescan/status", 4000,
@@ -8710,9 +8742,9 @@
         if (st && st.scanning) {
           prescanBadge.textContent = "扫描中 " + (st.label || "")
             + " " + Math.max(0, Math.min(100, st.pct | 0)) + "%";
-          prescanBadge.style.display = "block";
+          showPrescanBadge(true);
         } else {
-          prescanBadge.style.display = "none";
+          showPrescanBadge(false);
         }
       }
       (function pollPrescan() {
@@ -8725,7 +8757,7 @@
               delay = st.scanning ? 1000 : 15000;
             }
           } catch (e) {
-            prescanBadge.style.display = "none";
+            showPrescanBadge(false);
             delay = 8000;  // 未连固件/Space 预览，低频重试
           }
           setTimeout(tick, delay);
@@ -10473,7 +10505,8 @@
         log("ok", "已适配纸面可用区："
           + Math.round(soloImg.wMm) + "×" + Math.round(soloImg.hMm) + "mm");
       });
-      function generateSoloGcode() {
+      async function generateSoloGcode() {
+        await waitImagesDecode([soloImg]);
         if (!soloImg || !soloImg.img.complete || !soloImg.img.naturalWidth) {
           log("warn", "先上传图片"); return null;
         }
@@ -10497,6 +10530,8 @@
           const y2 = -ln.y2;
           lines.push("G0 X" + f(x1) + " Y" + f(y1) + feed(TRAVEL_FEED));
           lines.push("G1 Z" + PEN_DOWN_Z + feed(600));
+          // 起点再以 G1 发一遍，查看器才画得出线段（见文档图）
+          lines.push("G1 X" + f(x1) + " Y" + f(y1) + feed(WRITE_FEED));
           lines.push("G1 X" + f(x2) + " Y" + f(y2) + feed(WRITE_FEED));
           lines.push("G0 Z" + PEN_UP_Z, "G4 P0.15"); // 抬笔停顿，见文档生成
         }
@@ -10508,12 +10543,12 @@
       }
       observePreview($("soloPreviewScroll"), () => drawSolo());
       $("btnSoloDownload").addEventListener("click", async () => {
-        const g = generateSoloGcode(); if (!g) return;
+        const g = await generateSoloGcode(); if (!g) return;
         showGcodeViewer(g, "图片 · " + soloImg.name, "image.gcode");
         await downloadGcode(g, "image.gcode");
       });
       $("btnSoloStart").addEventListener("click", async () => {
-        const g = generateSoloGcode(); if (!g) return;
+        const g = await generateSoloGcode(); if (!g) return;
         await startJobWithGcode(g, $("btnSoloStart"), "image.gcode");
       });
       let imgSettingTimer = null;
@@ -10731,13 +10766,18 @@
       // 预览字笔画缓冲（固件上电预扫描 /fonts/preview）：
       // SD 库分片没加载时预览靠它渲染，不再一直「未加载」。
       // 按库表签名（路径+字节）认缓存，上传/删库后自动重拉；
-      // 拉失败 30 秒内不重试，免得每次刷新都堵固件。
+      // 真失败 30 秒内不重试，固件未抽完（busy/不完整）
+      // 3 秒后重试并定时重刷，免得每次刷新都堵固件。
       let fontPreviewBuf = null;   // 库路径 -> {字: medians|null}
       let fontPreviewBufSig = "";
       let fontPreviewBufAt = 0;
       let fontPreviewBufPromise = null;
       let fontPreviewBufFailSig = "";
       let fontPreviewBufFailAt = 0;
+      let fontPreviewBufFailMs = 30000; // 本次失败的重试间隔
+      let fontPreviewRetryTimer = null;
+      let fontPreviewRetryCount = 0;
+      let fontPreviewRetrySig = "";
       function fontPreviewSig() {
         const info = fontStatusInfo || {};
         return [fontCacheEpoch, info.card || 0, info.gen || 0]
@@ -10754,7 +10794,7 @@
           return fontPreviewSig() === sig ? old : loadFontPreviewBuf();
         }
         if (sig === fontPreviewBufFailSig
-            && Date.now() - fontPreviewBufFailAt < 30000) {
+            && Date.now() - fontPreviewBufFailAt < fontPreviewBufFailMs) {
           return fontPreviewBuf || {};
         }
         fontPreviewBufPromise = (async () => {
@@ -10797,6 +10837,13 @@
             fontPreviewBufSig = "";
             fontPreviewBufFailSig = sig;
             fontPreviewBufFailAt = Date.now();
+            // 固件还在续抽预览（busy/不完整）不是真失败：
+            // 3 秒后可重试，配合 refreshFontPreview 的定时
+            // 重刷，抽完自动显示；旧写法一律 30 秒不重试，
+            // 固件抽完了页面还一直「未加载」
+            fontPreviewBufFailMs =
+              /not ready|incomplete/.test(e && e.message || "")
+                ? 3000 : 30000;
           }
           fontPreviewBufPromise = null;
           return fontPreviewBuf;
@@ -10818,6 +10865,28 @@
           if (fontStatusInfo && fontStatusInfo.mounted
               && !fontStatusInfo.busy) {
             previewBuf = await loadFontPreviewBuf().catch(() => null);
+          }
+          // 固件预览还没抽完：定时重刷等它抽完自动显示，
+          // 不用用户手动刷新；上限 30 次（约 2 分钟）防
+          // 无限轮询，库表签名变了重新计数
+          const sig = fontPreviewSig();
+          if (sig !== fontPreviewRetrySig) {
+            fontPreviewRetrySig = sig;
+            fontPreviewRetryCount = 0;
+          }
+          if (previewBuf) {
+            fontPreviewRetryCount = 0;
+            if (fontPreviewRetryTimer) {
+              clearTimeout(fontPreviewRetryTimer);
+              fontPreviewRetryTimer = null;
+            }
+          } else if (!fontPreviewRetryTimer
+              && fontPreviewRetryCount < 30) {
+            fontPreviewRetryTimer = setTimeout(() => {
+              fontPreviewRetryTimer = null;
+              fontPreviewRetryCount++;
+              refreshFontPreview().catch(() => {});
+            }, 4000);
           }
         }
         const data = await Promise.all(rows.map(async (row) => ({

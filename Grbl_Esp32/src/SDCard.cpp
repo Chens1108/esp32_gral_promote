@@ -193,6 +193,10 @@ boolean openFile(fs::FS& fs, const char* path) {
 
 boolean closeFile() {
     if (!sd_print_claim_owned && !myFile) {
+        // 已关过也要清 SD_ready_next：旧写法直接 return，
+        // ready_next 残留 true 时 Protocol 每轮调 readFileLine，
+        // !myFile 每轮报 error:61 刷屏（停止后刷屏元凶）
+        SD_ready_next = false;
         return false;  // 没占过/已关过：别人的占用绝不碰
     }
     bool owned             = sd_print_claim_owned;
@@ -224,12 +228,21 @@ boolean closeFile() {
   return true if a line is
 */
 boolean readFileLine(char* line, int maxlen) {
-    if (!line || !myFile || maxlen < 2) {
+    if (sd_line_error) {
+        SD_ready_next = false;
+        return false;  // 已报错停机，不重复刷错误
+    }
+    if (!line || maxlen < 2) {
+        sd_line_error = true;
+        SD_ready_next = false;
         report_status_message(Error::FsFailedRead, SD_client);
         return false;
     }
-    if (sd_line_error) {
-        return false;  // 已报错停机，不重复刷错误
+    if (!myFile) {
+        // 停止/复位已关文件后被残留 ready_next 调进来：
+        // 不是读错误，静默结束，绝不每轮报 error:61 刷屏
+        SD_ready_next = false;
+        return false;
     }
     sd_current_line_number += 1;
     int len = 0;
@@ -1114,6 +1127,10 @@ void sd_space_invalidate() {
 
 bool sd_read_failed() {
     return sd_line_error;
+}
+
+bool sd_file_open() {
+    return (bool)myFile;
 }
 
 // 开机后台挂载任务：等电源/user_outputs 稳定后挂一次。
