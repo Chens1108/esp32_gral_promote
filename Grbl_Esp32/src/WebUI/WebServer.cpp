@@ -576,6 +576,7 @@ namespace WebUI {
     static bool scan_yield_to_web() {
         return in_prescan_task() && web_client_active();
     }
+    static volatile int scan_handler_waiting = 0;
     static void scan_wait_http() {
         if (!in_prescan_task()) return;
         // 只短暂让行找空隙，绝不等满：handler 撞上 scan 锁
@@ -586,6 +587,7 @@ namespace WebUI {
         // 节流：最多每 100ms 让行一次。计数/抽字每 2KB 块
         // 都等的话 http 忙时扫描被压到 34KB/s、预览永远
         // 抽不完分片后部。
+        if (scan_handler_waiting > 0) return;  // handler 等锁时不拖延放锁
         static uint32_t lastWaitMs = 0;
         uint32_t now = millis();
         if ((uint32_t)(now - lastWaitMs) < 100) return;
@@ -606,7 +608,6 @@ namespace WebUI {
     // 不与 core1 抢锁。旧写法 tick 每 50ms 无条件抢 scan 锁，
     // defer 时拿了又放、下一 tick 再抢，FreeRTOS mutex 不保证
     // 公平，handler 能被 core0 反复插队饿死到网页超时。
-    static volatile int scan_handler_waiting = 0;
     struct MuxLock {
         SemaphoreHandle_t m = nullptr;
         bool locked = false;
@@ -1552,6 +1553,9 @@ namespace WebUI {
     static void snap_store(PrescanSnap& snap, const String& json, const SnapBuild& b) {
         MuxLock lock(snap_mux);
         if (!b.cacheable) return;
+        // 低堆拼出的半截 JSON 不进无 TTL 快照，否则永久
+        // 服务截断数据；超 24KB 也不缓存，保 largest 给 WS
+        if (!json.endsWith("}") || json.length() > 24576) return;
         uint32_t curEpoch = (&snap == &snap_flash) ? snap_epoch_flash : snap_epoch_fonts;
         if (b.captured && b.epoch != curEpoch) return;
         if (b.sdBound && b.mounted && b.captured && b.card &&
@@ -1601,6 +1605,11 @@ namespace WebUI {
     static void snap_sd_invalidate_all() {
         MuxLock lock(snap_mux);
         snap_epoch_sd++;
+        for (int i = 0; snap_sd_dirs && i < snap_sd_dir_count; i++) {
+            string_release(snap_sd_dirs[i].path);
+            string_release(snap_sd_dirs[i].snap.json);
+            snap_sd_dirs[i].snap.valid = false;
+        }
         snap_sd_dir_count = 0;
     }
     // 失效入口：SD 内容变了只失效整树列表，字体表走单库
@@ -1610,11 +1619,14 @@ namespace WebUI {
         snap_epoch_fonts++;
         snap_fonts.valid    = false;
         snap_fontdata.valid = false;
+        string_release(snap_fonts.json);
+        string_release(snap_fontdata.json);
     }
     static void snap_invalidate_flash() {
         MuxLock lock(snap_mux);
         snap_epoch_flash++;
         snap_flash.valid = false;
+        string_release(snap_flash.json);
     }
     static void snap_invalidate_spiffs_file(const String& path) {
         snap_invalidate_flash();
@@ -3112,6 +3124,7 @@ namespace WebUI {
                 }
             }
             COMMANDS::wait(0);  //wdtFeed
+            Web_Server::ws_pump();  // 大树删除不饿死 WS 状态通道
             if (progressed == 0) {
                 break;  // 全删不动，别无限重扫
             }
@@ -4861,12 +4874,16 @@ namespace WebUI {
         return path.length() == p.length() || path[p.length()] == '/' ||
                p.endsWith("/");
     }
+    static volatile bool glyph_invalidate_pending = false;
     static void glyph_cache_invalidate(const String& pathPrefix) {
         // 字数缓存/job 与 core 0 预扫描共用，scan 锁串行化；
         // 调用方多占着 SD claim，扫描撞忙会退避释放 scan 锁，
         // 不会死等。
         MuxLock scanLock(scan_mux, 2000);
         if (!scanLock.locked) {
+            // 超时不能静默放弃失效：登记待失效，prescan
+            // 下一 tick 持 scan 锁时全量清字数缓存/job
+            glyph_invalidate_pending = true;
             font_libs_cache_valid = false;
             font_boot_done        = false;
             snap_invalidate_fonts();
@@ -5274,6 +5291,12 @@ namespace WebUI {
                     w++;
                 }
             }
+            // 尾部条目真释放容量，防旧库笔画串常驻锚住碎片
+            for (int k = w; k < font_preview_count; k++) {
+                string_release(font_preview_cache[k].path);
+                string_release(font_preview_cache[k].glyphs);
+                font_preview_cache[k].valid = false;
+            }
             font_preview_count = w;
         };
         const uint32_t previewDeadline = millis() + 3000;
@@ -5310,13 +5333,13 @@ namespace WebUI {
                     continue;
                 }
                 if (at < 0) {
-                    if (font_preview_count >= 17) {
-                        // 满时先剪 stale 再分配：旧写法直接
-                        // continue，新库永远进不了缓冲（旧卡/
-                        // 已删库的条目占满 17 个槽位不让位）
+                    // 缓冲只分配 FONT_LIB_MAX(8) 条，上限必须
+                    // 同常量：旧写死 17（17 库时代残留）会在
+                    // 8 条旧条目+新库时越界写堆、随机 abort。
+                    if (font_preview_count >= FONT_LIB_MAX) {
                         pruneStale(font_discover_incomplete);
                     }
-                    if (font_preview_count >= 17) {
+                    if (font_preview_count >= FONT_LIB_MAX) {
                         continue;
                     }
                     at = font_preview_count++;
@@ -6901,6 +6924,12 @@ namespace WebUI {
             _webserver->send(401, "application/json", "{\"status\":\"Authentication failed!\"}");
             return;
         }
+        if (sys.state == State::Cycle || sys.state == State::Hold ||
+            sys.state == State::Jog || sys.state == State::Homing) {
+            _webserver->send(409, "application/json",
+                             "{\"status\":\"运动中不能重启\"}");
+            return;
+        }
         if (!wifi_nvs_commit()) {
             // 刷盘失败还重启等于把刚保存的设置丢掉且假报成功
             _webserver->send(500, "application/json",
@@ -7134,6 +7163,13 @@ namespace WebUI {
             return;  // handler 在等 scan 锁，预扫描不插队抢锁
         }
         MuxLock  scanLock(scan_mux);
+        if (glyph_invalidate_pending) {
+            glyph_invalidate_pending = false;
+            glyph_cache_ensure_loaded();
+            for (auto& e : glyph_cache) e.valid = false;
+            glyph_cache_dirty = true;
+            if (glyph_job.active) { glyph_job.active = false; glyph_job_clear_persist(); }
+        }
         uint32_t now = millis();
         if (!roundActive && (int32_t)(now - nextHotplugMs) >= 0) {
             SDState live = get_sd_state(false);
@@ -7324,6 +7360,7 @@ namespace WebUI {
                 }
                 break;
         }
+        scratch_trim(json);  // 阶段末释放大 JSON 容量，保 largest
         if (build.busy) {
             nextStageMs = millis() + 500;  // 挂载/解析中，稍后重试本阶段
             return;
@@ -7340,7 +7377,7 @@ namespace WebUI {
         if (stage < 4) {
             // 阶段间歇 200ms：回 handle() 正常循环服务
             // HTTP/WS 并让出 CPU，阶段不背靠背连跑
-            nextStageMs = millis() + 800;  // 阶段间歇错峰
+            nextStageMs = millis() + 200;  // 阶段间歇错峰（提速：800->200）
             return;
         }
         roundActive = false;

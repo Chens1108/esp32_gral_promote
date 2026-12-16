@@ -70,11 +70,12 @@ void grbl_sendf(uint8_t client, const char* format, ...) {
     va_list copy;
     va_start(arg, format);
     va_copy(copy, arg);
-    size_t len = vsnprintf(NULL, 0, format, arg);
+    size_t len = vsnprintf(NULL, 0, format, copy);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
         temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
+            va_end(arg);
             return;
         }
     }
@@ -103,11 +104,12 @@ void grbl_msg_sendf(uint8_t client, MsgLevel level, const char* format, ...) {
     va_list copy;
     va_start(arg, format);
     va_copy(copy, arg);
-    size_t len = vsnprintf(NULL, 0, format, arg);
+    size_t len = vsnprintf(NULL, 0, format, copy);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
         temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
+            va_end(arg);
             return;
         }
     }
@@ -133,11 +135,12 @@ void grbl_notifyf(const char* title, const char* format, ...) {
     va_list copy;
     va_start(arg, format);
     va_copy(copy, arg);
-    size_t len = vsnprintf(NULL, 0, format, arg);
+    size_t len = vsnprintf(NULL, 0, format, copy);
     va_end(copy);
     if (len >= sizeof(loc_buf)) {
         temp = new (std::nothrow) char[len + 1];  // 堆不足丢日志不 abort
         if (temp == NULL) {
+            va_end(arg);
             return;
         }
     }

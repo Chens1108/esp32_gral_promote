@@ -455,14 +455,13 @@ bool sd_release_claim(SDState expected) {
     bool ok = false;
     portENTER_CRITICAL(&sd_mux);
     if (sd_state == expected) {
+        // 容量失效必须在置 Idle 前、同一临界区内：否则
+        // 另一任务立刻 claim 并读到旧容量缓存
+        if (expected == SDState::BusyUploading) sd_space_valid = false;
         sd_state = SDState::Idle;
         ok       = true;
     }
     portEXIT_CRITICAL(&sd_mux);
-    if (ok && expected == SDState::BusyUploading) {
-        // 上传后容量变了，让容量缓存失效，下次列表重新算 used
-        sd_space_valid = false;
-    }
     // 释放时故意不刷新探活时刻：这里不知道刚才的操作是成功
     // 还是因卡断开失败。无条件刷新会让失效挂载永远轮不到
     // 探活卸载重挂；探活时刻只由真探活/挂载成功刷新。
