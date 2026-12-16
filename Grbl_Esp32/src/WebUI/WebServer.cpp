@@ -559,6 +559,11 @@ namespace WebUI {
     // 回 404 假报文件不存在（kuaile latin/medians 404 元凶：
     // 预扫描 6s 计数切片占着卡，handler 等不到 claim）。
     static volatile int      sd_claim_waiting = 0;
+    // 笔画抽字请求正在等 SD（/fonts/glyphs）：优先级最高，
+    // 后台字数/预览/发现/目录扫描见到立刻让出本切片放
+    // claim，预扫描也不开新阶段插队。用户急着打印时笔画
+    // 数据先行，后台慢扫等它拿完卡再续（进度不丢）。
+    static volatile int      stroke_waiting = 0;
     static volatile uint32_t font_upload_quiet_until = 0;
     static volatile uint32_t last_http_ms = 0;
     // WS 已连接客户端数（core1 事件回调增减，core0 只读）。
@@ -595,8 +600,8 @@ namespace WebUI {
         // 次要字体预览永远「未加载」。同核网页优先级更高，
         // 请求本就先跑，扫描在间隙推进即可。
         return in_prescan_task() &&
-               (scan_handler_waiting > 0 || sd_upload_claim_waiting ||
-                sd_claim_waiting > 0);
+               (stroke_waiting > 0 || scan_handler_waiting > 0 ||
+                sd_upload_claim_waiting || sd_claim_waiting > 0);
     }
     static void scan_wait_http() {
         if (!in_prescan_task()) return;
@@ -1752,7 +1757,7 @@ namespace WebUI {
     // 那份；wantPath 不存在/非目录时 notDir=true，handler 回
     // 404（与旧行为一致）。wantPath 排队首先扫，超上限时它
     // 也保证有快照。
-    static SnapBuild build_sd_tree(const String& wantPath, String& out, bool waitClaim, bool& notDir);
+    static SnapBuild build_sd_tree(const String& wantPath, String& out, bool waitClaim, bool& notDir, bool dirOnly = true);
 #    endif
 #    ifndef ENABLE_SD_CARD
     // /files 的 Flash 删/传不在 SD 守卫内，无 SD 构建时失效为空操作
@@ -3228,7 +3233,7 @@ namespace WebUI {
             return;
         }
         if (!force && font_rescan_pending()) {
-            font_apply_pending_rescan(true, 2500);  // 只扫待扫的那个库
+            font_apply_pending_rescan(true, 800);  // 只扫待扫的那个库
         }
         // 快照无 TTL，但忙/拔卡状态要实时：书写/上传中回 busy
         // （网页保留已知库列表），不拿旧快照冒充空闲。
@@ -3848,7 +3853,8 @@ namespace WebUI {
     // 深度 8、路径 160 字符；超限该目录 truncated=true 且不
     // 再向下扫，缺快照的目录下次访问时以它为队首重扫整树。
     static SnapBuild build_sd_tree(const String& wantPath, String& out,
-                                   bool waitClaim, bool& notDir) {
+                                   bool waitClaim, bool& notDir,
+                                   bool dirOnly) {
         notDir          = false;
         out             = "";
         snap_sd_ensure();
@@ -3923,7 +3929,13 @@ namespace WebUI {
             }
         }
         enqueue(wantPath, wantPath == "/" ? 0 : wantDepth);
-        enqueue("/", 0);
+        if (!dirOnly) {
+            enqueue("/", 0);
+        }
+        // dirOnly（默认）：只扫当前这一个目录的条目列表，
+        // 不递归子目录。开机预扫描只扫根目录，进子目录时
+        // handler 再扫那一层；旧整树递归一阶段占 claim+
+        // scan 锁数秒，慢卡上网页/笔画请求全排队超时。
         // 增量对比直接查当前快照（snap 锁内短暂比对），不再
         // 整份拷出 oldDirs：三份整树 JSON（当前+旧拷贝+stage）
         // 常驻是 largest 只剩 3KB 的主因之一。
@@ -3934,7 +3946,8 @@ namespace WebUI {
         int totalScanned  = 0;
         // 预扫描整树上限 4s（handler 手动刷新 8s）：旧 8s
         // 一阶段占 claim+scan 锁，网页打开先等它扫完。
-        const uint32_t treeDeadline = millis() + (waitClaim ? 8000 : 4000);
+        const uint32_t treeDeadline =
+            millis() + (dirOnly ? 2000 : (waitClaim ? 8000 : 4000));
         int dirsChanged   = 0, dirsSame = 0;
         static String json;   // 函数作用域声明，扫完在尾部真释放
         static String child;
@@ -4000,7 +4013,7 @@ namespace WebUI {
                     json += ",\"dir\":";
                     json += isDir ? "true" : "false";
                     json += "}";
-                    if (isDir) {
+                    if (isDir && !dirOnly) {
                         child = path;
                         if (path != "/") child += "/";
                         // append name segment without temp String
@@ -4073,7 +4086,34 @@ namespace WebUI {
             // 目录表（甚至 stageCount=0 的空表）会盖掉上一
             // 份完整快照，网页 11 分钟内一直看空/残缺列表。
             // 本次 out 照常回给 handler，只是不进快照。
-            if (stageDirs && sdEpoch == snap_epoch_sd &&
+            if (dirOnly && stageDirs && snap_sd_dirs &&
+                sdEpoch == snap_epoch_sd && !treeTruncated &&
+                !rootFailed && stageCount > 0) {
+                // 只更新本次扫的这一个目录快照，其余目录旧
+                // 快照保留（进子目录时再单独刷新那一层），
+                // 不整表换入把子目录缓存全清掉。
+                for (int k = 0; k < stageCount; k++) {
+                    SdDirSnap* slot = snap_sd_find(stageDirs[k].path);
+                    if (!slot && snap_sd_dir_count < SD_SNAP_DIR_MAX) {
+                        slot = &snap_sd_dirs[snap_sd_dir_count++];
+                    }
+                    if (!slot) {
+                        for (int i = 0; i < snap_sd_dir_count; i++) {
+                            if (!snap_sd_dirs[i].snap.valid) {
+                                slot = &snap_sd_dirs[i];
+                                break;
+                            }
+                        }
+                        if (!slot && snap_sd_dir_count > 0) {
+                            slot = &snap_sd_dirs[snap_sd_dir_count - 1];
+                        }
+                    }
+                    if (slot) {
+                        slot->path = stageDirs[k].path;
+                        slot->snap = stageDirs[k].snap;
+                    }
+                }
+            } else if (stageDirs && sdEpoch == snap_epoch_sd &&
                 !treeTruncated && !rootFailed && stageCount > 0) {
                 for (int i = 0; snap_sd_dirs && i < snap_sd_dir_count; i++) {
                     bool found = false;
@@ -5686,7 +5726,7 @@ namespace WebUI {
             return;
         }
         if (font_rescan_pending()) {
-            font_apply_pending_rescan(true, 2500);  // 单库更新含预览重抽
+            font_apply_pending_rescan(true, 800);  // 单库更新含预览重抽
         }
         bool    claimed = false;
         SDState state   = claim_sd_for_build(true, claimed);
@@ -5735,7 +5775,7 @@ namespace WebUI {
             return;
         }
         if (!force && font_rescan_pending()) {
-            font_apply_pending_rescan(true, 2500);  // 只扫待扫的那个库
+            font_apply_pending_rescan(true, 800);  // 只扫待扫的那个库
         }
         SDState live = get_sd_state(false);
         if (!force && (live == SDState::BusyPrinting ||
@@ -5759,7 +5799,7 @@ namespace WebUI {
             return;
         }
         String&   json = build_scratch;
-        SnapBuild build = build_fonts_json(json, force, true);
+        SnapBuild build = build_fonts_json(json, force, true, 600);  // handler 只短数一截，其余后台慢扫续
         snap_store(snap_fonts, json, build);
         _webserver->sendHeader("Cache-Control", "no-cache");
         web_send_reliable(_webserver, 200, "application/json", json);
@@ -5831,13 +5871,14 @@ namespace WebUI {
             // 上传/删库只重抽签名变的那个库。
             // largest <8KB 时不抽预览：抽字要分配 value/JSON，
             // 碎片堆上只会读错重试并堵 scan 锁；预览下轮补。
-            if (force || heap_largest() >= 8192) {
+            if ((force || heap_largest() >= 8192) &&
+                !(in_prescan_task() && stroke_waiting > 0)) {
                 // 预览预算：网页在场只给 700ms（续抽下轮续），
                 // 无客户端上电给 2.5s 尽快抽完。旧写法每轮
                 // 预览 3s+计数 6s+发现 2.5s 一阶段占卡十余
                 // 秒，网页请求全超时/404。
                 uint32_t pvBudget = in_prescan_task()
-                    ? (ws_connected_count > 0 ? 700u : 2500u) : 1000u;
+                    ? (ws_connected_count > 0 ? 500u : 1200u) : 1000u;
                 ensure_font_preview(libs, libCount, force,
                                     onlyQueue, onlyCount, pvBudget);
             }
@@ -5889,9 +5930,14 @@ namespace WebUI {
             // 先完成进缓存，不被 fontdata 的 1MB+ 大片堵在
             // 后面显示 0），数完一片预算还有余就接着数下一片。
             uint32_t effBudget = countBudgetMs;
-            if (in_prescan_task() && ws_connected_count > 0 &&
-                effBudget > 1500) {
-                effBudget = 1500;  // 网页在场短切片，请求间隙推进
+            if (in_prescan_task()) {
+                // 字数后台慢扫：小切片+长间隔（间隔见
+                // prescan_tick），占空比压到两成上下，不抢
+                // CPU/SD 让网页与笔画请求超时。进度持久化
+                // 续数，慢扫不丢进度；急用笔画走抽字优先。
+                uint32_t cap = ws_connected_count > 0 ? 400u : 800u;
+                if (effBudget > cap) effBudget = cap;
+                if (stroke_waiting > 0) effBudget = 0;
             }
             if (!force && heap_largest() < 8192 && effBudget > 500) {
                 effBudget = 500;  // 低堆短切片，尽快放 scan 锁给网页
@@ -6257,7 +6303,9 @@ namespace WebUI {
             return;
         }
         bool claimed = false;
-        claim_sd_wait(SDState::BusyReading, claimed, 3000);
+        stroke_waiting++;  // 笔画优先：后台扫描立刻让出 SD
+        claim_sd_wait(SDState::BusyReading, claimed, 5000);
+        stroke_waiting--;
         if (!claimed) {
             _webserver->send(503, "application/json", "{\"status\":\"SD busy or not present\"}");
             return;
@@ -7446,8 +7494,9 @@ namespace WebUI {
             prescan_pause_clear();  // 暂停清 scanning，见 helper
             return;
         }
-        if (scan_handler_waiting > 0 || sd_claim_waiting > 0) {
-            return;  // handler 在等 scan 锁/SD claim，预扫描不插队
+        if (stroke_waiting > 0 || scan_handler_waiting > 0 ||
+            sd_claim_waiting > 0) {
+            return;  // 笔画/handler 在等 SD，预扫描不开新阶段插队
         }
         MuxLock  scanLock(scan_mux);
         if (glyph_invalidate_pending) {
@@ -7552,7 +7601,7 @@ namespace WebUI {
             // 让行、计数中途 scan_yield 也会整片让出，长预算
             // 不堵网页。
             bool done = font_apply_pending_rescan(
-                false, ws_connected_count > 0 ? 1500 : 6000);
+                false, ws_connected_count > 0 ? 400 : 800);
             if (done) {
                 prescan_set(false, -1, 100);
             }
@@ -7561,7 +7610,7 @@ namespace WebUI {
                            "[MSG:Font lib rescan done]\r\n");
             } else {
                 nextFontRescanMs =
-                    millis() + (snap_glyphs_pending() ? 100 : 2000);
+                    millis() + (snap_glyphs_pending() ? 1500 : 2000);
             }
             return;
         }
@@ -7622,8 +7671,8 @@ namespace WebUI {
                         : stage == 2 ? 55 : 70);
         switch (stage) {
             case 0:
-                // 整树递归预扫描，全部子目录快照一次刷好
-                build = build_sd_tree("/", json, false, notDir);
+                // 只扫根目录一层，不递归整树（子目录进时再扫）
+                build = build_sd_tree("/", json, false, notDir, true);
                 break;
             case 1:
                 build = build_flash_json(json);
@@ -7641,7 +7690,7 @@ namespace WebUI {
                 // 不堵请求。handler 轮询仍 2.5s/请求。
                 build = build_fonts_json(
                     json, false, false,
-                    ws_connected_count > 0 ? 1500 : 6000);
+                    ws_connected_count > 0 ? 400 : 800);
                 if (!build.busy) {
                     snap_store(snap_fonts, json, build);
                     if (build.glyphsPending && glyph_job.active &&
@@ -7699,7 +7748,7 @@ namespace WebUI {
         // 被续数跳过了）；完整周期轮隔 10 分钟且只扫 SD
         // 整树/Flash；未挂载 60s 后重试认卡（只试挂载）。
         nextRoundMs = millis() + (roundFontsPending
-                                      ? (ws_connected_count > 0 ? 400 : 100)
+                                      ? (ws_connected_count > 0 ? 2000 : 1000)
                                   : fontsOnly && !roundFontsPending ? 2000
                                   : roundFontsIncomplete ? 2000
                                   : wasFontsOnly && roundMounted ? 100
