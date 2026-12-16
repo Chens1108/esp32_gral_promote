@@ -1238,7 +1238,7 @@
               <button type="button" class="btn" id="btnFontLibRefresh">刷新</button>
             </div>
             <input type="file" id="fontLibFolderInput" webkitdirectory hidden />
-            <input type="file" id="fontLibFilesInput" accept=".json" multiple hidden />
+            <input type="file" id="fontLibFilesInput" accept=".json,.gz" multiple hidden />
             <div class="cap-wrap" id="fontUpWrap" hidden>
               <div class="cap-track"><div class="cap-fill" id="fontUpFill"></div></div>
               <div class="cap-text" id="fontUpText"></div>
@@ -8722,7 +8722,7 @@
             if (!document.hidden) {
               const st = await fetchPrescan();
               renderPrescanBadge();
-              delay = st.scanning ? 1000 : 3000;
+              delay = st.scanning ? 1000 : 15000;
             }
           } catch (e) {
             prescanBadge.style.display = "none";
@@ -9030,8 +9030,10 @@
       // 只有手动刷新、删/加字体库、上传 G-code、删文件、
       // 拔插卡才失效重读一次
       function clearSdFileCache() {
-        for (const k of Array.from(fileListCache.keys())) {
-          if (k.startsWith("sd|")) fileListCache.delete(k);
+        // 不清掉等下次进入现读：保留旧列表显示，后台刷新
+        // 一次整树缓存（上传 G-code/加删字体库时触发）。
+        if (typeof prefetchFileCache === "function") {
+          prefetchFileCache(true);
         }
       }
       const FILE_TEXT_EXT = /\.(gcode|nc|txt|json|ya?ml|md|log|cfg|ini|html?|css|js)$/i;
@@ -9169,6 +9171,67 @@
         }
         renderFileList(src, dir, r, false);
       }
+
+      // 打开网页就后台预填全部目录缓存（读固件上电快照）：
+      // 进机器页/切 SD↔Flash/进出子目录只渲染缓存，不发
+      // 请求、不出现「正在读取」。force 时整树刷新一次。
+      let prefetching = false, prefetchQueuedForce = false;
+      async function prefetchFileCache(force) {
+        if (prefetching) {
+          if (force) prefetchQueuedForce = true;
+          return;
+        }
+        prefetching = true;
+        try {
+          const queue = ["/"];
+          const seen = new Set(queue);
+          while (queue.length && seen.size <= 32) {
+            const dir = queue.shift();
+            const key = "sd|" + dir;
+            if (force || !fileListCache.has(key)) {
+              const r = await Backend.listFiles("sd", dir, !!force);
+              const d = r.data || {};
+              if (r.ok && d.mounted !== false && !d.busy) {
+                fileListCache.set(key, r);
+                if (fileSrc === "sd" && fileDir === dir) {
+                  renderFileList("sd", dir, r, true);
+                }
+              } else if (d.mounted === false) {
+                break;
+              }
+            }
+            const cur = fileListCache.get(key);
+            const files = cur && cur.data
+              ? (cur.data.files || cur.data.data || []) : [];
+            for (const f of files) {
+              if (!f.dir) continue;
+              const rel = String(f.path || f.name || "")
+                .replace(/^\//, "").replace(/\/$/, "");
+              if (!rel || rel.toLowerCase()
+                  === "system volume information") continue;
+              const sub = dir === "/" && !rel.includes("/")
+                ? "/" + rel + "/"
+                : "/" + rel + "/";
+              if (!seen.has(sub)) { seen.add(sub); queue.push(sub); }
+            }
+          }
+          if (force || !fileListCache.has("flash|/")) {
+            const r = await Backend.listFiles("flash", "/", !!force);
+            if (r.ok && !(r.data || {}).busy) {
+              fileListCache.set("flash|/", r);
+              if (fileSrc === "flash") {
+                renderFileList("flash", "/", r, true);
+              }
+            }
+          }
+        } catch (e) { /* 未连固件时静默，进机器页再读 */ }
+        prefetching = false;
+        if (prefetchQueuedForce) {
+          prefetchQueuedForce = false;
+          prefetchFileCache(true);
+        }
+      }
+      setTimeout(() => prefetchFileCache(false), 800);
       function renderFileList(src, dir, r, fromCache) {
         const listEl = $("fileList");
         const hint = $("fileHint");
@@ -9953,12 +10016,13 @@
         const picked = new Map();
         for (const f of fileList) {
           const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
-          const parts = rel.split("/");
-          const base = parts[parts.length - 1];
+          const parts = rel.split("/").filter(Boolean);
+          const base = (parts[parts.length - 1] || "").toLowerCase();
           let target = null;
           if (base === "latin.json" || base === "latin.json.gz") target = base;
           else if (/^[2-9]\.json(\.gz)?$/.test(base)
-              && (parts.length < 2 || parts[parts.length - 2] === "medians")) {
+              && (parts.length < 2
+                || parts[parts.length - 2].toLowerCase() === "medians")) {
             target = "medians/" + base;
           }
           if (target) {
@@ -9975,6 +10039,11 @@
         return picked;
       }
       async function uploadFontLib(fileList) {
+        // 先同步快照：input.files 是 live FileList，change 处理器
+        // 随即 e.target.value="" 会把它清空；本函数先 await
+        // waitPrescan 再 pick，拿到的是空列表，误报没找到字体
+        // 文件（xingkai 成功后加 waitPrescan 引入，kaiti2 起复现）
+        fileList = Array.from(fileList || []);
         // 入口同步占锁：旧写法等 waitPrescan/确认弹窗/
         // ensureSdDir 全过完才置位，等待期间二次选文件能
         // 再进来一份，两份上传抢 SD/同一 tmp 文件
@@ -10002,7 +10071,8 @@
         const picked = pickFontFiles(fileList);
         if (pickFontDup) log("warn", "有 " + pickFontDup + " 个重名分片，只取第一个");
         if (!picked.size) {
-          log("err", "没找到字体文件，选字体库文件夹或 9 个 json");
+          log("err", "没找到字体文件（选了 " + fileList.length
+            + " 个文件），选解压后的字体库文件夹或 9 个 json");
           return;
         }
         for (const [rel, f] of picked) {
@@ -10092,19 +10162,23 @@
       $("btnFontLibFiles").addEventListener("click",
         fontUploadClick("fontLibFilesInput"));
       $("fontLibFolderInput").addEventListener("change", (e) => {
+        // 先快照再清 value：files 是 live FileList，清 value
+        // 会连带清空传给 async uploadFontLib 的列表
+        const files = Array.from(e.target.files || []);
+        e.target.value = "";
         // 文件夹名作默认库名（未填时）
-        const first = e.target.files[0];
+        const first = files[0];
         if (first && first.webkitRelativePath && !$("fontLibName").value.trim()) {
           $("fontLibName").value = first.webkitRelativePath.split("/")[0];
         }
-        uploadFontLib(e.target.files).catch((err) =>
+        uploadFontLib(files).catch((err) =>
           log("err", "字体库上传失败：" + (err && err.message ? err.message : err)));
-        e.target.value = "";
       });
       $("fontLibFilesInput").addEventListener("change", (e) => {
-        uploadFontLib(e.target.files).catch((err) =>
-          log("err", "字体库上传失败：" + (err && err.message ? err.message : err)));
+        const files = Array.from(e.target.files || []);
         e.target.value = "";
+        uploadFontLib(files).catch((err) =>
+          log("err", "字体库上传失败：" + (err && err.message ? err.message : err)));
       });
 
       /* ---------------- WiFi 配置 ---------------- */
