@@ -246,7 +246,7 @@ namespace WebUI {
                 result += "]\r\n[MSG:";
             }
             result += "Mode=AP:SSID=";
-            wifi_config_t conf;
+            wifi_config_t conf = {};
             esp_wifi_get_config(WIFI_IF_AP, &conf);
             // ssid 是定长 33 字节数组，32 字节满长时不保证有
             // 结尾 \0，按 ssid_len 有界构造，旧写法当 C 字符串
@@ -517,6 +517,9 @@ namespace WebUI {
         int32_t IP       = wifi_sta_ip->get();
         int32_t GW       = wifi_sta_gateway->get();
         int32_t MK       = wifi_sta_netmask->get();
+        if (IP_mode == DHCP_MODE) {
+            WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);  // clear stale static
+        }
         //if not DHCP
         if (IP_mode != DHCP_MODE) {
             IPAddress ip(IP), mask(MK), gateway(GW);
@@ -607,8 +610,8 @@ namespace WebUI {
 
         int32_t   IP = wifi_ap_ip->get();
         IPAddress ip(IP);
-        if ((uint32_t)ip == 0) {
-            ip.fromString(DEFAULT_AP_IP);  // 0.0.0.0 配 AP 会让热点无地址
+        if ((uint32_t)ip == 0 || ip[3] == 0 || ip[3] == 255) {
+            ip.fromString(DEFAULT_AP_IP);  // network/broadcast addr unusable as AP IP (/24)
         }
         IPAddress mask;
         mask.fromString(DEFAULT_AP_MK);
@@ -628,6 +631,7 @@ namespace WebUI {
             esp_wifi_set_ps(WIFI_PS_NONE);
             if (!WiFi.softAPConfig(ip, ip, mask)) {
                 grbl_sendf(CLIENT_ALL, "[MSG:AP IP config failed, ip %s]\r\n", WiFi.softAPIP().toString().c_str());
+                return false;  // do not report success at wrong IP
             }
             grbl_sendf(CLIENT_ALL,
                        "\n[MSG:Local access point %s started, %s, channel %d]\r\n",
@@ -664,7 +668,7 @@ namespace WebUI {
     /**
      * begin WiFi setup
      */
-    void WiFiConfig::begin() {
+    bool WiFiConfig::begin() {
         // 烧录新固件后 AP 密码恢复默认 12345678：NVS 存编译戳，
         // 戳与本次固件不一致（刚烧录/首次）就擦 AP/Password 键，
         // load() 后回落 DEFAULT_AP_PWD。同固件重启/改密码后重启
@@ -680,7 +684,7 @@ namespace WebUI {
                 nvs_set_str(Setting::_handle, "AP/PwdBuild", buildStamp);
                 if (nvs_commit(Setting::_handle) == ESP_OK) {
                     wifi_ap_password->load();
-                    grbl_send(CLIENT_ALL, "[MSG:AP password reset to default 12345678]\\r\\n");
+                    grbl_send(CLIENT_ALL, "[MSG:AP password reset to default 12345678]\r\n");
                 }
             }
         }
@@ -697,20 +701,23 @@ namespace WebUI {
         //Get hostname
         _hostname       = wifi_hostname->get();
         int8_t wifiMode = wifi_radio_mode->get();
+        bool   ok       = false;
         if (wifiMode == ESP_WIFI_AP) {
-            StartAP();
-            //start services
-            wifi_services.begin();
+            ok = StartAP();
         } else if (wifiMode == ESP_WIFI_STA) {
-            if (!StartSTA()) {
+            ok = StartSTA();
+            if (!ok) {
                 grbl_sendf(CLIENT_ALL, "[MSG:Cannot connect to %s]\r\n", wifi_sta_ssid->get());
-                StartAP();
+                ok = StartAP();
             }
-            //start services
-            wifi_services.begin();
         } else {
             WiFi.mode(WIFI_OFF);
+            return true;
         }
+        if (ok) {
+            wifi_services.begin();
+        }
+        return ok;
     }
 
     /**

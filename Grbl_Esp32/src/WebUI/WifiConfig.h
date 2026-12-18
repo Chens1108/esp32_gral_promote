@@ -101,7 +101,7 @@ namespace WebUI {
         static bool        StartSTA();
         static void        StopWiFi();
         static int32_t     getSignal(int32_t RSSI);
-        static void        begin();
+        static bool        begin();
         static void        end();
         static void        handle();
         static void        reset_settings();

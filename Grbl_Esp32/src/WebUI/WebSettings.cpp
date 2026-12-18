@@ -116,8 +116,16 @@ namespace WebUI {
             return false;
         }
         int i = 0;
+        bool inValue = false;  // value may contain '=' (passwords/tokens)
         for (char* s = parameter; *s; s++) {
-            if (*s == '=') {
+            if (*s == ' ' && inValue) {
+                // next segment only if it looks like key= ; peek ahead
+                char* eq = strchr(s + 1, '=');
+                char* sp = strchr(s + 1, ' ');
+                if (eq && (!sp || eq < sp)) inValue = false;
+            }
+            if (*s == '=' && !inValue) {
+                inValue = true;
                 if (i >= 9) {
                     return false;  // params[10] 还要留一格给结尾 NULL，超了以前直接越界写
                 }
@@ -150,6 +158,12 @@ namespace WebUI {
     }
 
     char  nullstr[1] = { '\0' };
+    bool  has_param(const char* key) {
+        for (keyval_t* p = params; p->key; p++) {
+            if (!strcasecmp(key, p->key)) return true;
+        }
+        return false;
+    }
     char* get_param(const char* key, bool allowSpaces) {
         for (keyval_t* p = params; p->key; p++) {
             if (!strcasecmp(key, p->key)) {
@@ -293,12 +307,20 @@ namespace WebUI {
     }
 
     static Error formatSpiffs(char* parameter, AuthenticationLevel auth_level) {  // ESP710
-        if (strcmp(parameter, "FORMAT") != 0) {
+        if (!parameter || strcmp(parameter, "FORMAT") != 0) {
             webPrintln("Parameter must be FORMAT");
             return Error::InvalidValue;
         }
+        if (sys.state != State::Idle) {
+            // Formatting wipes the web page/font; never while a job runs.
+            webPrintln("Busy");
+            return Error::IdleError;
+        }
         webPrint("Formatting");
-        SPIFFS.format();
+        if (!SPIFFS.format()) {
+            webPrintln("...Failed");
+            return Error::FsFailedMount;
+        }
         webPrintln("...Done");
         return Error::Ok;
     }
@@ -414,20 +436,12 @@ namespace WebUI {
         if (!split_params(parameter)) {
             return Error::InvalidValue;
         }
-        char* ts  = get_param("TS", false);
-        char* t2  = get_param("T2", false);
-        char* t1  = get_param("T1", false);
-        char* ty  = get_param("type", false);
-        Error err = notification_type->setStringValue(ty);
-        if (err == Error::Ok) {
-            err = notification_t1->setStringValue(t1);
-        }
-        if (err == Error::Ok) {
-            err = notification_t2->setStringValue(t2);
-        }
-        if (err == Error::Ok) {
-            err = notification_ts->setStringValue(ts);
-        }
+        // Only set provided keys: missing used to clear T1/T2/TS.
+        Error err = Error::Ok;
+        if (has_param("type")) err = notification_type->setStringValue(get_param("type", false));
+        if (err == Error::Ok && has_param("T1")) err = notification_t1->setStringValue(get_param("T1", false));
+        if (err == Error::Ok && has_param("T2")) err = notification_t2->setStringValue(get_param("T2", false));
+        if (err == Error::Ok && has_param("TS")) err = notification_ts->setStringValue(get_param("TS", false));
         return err;
     }
 
@@ -459,10 +473,20 @@ namespace WebUI {
 #endif
 
     static Error setSystemMode(char* parameter, AuthenticationLevel auth_level) {  // ESP444
+        if (!parameter) {
+            return Error::InvalidValue;
+        }
         parameter = trim(parameter);
         if (strcasecmp(parameter, "RESTART") != 0) {
             webPrintln("Incorrect command");
             return Error::InvalidValue;
+        }
+        if (sys.state != State::Idle && sys.state != State::Alarm) {
+            // No restart mid-job (Alarm allowed: machine already stopped,
+            // restart is a legitimate way out). restart_ESP() is void,
+            // so there is no return value to check.
+            webPrintln("Busy");
+            return Error::IdleError;
         }
         grbl_send(CLIENT_ALL, "[MSG:Restart ongoing]\r\n");
         COMMANDS::restart_ESP();
@@ -706,6 +730,10 @@ namespace WebUI {
         if (!split_params(parameter)) {
             return Error::InvalidValue;
         }
+        if (!has_param("V")) {
+            webPrintln("Missing parameter");
+            return Error::InvalidValue;  // missing V used to write empty string
+        }
         char*       sval = get_param("V", true);
         const char* spos = get_param("P", false);
         if (*spos == '\0') {
@@ -769,10 +797,14 @@ namespace WebUI {
         if ((err = openSDFile(parameter)) != Error::Ok) {
             return err;
         }
+        sd_show_mode = true;  // concurrent ok must not execute viewed lines
         SD_client = (espresponse) ? espresponse->client() : CLIENT_ALL;
         char fileLine[255];
+        int  shown = 0;
         while (readFileLine(fileLine, 255)) {
             webPrintln(fileLine);
+            if (++shown >= 2000) { webPrintln("[MSG:truncated]"); break; }
+            if ((shown & 63) == 0) COMMANDS::wait(1);
         }
         bool readFailed = sd_read_failed();  // closeFile 会清标志，先记下
         webPrintln("");
@@ -793,15 +825,15 @@ namespace WebUI {
         if ((err = openSDFile(parameter)) != Error::Ok) {
             return err;
         }
-        char fileLine[255];
-        if (!readFileLine(fileLine, 255)) {
-            //No need notification here it is just a macro
-            closeFile();
-            webPrintln("");
-            return Error::Ok;
-        }
         SD_client     = (espresponse) ? espresponse->client() : CLIENT_ALL;
         SD_auth_level = auth_level;
+        char fileLine[255];
+        if (!readFileLine(fileLine, 255)) {
+            bool readFailed = sd_read_failed();
+            closeFile();
+            webPrintln("");
+            return readFailed ? Error::FsFailedRead : Error::Ok;
+        }
         // execute the first line now; Protocol.cpp handles later ones when SD_ready_next
         report_status_message(execute_line(fileLine, SD_client, SD_auth_level), SD_client);
         report_realtime_status(SD_client);
@@ -827,6 +859,12 @@ namespace WebUI {
         String path = parameter;
         if (parameter[0] != '/') {
             path = "/" + path;
+        }
+        if (sd_path_bad(path.c_str()) || path == "/fonts" || path == "/gcode" ||
+            path.startsWith("/fonts/") || path.startsWith("/fontdata")) {
+            sd_release_claim(SDState::BusyParsing);
+            webPrintln("Protected path");
+            return Error::InvalidValue;
         }
         Error  result   = Error::Ok;
         File   file2del = SD.open(path);
@@ -1060,8 +1098,7 @@ namespace WebUI {
                 return Error::WifiFailBegin;
 
 #    else
-                wifi_config.begin();
-                return Error::Ok;
+                return wifi_config.begin() ? Error::Ok : Error::WifiFailBegin;
 #    endif
             case ESP_BT:
 #    if !defined(ENABLE_BLUETOOTH)

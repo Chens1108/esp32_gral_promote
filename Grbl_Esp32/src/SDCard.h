@@ -70,7 +70,8 @@ enum class SDState : uint8_t {
     BusyReading   = 5,
 };
 
-extern bool                       SD_ready_next;  // Grbl has processed a line and is waiting for another
+extern bool                       SD_ready_next;
+extern bool                       sd_show_mode;  // ESP221 viewing: ok must not advance/execute the file  // Grbl has processed a line and is waiting for another
 extern uint8_t                    SD_client;
 extern WebUI::AuthenticationLevel SD_auth_level;
 
@@ -100,6 +101,7 @@ void sd_last_mount_error_copy(char* out, size_t cap);
 void     sd_space_invalidate();
 // 脱机读是否因读错误/超长行停机（区别于正常 EOF）
 bool     sd_read_failed();
+bool     sd_path_bad(const char* path);
 // 脱机文件是否还开着（停止关文件后 ok 报告不再置 ready_next）
 bool     sd_file_open();
 // 开机后台挂载：System 初始化（user_outputs 已置高）后调用，

@@ -45,20 +45,39 @@ namespace Motors {
 #    define RC_SERVO_CAL_MAX_DEFAULT 1.0
 #endif
         char* setting_cal_min = (char*)malloc(20);
-        sprintf(setting_cal_min, "%c/RcServo/Cal/Min", report_get_axis_letter(_axis_index));  //
-        rc_servo_cal_min =
-            new FloatSetting(EXTENDED, WG, NULL, setting_cal_min, RC_SERVO_CAL_MIN_DEFAULT, 0.5, 2.0);
-
         char* setting_cal_max = (char*)malloc(20);
-        sprintf(setting_cal_max, "%c/RcServo/Cal/Max", report_get_axis_letter(_axis_index));  //
+        if (!setting_cal_min || !setting_cal_max) {
+            // OOM: sprintf into NULL would crash; disable this servo instead.
+            free(setting_cal_min);
+            free(setting_cal_max);
+            _disabled = true;
+            grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "RcServo: out of memory, servo disabled");
+            return;
+        }
+        snprintf(setting_cal_min, 20, "%c/RcServo/Cal/Min", report_get_axis_letter(_axis_index));
+        rc_servo_cal_min =
+            new (std::nothrow) FloatSetting(EXTENDED, WG, NULL, setting_cal_min, RC_SERVO_CAL_MIN_DEFAULT, 0.5, 2.0);
+        snprintf(setting_cal_max, 20, "%c/RcServo/Cal/Max", report_get_axis_letter(_axis_index));
         rc_servo_cal_max =
-            new FloatSetting(EXTENDED, WG, NULL, setting_cal_max, RC_SERVO_CAL_MAX_DEFAULT, 0.5, 2.0);
+            new (std::nothrow) FloatSetting(EXTENDED, WG, NULL, setting_cal_max, RC_SERVO_CAL_MAX_DEFAULT, 0.5, 2.0);
+        if (!rc_servo_cal_min || !rc_servo_cal_max) {
+            _disabled = true;
+            grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "RcServo: out of memory, servo disabled");
+            return;
+        }
 
         rc_servo_cal_min->load();
         rc_servo_cal_max->load();
 
         read_settings();
         _channel_num = sys_get_next_PWM_chan_num();
+        if ((int)_channel_num < 0 || (int)_channel_num > 7) {
+            // -1 = out of PWM channels; ledcSetup(-1) would corrupt another
+            // channel. Disable: no attach, no update task.
+            _disabled = true;
+            grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "RcServo: no PWM channel, servo disabled");
+            return;
+        }
         ledcSetup(_channel_num, SERVO_PULSE_FREQ, SERVO_PULSE_RES_BITS);
         ledcAttachPin(_pwm_pin, _channel_num);
         _current_pwm_duty = 0;
@@ -79,6 +98,9 @@ namespace Motors {
     }
 
     void RcServo::_write_pwm(uint32_t duty) {
+        if ((int)_channel_num < 0 || (int)_channel_num > 7) {
+            return;  // disabled in init(); set_disable(false) must not revive a bad channel
+        }
         // to prevent excessive calls to ledcWrite, make sure duty has changed
         if (duty == _current_pwm_duty) {
             return;
@@ -90,6 +112,10 @@ namespace Motors {
 
     // sets the PWM to zero. This allows most servos to be manually moved
     void RcServo::set_disable(bool disable) {
+        if (!rc_servo_cal_min || !rc_servo_cal_max) {
+            _disabled = true;  // init OOM: never revive into read_settings() null deref
+            return;
+        }
         _disabled = disable;
         if (_disabled) {
             _write_pwm(0);
@@ -102,7 +128,7 @@ namespace Motors {
             axis_settings[_axis_index]->home_mpos->get() * axis_settings[_axis_index]->steps_per_mm->get();  // convert to steps
 
         set_location();   // force the PWM to update now
-        vTaskDelay(750);  // give time to move
+        vTaskDelay(pdMS_TO_TICKS(750));  // give time to move (was 750 ticks, tick-rate dependent)
         return false;     // Cannot be homed in the conventional way
     }
 
@@ -112,7 +138,7 @@ namespace Motors {
         uint32_t servo_pulse_len;
         float    servo_pos, mpos, offset;
 
-        if (_disabled)
+        if (_disabled || !rc_servo_cal_min || !rc_servo_cal_max)
             return;
 
         read_settings();
@@ -122,10 +148,26 @@ namespace Motors {
         offset    = 0;  // gc_state.coord_system[axis_index] + gc_state.coord_offset[axis_index];  // get the current axis work offset
         servo_pos = mpos - offset;  // determine the current work position
 
-        // determine the pulse length
-        servo_pulse_len = (uint32_t)mapConstrain(
-            servo_pos, limitsMinPosition(_axis_index), limitsMaxPosition(_axis_index), _pwm_pulse_min, _pwm_pulse_max);
+        // Map over 0..max_travel directly: limitsMin/MaxPosition depend on
+        // the homing-dir mask bit, so clearing $23 Z would flip the range
+        // to -8..0 and pin the pen at one endpoint with no warning.
+        float travel = axis_settings[_axis_index]->max_travel->get();
+        if (!(travel > 0.0f)) {
+            travel = 8.0f;
+        }
+        servo_pulse_len = (uint32_t)mapConstrain(servo_pos, 0.0f, travel, _pwm_pulse_min, _pwm_pulse_max);
 
+        // Final clamp in timer counts, NOT microseconds: SERVO_MIN_PULSE
+        // is 1000us in counts (~3276 at 50Hz/16bit), SERVO_MAX_PULSE is
+        // 2000us. Clamping to 500..2500 counts capped pen-down at ~763us.
+        // Allow 500us..2500us: counts = MIN/2 .. MAX+MIN/2.
+        const uint32_t pulse_lo = SERVO_MIN_PULSE / 2;
+        const uint32_t pulse_hi = SERVO_MAX_PULSE + SERVO_MIN_PULSE / 2;
+        if (servo_pulse_len < pulse_lo) {
+            servo_pulse_len = pulse_lo;
+        } else if (servo_pulse_len > pulse_hi) {
+            servo_pulse_len = pulse_hi;
+        }
         _write_pwm(servo_pulse_len);
     }
 

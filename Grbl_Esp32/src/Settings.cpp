@@ -177,7 +177,6 @@ Error IntSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -295,7 +294,6 @@ Error AxisMaskSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -413,7 +411,6 @@ Error FloatSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -492,6 +489,9 @@ void StringSetting::setDefault() {
 }
 
 Error StringSetting::setStringValue(char* s) {
+    if (!s) {
+        return Error::InvalidValue;  // strlen(NULL) below would crash
+    }
     // min/max 独立生效：旧写法任一为 0 就全不查，超长 SSID/密码能落盘
     if ((_minLength > 0 && (int)strlen(s) < _minLength) ||
         (_maxLength > 0 && (int)strlen(s) > _maxLength)) {
@@ -522,7 +522,6 @@ Error StringSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -652,7 +651,6 @@ Error EnumSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -715,15 +713,29 @@ void FlagSetting::setDefault() {
 }
 
 Error FlagSetting::setStringValue(char* s) {
+    if (!s) {
+        return Error::InvalidValue;
+    }
     s         = trim(s);
     Error err = check(s);
     if (err != Error::Ok) {
         return err;
     }
+    // Explicit vocabulary only: any unrecognized string used to silently
+    // become false (a typo in $22=onn disabled homing with an "ok").
+    bool newValue;
+    if ((strcasecmp(s, "on") == 0) || (strcasecmp(s, "true") == 0) || (strcasecmp(s, "enabled") == 0) ||
+        (strcasecmp(s, "yes") == 0) || (strcasecmp(s, "1") == 0)) {
+        newValue = true;
+    } else if ((strcasecmp(s, "off") == 0) || (strcasecmp(s, "false") == 0) || (strcasecmp(s, "disabled") == 0) ||
+               (strcasecmp(s, "no") == 0) || (strcasecmp(s, "0") == 0)) {
+        newValue = false;
+    } else {
+        return Error::InvalidValue;
+    }
     bool   prevCurrent = _currentValue;
     int8_t prevStored  = _storedValue;
-    _currentValue      = (strcasecmp(s, "on") == 0) || (strcasecmp(s, "true") == 0) || (strcasecmp(s, "enabled") == 0) ||
-                    (strcasecmp(s, "yes") == 0) || (strcasecmp(s, "1") == 0);
+    _currentValue      = newValue;
     // _storedValue is -1, 0, or 1
     // _currentValue is 0 or 1
     if (_storedValue != (int8_t)_currentValue) {
@@ -744,7 +756,6 @@ Error FlagSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 const char* FlagSetting::getDefaultString() {
@@ -838,7 +849,6 @@ Error IPaddrSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
-    check(NULL);
     return Error::Ok;
 }
 
@@ -877,6 +887,12 @@ bool Coordinates::load() {
     memset(_currentValue, 0, sizeof(_currentValue));
     switch (nvs_get_blob(Setting::_handle, _name, _currentValue, &len)) {
         case ESP_OK:
+            for (int a = 0; a < MAX_N_AXIS; a++) {
+                if (!std::isfinite(_currentValue[a])) {
+                    memset(_currentValue, 0, sizeof(_currentValue));  // NaN offset poisons planner
+                    break;
+                }
+            }
             return true;
         case ESP_ERR_NVS_INVALID_LENGTH:
             // This could happen if the stored value is longer than the buffer.
@@ -895,10 +911,14 @@ bool Coordinates::load() {
 };
 
 void Coordinates::set(float value[MAX_N_AXIS]) {
-    memcpy(&_currentValue, value, sizeof(_currentValue));
+    for (int a = 0; a < MAX_N_AXIS; a++) {
+        _currentValue[a] = std::isfinite(value[a]) ? value[a] : 0.0f;
+    }
 #ifdef FORCE_BUFFER_SYNC_DURING_NVS_WRITE
     protocol_buffer_synchronize();
 #endif
-    nvs_set_blob(Setting::_handle, _name, _currentValue, sizeof(_currentValue));
-    setting_commit_ok();  // 坐标系偏移同样要落盘，见 setting_commit_ok 说明
+    esp_err_t err = nvs_set_blob(Setting::_handle, _name, _currentValue, sizeof(_currentValue));
+    if (err != ESP_OK || !setting_commit_ok()) {
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "Coordinates save failed");
+    }
 }

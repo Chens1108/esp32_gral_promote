@@ -167,7 +167,7 @@ static void report_util_axis_values(float* axis_value, char* rpt) {
         unit_conv = 1.0 / MM_PER_INCH;
         format    = "%4.4f";  // Report inches to 4 decimal places
     }
-    auto n_axis = number_axis->get();
+    auto n_axis = number_axis->get(); if (n_axis > MAX_N_AXIS) n_axis = MAX_N_AXIS; if (n_axis < 0) n_axis = 0;
     for (idx = 0; idx < n_axis; idx++) {
         snprintf(axisVal, coordStringLen - 1, format, axis_value[idx] * unit_conv);
         strcat(rpt, axisVal);
@@ -188,7 +188,7 @@ static String report_util_axis_values(const float* axis_value) {
         unit_conv = 1.0 / MM_PER_INCH;
         decimals  = 4;  // Report inches to 4 decimal places
     }
-    auto n_axis = number_axis->get();
+    auto n_axis = number_axis->get(); if (n_axis > MAX_N_AXIS) n_axis = MAX_N_AXIS; if (n_axis < 0) n_axis = 0;
     for (idx = 0; idx < n_axis; idx++) {
         rpt += String(axis_value[idx] * unit_conv, decimals);
         if (idx < (number_axis->get() - 1)) {
@@ -209,7 +209,7 @@ void report_status_message(Error status_code, uint8_t client) {
         case Error::Ok:  // Error::Ok
 #ifdef ENABLE_SD_CARD
             if (get_sd_state(false) == SDState::BusyPrinting &&
-                sd_file_open()) {
+                sd_file_open() && !sd_show_mode) {
                 SD_ready_next = true;  // flag so system_execute_line() will send the next line
             } else {
                 grbl_send(client, "ok\r\n");
@@ -223,13 +223,16 @@ void report_status_message(Error status_code, uint8_t client) {
             // do we need to stop a running SD job?
             if (get_sd_state(false) == SDState::BusyPrinting) {
                 if (status_code == Error::GcodeUnsupportedCommand) {
-                    grbl_sendf(client, "error:%d\r\n", status_code);  // most senders seem to tolerate this error and keep on going
-                    grbl_sendf(CLIENT_ALL, "error:%d in SD file at line %d\r\n", status_code, sd_get_current_line_number());
+                    grbl_sendf(client, "error:%d\r\n", (int)status_code);
+                    // Detail as MSG, not a second error: line (senders would
+                    // take it as the next line's response and desync).
+                    grbl_msg_sendf(CLIENT_ALL, MsgLevel::Error, "SD file line %d unsupported", sd_get_current_line_number());
                     // don't close file
                     SD_ready_next = true;  // flag so system_execute_line() will send the next line
                 } else {
-                    grbl_notifyf("SD print error", "Error:%d during SD file at line: %d", status_code, sd_get_current_line_number());
-                    grbl_sendf(CLIENT_ALL, "error:%d in SD file at line %d\r\n", status_code, sd_get_current_line_number());
+                    grbl_notifyf("SD print error", "Error:%d during SD file at line: %d", (int)status_code, sd_get_current_line_number());
+                    grbl_sendf(client, "error:%d\r\n", (int)status_code);
+                    grbl_msg_sendf(CLIENT_ALL, MsgLevel::Error, "SD file line %d failed", sd_get_current_line_number());
                     closeFile();
                 }
                 return;
@@ -311,10 +314,10 @@ void report_probe_parameters(uint8_t client) {
     float print_position[MAX_N_AXIS];
     system_convert_array_steps_to_mpos(print_position, sys_probe_position);
     report_util_axis_values(print_position, temp);
-    strcat(probe_rpt, temp);
+    strlcat(probe_rpt, temp, sizeof(probe_rpt));
     // add the success indicator and add closing characters
     sprintf(temp, ":%d]\r\n", sys.probe_succeeded);
-    strcat(probe_rpt, temp);
+    strlcat(probe_rpt, temp, sizeof(probe_rpt));
     grbl_send(client, probe_rpt);  // send the report
 }
 
@@ -348,7 +351,7 @@ void report_ngc_parameters(uint8_t client) {
 // Print current gcode parser mode state
 void report_gcode_modes(uint8_t client) {
     char        temp[20];
-    char        modes_rpt[75];
+    char        modes_rpt[160];
     const char* mode = "";
     strcpy(modes_rpt, "[GC:");
 
@@ -381,10 +384,10 @@ void report_gcode_modes(uint8_t client) {
             mode = "G38.4";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
-    sprintf(temp, " G%d", gc_state.modal.coord_select + 54);
-    strcat(modes_rpt, temp);
+    snprintf(temp, sizeof(temp), " G%d", gc_state.modal.coord_select + 54);
+    strlcat(modes_rpt, temp, sizeof(modes_rpt));
 
     switch (gc_state.modal.plane_select) {
         case Plane::XY:
@@ -397,7 +400,7 @@ void report_gcode_modes(uint8_t client) {
             mode = " G19";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
     switch (gc_state.modal.units) {
         case Units::Inches:
@@ -407,7 +410,7 @@ void report_gcode_modes(uint8_t client) {
             mode = " G21";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
     switch (gc_state.modal.distance) {
         case Distance::Absolute:
@@ -417,14 +420,14 @@ void report_gcode_modes(uint8_t client) {
             mode = " G91";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
 #if 0
     switch (gc_state.modal.arc_distance) {
         case ArcDistance::Absolute: mode = " G90.1"; break;
         case ArcDistance::Incremental: mode = " G91.1"; break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 #endif
 
     switch (gc_state.modal.feed_rate) {
@@ -435,7 +438,7 @@ void report_gcode_modes(uint8_t client) {
             mode = " G93";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
     //report_util_gcode_modes_M();
     switch (gc_state.modal.program_flow) {
@@ -455,7 +458,7 @@ void report_gcode_modes(uint8_t client) {
             mode = " M30";
             break;
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
     switch (gc_state.modal.spindle) {
         case SpindleState::Cw:
@@ -470,35 +473,35 @@ void report_gcode_modes(uint8_t client) {
         default:
             mode = "";
     }
-    strcat(modes_rpt, mode);
+    strlcat(modes_rpt, mode, sizeof(modes_rpt));
 
     //report_util_gcode_modes_M();  // optional M7 and M8 should have been dealt with by here
     auto coolant = gc_state.modal.coolant;
     if (!coolant.Mist && !coolant.Flood) {
-        strcat(modes_rpt, " M9");
+        strlcat(modes_rpt, " M9", sizeof(modes_rpt));
     } else {
         // Note: Multiple coolant states may be active at the same time.
         if (coolant.Mist) {
-            strcat(modes_rpt, " M7");
+            strlcat(modes_rpt, " M7", sizeof(modes_rpt));
         }
         if (coolant.Flood) {
-            strcat(modes_rpt, " M8");
+            strlcat(modes_rpt, " M8", sizeof(modes_rpt));
         }
     }
 
 #ifdef ENABLE_PARKING_OVERRIDE_CONTROL
     if (sys.override_ctrl == Override::ParkingMotion) {
-        strcat(modes_rpt, " M56");
+        strlcat(modes_rpt, " M56", sizeof(modes_rpt));
     }
 #endif
 
-    sprintf(temp, " T%d", gc_state.tool);
-    strcat(modes_rpt, temp);
-    sprintf(temp, report_inches->get() ? " F%.1f" : " F%.0f", gc_state.feed_rate);
-    strcat(modes_rpt, temp);
-    sprintf(temp, " S%d", uint32_t(gc_state.spindle_speed));
-    strcat(modes_rpt, temp);
-    strcat(modes_rpt, "]\r\n");
+    snprintf(temp, sizeof(temp), " T%d", gc_state.tool);
+    strlcat(modes_rpt, temp, sizeof(modes_rpt));
+    snprintf(temp, sizeof(temp), report_inches->get() ? " F%.1f" : " F%.0f", gc_state.feed_rate);
+    strlcat(modes_rpt, temp, sizeof(modes_rpt));
+    snprintf(temp, sizeof(temp), " S%d", uint32_t(gc_state.spindle_speed));
+    strlcat(modes_rpt, temp, sizeof(modes_rpt));
+    strlcat(modes_rpt, "]\r\n", sizeof(modes_rpt));
     grbl_send(client, modes_rpt);
 }
 
@@ -586,22 +589,22 @@ void report_echo_line_received(char* line, uint8_t client) {
 // requires as it minimizes the computational overhead and allows grbl to keep running smoothly,
 // especially during g-code programs with fast, short line segments and high frequency reports (5-20Hz).
 void report_realtime_status(uint8_t client) {
-    char status[200];
+    char status[384];
     char temp[MAX_N_AXIS * 20];
 
     strcpy(status, "<");
-    strcat(status, report_state_text());
+    strlcat(status, report_state_text(), sizeof(status));
 
     // Report position
     float* print_position = system_get_mpos();
     if (bit_istrue(status_mask->get(), RtStatus::Position)) {
-        strcat(status, "|MPos:");
+        strlcat(status, "|MPos:", sizeof(status));
     } else {
-        strcat(status, "|WPos:");
+        strlcat(status, "|WPos:", sizeof(status));
         mpos_to_wpos(print_position);
     }
     report_util_axis_values(print_position, temp);
-    strcat(status, temp);
+    strlcat(status, temp, sizeof(status));
     // Returns planner and serial read buffer states.
 #ifdef REPORT_FIELD_BUFFER_STATE
     if (bit_istrue(status_mask->get(), RtStatus::Buffer)) {
@@ -621,7 +624,7 @@ void report_realtime_status(uint8_t client) {
             bufsize = client_get_rx_buffer_available(CLIENT_SERIAL);
         }
         sprintf(temp, "|Bf:%d,%d", plan_get_block_buffer_available(), bufsize);
-        strcat(status, temp);
+        strlcat(status, temp, sizeof(status));
     }
 #endif
 #ifdef USE_LINE_NUMBERS
@@ -632,7 +635,7 @@ void report_realtime_status(uint8_t client) {
         uint32_t ln = cur_block->line_number;
         if (ln > 0) {
             sprintf(temp, "|Ln:%d", ln);
-            strcat(status, temp);
+            strlcat(status, temp, sizeof(status));
         }
     }
 #    endif
@@ -644,62 +647,62 @@ void report_realtime_status(uint8_t client) {
     } else {
         sprintf(temp, "|FS:%.0f,%d", st_get_realtime_rate(), sys.spindle_speed);
     }
-    strcat(status, temp);
+    strlcat(status, temp, sizeof(status));
 #endif
 #ifdef REPORT_FIELD_PIN_STATE
     AxisMask    lim_pin_state  = limits_get_state();
     ControlPins ctrl_pin_state = system_control_get_state();
     bool        prb_pin_state  = probe_get_state();
     if (lim_pin_state || ctrl_pin_state.value || prb_pin_state) {
-        strcat(status, "|Pn:");
+        strlcat(status, "|Pn:", sizeof(status));
         if (prb_pin_state) {
-            strcat(status, "P");
+            strlcat(status, "P", sizeof(status));
         }
         if (lim_pin_state) {
-            auto n_axis = number_axis->get();
+            auto n_axis = number_axis->get(); if (n_axis > MAX_N_AXIS) n_axis = MAX_N_AXIS; if (n_axis < 0) n_axis = 0;
             if (n_axis >= 1 && bit_istrue(lim_pin_state, bit(X_AXIS))) {
-                strcat(status, "X");
+                strlcat(status, "X", sizeof(status));
             }
             if (n_axis >= 2 && bit_istrue(lim_pin_state, bit(Y_AXIS))) {
-                strcat(status, "Y");
+                strlcat(status, "Y", sizeof(status));
             }
             if (n_axis >= 3 && bit_istrue(lim_pin_state, bit(Z_AXIS))) {
-                strcat(status, "Z");
+                strlcat(status, "Z", sizeof(status));
             }
             if (n_axis >= 4 && bit_istrue(lim_pin_state, bit(A_AXIS))) {
-                strcat(status, "A");
+                strlcat(status, "A", sizeof(status));
             }
             if (n_axis >= 5 && bit_istrue(lim_pin_state, bit(B_AXIS))) {
-                strcat(status, "B");
+                strlcat(status, "B", sizeof(status));
             }
             if (n_axis >= 6 && bit_istrue(lim_pin_state, bit(C_AXIS))) {
-                strcat(status, "C");
+                strlcat(status, "C", sizeof(status));
             }
         }
         if (ctrl_pin_state.value) {
             if (ctrl_pin_state.bit.safetyDoor) {
-                strcat(status, "D");
+                strlcat(status, "D", sizeof(status));
             }
             if (ctrl_pin_state.bit.reset) {
-                strcat(status, "R");
+                strlcat(status, "R", sizeof(status));
             }
             if (ctrl_pin_state.bit.feedHold) {
-                strcat(status, "H");
+                strlcat(status, "H", sizeof(status));
             }
             if (ctrl_pin_state.bit.cycleStart) {
-                strcat(status, "S");
+                strlcat(status, "S", sizeof(status));
             }
             if (ctrl_pin_state.bit.macro0) {
-                strcat(status, "0");
+                strlcat(status, "0", sizeof(status));
             }
             if (ctrl_pin_state.bit.macro1) {
-                strcat(status, "1");
+                strlcat(status, "1", sizeof(status));
             }
             if (ctrl_pin_state.bit.macro2) {
-                strcat(status, "2");
+                strlcat(status, "2", sizeof(status));
             }
             if (ctrl_pin_state.bit.macro3) {
-                strcat(status, "3");
+                strlcat(status, "3", sizeof(status));
             }
         }
     }
@@ -715,6 +718,7 @@ void report_realtime_status(uint8_t client) {
             case State::Jog:
             case State::SafetyDoor:
                 sys.report_wco_counter = (REPORT_WCO_REFRESH_BUSY_COUNT - 1);  // Reset counter for slow refresh
+                break;
             default:
                 sys.report_wco_counter = (REPORT_WCO_REFRESH_IDLE_COUNT - 1);
                 break;
@@ -722,9 +726,9 @@ void report_realtime_status(uint8_t client) {
         if (sys.report_ovr_counter == 0) {
             sys.report_ovr_counter = 1;  // Set override on next report.
         }
-        strcat(status, "|WCO:");
+        strlcat(status, "|WCO:", sizeof(status));
         report_util_axis_values(get_wco(), temp);
-        strcat(status, temp);
+        strlcat(status, temp, sizeof(status));
     }
 #endif
 #ifdef REPORT_FIELD_OVERRIDES
@@ -738,35 +742,36 @@ void report_realtime_status(uint8_t client) {
             case State::Jog:
             case State::SafetyDoor:
                 sys.report_ovr_counter = (REPORT_OVR_REFRESH_BUSY_COUNT - 1);  // Reset counter for slow refresh
+                break;
             default:
                 sys.report_ovr_counter = (REPORT_OVR_REFRESH_IDLE_COUNT - 1);
                 break;
         }
 
         sprintf(temp, "|Ov:%d,%d,%d", sys.f_override, sys.r_override, sys.spindle_speed_ovr);
-        strcat(status, temp);
+        strlcat(status, temp, sizeof(status));
         SpindleState sp_state      = spindle->get_state();
         CoolantState coolant_state = coolant_get_state();
         if (sp_state != SpindleState::Disable || coolant_state.Mist || coolant_state.Flood) {
-            strcat(status, "|A:");
+            strlcat(status, "|A:", sizeof(status));
             switch (sp_state) {
                 case SpindleState::Disable:
                     break;
                 case SpindleState::Cw:
-                    strcat(status, "S");
+                    strlcat(status, "S", sizeof(status));
                     break;
                 case SpindleState::Ccw:
-                    strcat(status, "C");
+                    strlcat(status, "C", sizeof(status));
                     break;
             }
 
             auto coolant = coolant_state;
             if (coolant.Flood) {
-                strcat(status, "F");
+                strlcat(status, "F", sizeof(status));
             }
 #    ifdef COOLANT_MIST_PIN  // TODO Deal with M8 - Flood
             if (coolant.Mist) {
-                strcat(status, "M");
+                strlcat(status, "M", sizeof(status));
             }
 #    endif
         }
@@ -775,16 +780,16 @@ void report_realtime_status(uint8_t client) {
 #ifdef ENABLE_SD_CARD
     if (get_sd_state(false) == SDState::BusyPrinting) {
         sprintf(temp, "|SD:%4.2f,", sd_report_perc_complete());
-        strcat(status, temp);
+        strlcat(status, temp, sizeof(status));
         sd_get_current_filename(temp);
-        strcat(status, temp);
+        strlcat(status, temp, sizeof(status));
     }
 #endif
 #ifdef REPORT_HEAP
     sprintf(temp, "|Heap:%d", esp.getHeapSize());
-    strcat(status, temp);
+    strlcat(status, temp, sizeof(status));
 #endif
-    strcat(status, ">\r\n");
+    strlcat(status, ">\r\n", sizeof(status));
     grbl_send(client, status);
 }
 
@@ -797,15 +802,16 @@ void report_realtime_steps() {
 }
 
 void report_gcode_comment(char* comment) {
-    char          msg[80];
-    const uint8_t offset = 4;  // ignore "MSG_" part of comment
-    uint8_t       index  = offset;
-    if (strstr(comment, "MSG")) {
-        while (index < strlen(comment)) {
-            msg[index - offset] = comment[index];
-            index++;
+    char         msg[80];
+    const size_t offset = 4;  // ignore "MSG_" part of comment
+    if (comment && strstr(comment, "MSG")) {
+        size_t len = strlen(comment);
+        size_t n   = (len > offset) ? (len - offset) : 0;
+        if (n > sizeof(msg) - 1) {
+            n = sizeof(msg) - 1;  // truncate: old uint8_t index overflowed msg[80] on long comments
         }
-        msg[index - offset] = 0;  // null terminate
+        memcpy(msg, comment + offset, n);
+        msg[n] = 0;  // null terminate
         grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "GCode Comment...%s", msg);
     }
 }
@@ -819,28 +825,30 @@ void report_machine_type(uint8_t client) {
     Ex: report_hex_msg(msg, "Rx:", 6);
     Would would print something like ... [MSG Rx: 0x01 0x03 0x01 0x08 0x31 0xbf]
 */
-void report_hex_msg(char* buf, const char* prefix, int len) {
-    char report[200];
-    char temp[20];
-    sprintf(report, "%s", prefix);
-    for (int i = 0; i < len; i++) {
-        sprintf(temp, " 0x%02X", buf[i]);
-        strcat(report, temp);
+static void report_hex_msg_bounded(const uint8_t* buf, const char* prefix, int len) {
+    char   report[200];
+    size_t used = 0;
+    int    w    = snprintf(report, sizeof(report), "%s", prefix ? prefix : "");
+    if (w > 0) {
+        used = ((size_t)w < sizeof(report)) ? (size_t)w : sizeof(report) - 1;
     }
-
+    for (int i = 0; buf && i < len && used < sizeof(report) - 1; i++) {
+        // cast to uint8_t: signed char sign-extended to e.g. 0xFFFFFFBF
+        w = snprintf(report + used, sizeof(report) - used, " 0x%02X", (uint8_t)buf[i]);
+        if (w < 0) {
+            break;
+        }
+        used += ((size_t)w < sizeof(report) - used) ? (size_t)w : sizeof(report) - used - 1;
+    }
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "%s", report);
 }
 
-void report_hex_msg(uint8_t* buf, const char* prefix, int len) {
-    char report[200];
-    char temp[20];
-    sprintf(report, "%s", prefix);
-    for (int i = 0; i < len; i++) {
-        sprintf(temp, " 0x%02X", buf[i]);
-        strcat(report, temp);
-    }
+void report_hex_msg(char* buf, const char* prefix, int len) {
+    report_hex_msg_bounded((const uint8_t*)buf, prefix, len);
+}
 
-    grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "%s", report);
+void report_hex_msg(uint8_t* buf, const char* prefix, int len) {
+    report_hex_msg_bounded(buf, prefix, len);
 }
 
 char* report_state_text() {

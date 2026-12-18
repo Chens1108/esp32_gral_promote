@@ -47,6 +47,7 @@ static float last_cartesian[MAX_N_AXIS] = {};
 
 // prototypes for helper functions
 float three_axis_dist(float* point1, float* point2);
+void  motors_to_cartesian(float* cartesian, float* motors, int n_axis);
 
 void machine_init() {
     // print a startup message to show the kinematics are enable
@@ -74,6 +75,14 @@ static void cartesian_to_motors(float* position) {
 // Cycle mask is 0 unless the user sends a single axis command like $HZ
 // This will always return true to prevent the normal Grbl homing cycle
 bool user_defined_homing(uint8_t cycle_mask) {
+    // writing_machine.h has no limit switches and homing disabled by
+    // default: refuse here instead of seeking switches that do not
+    // exist (full-travel move, then HomingFailApproach at best).
+    // Return true = handled, so normal homing does not run either.
+    if (!homing_enable->get()) {
+        grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "Homing disabled (no limit switches)");
+        return true;
+    }
     uint8_t n_cycle;                       // each home is a multi cycle operation approach, pulloff, approach.....
     float   target[MAX_N_AXIS] = { 0.0 };  // The target for each move in the cycle
     float   max_travel;
@@ -104,6 +113,7 @@ bool user_defined_homing(uint8_t cycle_mask) {
     pl_data->motion.noFeedOverride = 1;
 
     uint8_t cycle_count = (cycle_mask == 0) ? n_axis : 1;  // if we have a cycle_mask, we are only going to do one axis
+    AxisMask homed_mask = 0;  // axes actually homed this call; finish only touches these
 
     AxisMask mask = 0;
     for (int cycle = 0; cycle < cycle_count; cycle++) {
@@ -113,6 +123,7 @@ bool user_defined_homing(uint8_t cycle_mask) {
         // If not X or Y do a normal home
         if (!(bitnum_istrue(mask, X_AXIS) || bitnum_istrue(mask, Y_AXIS))) {
             limits_go_home(mask);  // Homing cycle 0
+            homed_mask |= mask;
             continue;              // continue to next item in for loop
         }
 
@@ -136,6 +147,10 @@ bool user_defined_homing(uint8_t cycle_mask) {
                         sys_position[idx] = 0.0;
                         target[idx]       = 0.0;
                     }
+                    // Planner must agree with the zeroed position, else the
+                    // pull-off block delta is measured from the approach
+                    // endpoint (+-330mm) and pulls a full travel.
+                    plan_sync_position();
 
                     if (bit_istrue(homing_dir_mask->get(), bit(axis))) {
                         approach ? target[axis] = -max_travel : target[axis] = max_travel;
@@ -216,31 +231,38 @@ bool user_defined_homing(uint8_t cycle_mask) {
                         homing_rate = homing_seek_rate->get();
                     }
                 } while (n_cycle-- > 0);
+                homed_mask |= bit(axis);
             }
         }
     }  // for
 
     // after sussefully setting X & Y axes, we set the current positions
 
-    // set the cartesian axis position
+    // Set cartesian position only for axes homed this call. $HZ/$HX used
+    // to teleport the other axes' coordinates to travel endpoints while
+    // the machine never moved there; next move planned from false coords.
     for (axis = X_AXIS; axis <= Y_AXIS; axis++) {
-        if (bitnum_istrue(homing_dir_mask->get(), axis)) {
-            target[axis] = limitsMinPosition(axis) + homing_pulloff->get();
+        if (bitnum_istrue(homed_mask, axis)) {
+            target[axis] = bitnum_istrue(homing_dir_mask->get(), axis)
+                               ? limitsMinPosition(axis) + homing_pulloff->get()
+                               : limitsMaxPosition(axis) - homing_pulloff->get();
         } else {
-            target[axis] = limitsMaxPosition(axis) - homing_pulloff->get();
+            // keep current cartesian belief: sys_position holds motor steps
+            float mpos_motors[MAX_N_AXIS] = {};
+            for (int a = X_AXIS; a <= Y_AXIS; a++) {
+                mpos_motors[a] = sys_position[a] / axis_settings[a]->steps_per_mm->get();
+            }
+            float cur[MAX_N_AXIS] = {};
+            motors_to_cartesian(cur, mpos_motors, MAX_N_AXIS);
+            target[axis] = cur[axis];
         }
     }
-
     last_cartesian[X_AXIS] = target[X_AXIS];
     last_cartesian[Y_AXIS] = target[Y_AXIS];
-
-    for (int axis = Z_AXIS; axis < n_axis; axis++) {
+    for (int axis = Z_AXIS; axis < n_axis && axis < MAX_N_AXIS; axis++) {
         last_cartesian[axis] = sys_position[axis] / axis_settings[axis]->steps_per_mm->get();
     }
-
-    // convert to motors
     cartesian_to_motors(target);
-    // convert to steps
     for (axis = X_AXIS; axis <= Y_AXIS; axis++) {
         sys_position[axis] = target[axis] * axis_settings[axis]->steps_per_mm->get();
     }
@@ -259,9 +281,12 @@ static void transform_cartesian_to_motors(float* motors, float* cartesian) {
     motors[X_AXIS] = geometry_factor * cartesian[X_AXIS] + cartesian[Y_AXIS];
     motors[Y_AXIS] = geometry_factor * cartesian[X_AXIS] - cartesian[Y_AXIS];
 
-    auto n_axis = number_axis->get();
+    int n_axis = number_axis->get();
+    if (n_axis > MAX_N_AXIS) {
+        n_axis = MAX_N_AXIS;  // clamp: motors[] is MAX_N_AXIS, a bad setting must not write past it
+    }
     // motors 数组只有 n_axis 个元素：axis < n_axis，<= 越界写
-    for (uint8_t axis = Z_AXIS; axis < n_axis; axis++) {
+    for (int axis = Z_AXIS; axis < n_axis; axis++) {
         motors[axis] = cartesian[axis];
     }
 }
@@ -270,6 +295,11 @@ static void transform_cartesian_to_motors(float* motors, float* cartesian) {
 // position is the old machine position, target the new machine position
 // Breaking into segments is not needed with CoreXY, because it is a linear system.
 bool cartesian_to_motors(float* target, plan_line_data_t* pl_data, float* position) {
+    for (int a = X_AXIS; a <= Z_AXIS; a++) {
+        if (!std::isfinite(target[a]) || !std::isfinite(position[a])) {
+            return false;  // NaN offset/target must not enter the planner
+        }
+    }
     float dx, dy, dz;  // distances in each cartesian axis
 
     // calculate cartesian move distance for each axis
@@ -278,18 +308,20 @@ bool cartesian_to_motors(float* target, plan_line_data_t* pl_data, float* positi
     dz         = target[Z_AXIS] - position[Z_AXIS];
     float dist = sqrt((dx * dx) + (dy * dy) + (dz * dz));
 
-    auto n_axis = number_axis->get();
-
-    float motors[n_axis];
+    float motors[MAX_N_AXIS] = {};  // fixed size, was VLA sized by a setting
     transform_cartesian_to_motors(motors, target);
 
-    if (!pl_data->motion.rapidMotion) {
-        float last_motors[n_axis];
+    // dist==0 (zero-length move) made feed_rate NaN (0/0); skip scaling
+    // but still queue the block so spindle/feed-only semantics survive.
+    // Scale a local copy: pl_data may be reused per arc segment, and
+    // in-place scaling would compound the factor every segment.
+    plan_line_data_t local_data = *pl_data;
+    if (!local_data.motion.rapidMotion && dist >= 1e-6f) {
+        float last_motors[MAX_N_AXIS] = {};
         transform_cartesian_to_motors(last_motors, position);
-        pl_data->feed_rate *= (three_axis_dist(motors, last_motors) / dist);
+        local_data.feed_rate *= (three_axis_dist(motors, last_motors) / dist);
     }
-
-    return mc_line(motors, pl_data);
+    return mc_line(motors, &local_data);
 }
 
 // motors -> cartesian
@@ -300,6 +332,9 @@ void motors_to_cartesian(float* cartesian, float* motors, int n_axis) {
     cartesian[X_AXIS] = 0.5 * (motors[X_AXIS] + motors[Y_AXIS]) / geometry_factor;
     cartesian[Y_AXIS] = 0.5 * (motors[X_AXIS] - motors[Y_AXIS]);
 
+    if (n_axis > MAX_N_AXIS) {
+        n_axis = MAX_N_AXIS;
+    }
     for (int axis = Z_AXIS; axis < n_axis; axis++) {
         cartesian[axis] = motors[axis];
     }
@@ -311,6 +346,12 @@ bool kinematics_pre_homing(uint8_t cycle_mask) {
 
 void kinematics_post_homing() {
     auto n_axis = number_axis->get();
+    if (n_axis > MAX_N_AXIS) {
+        n_axis = MAX_N_AXIS;
+    }
+    if (n_axis < 0) {
+        n_axis = 0;
+    }
     memcpy(gc_state.position, last_cartesian, n_axis * sizeof(last_cartesian[0]));
 }
 

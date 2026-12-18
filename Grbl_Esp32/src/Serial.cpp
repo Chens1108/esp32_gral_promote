@@ -72,10 +72,19 @@ WebUI::InputBuffer client_buffer[CLIENT_COUNT];  // create a buffer for each cli
 // Returns the number of bytes available in a client buffer.
 uint8_t client_get_rx_buffer_available(uint8_t client) {
 #ifdef REVERT_TO_ARDUINO_SERIAL
-    return 128 - Serial.available();
+    int used = Serial.available();
 #else
-    return 128 - Uart0.available();
+    int used = Uart0.available();
 #endif
+    // available() can exceed 128; 128-used then underflowed the uint8_t
+    // return into a large "free" count.
+    if (used >= 128) {
+        return 0;
+    }
+    if (used < 0) {
+        return 128;
+    }
+    return (uint8_t)(128 - used);
     //    return client_buffer[client].availableforwrite();
 }
 
@@ -87,7 +96,7 @@ void heapCheckTask(void* pvParameters) {
             heapSize = newHeapSize;
             grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "heap %d", heapSize);
         }
-        vTaskDelay(3000 / portTICK_RATE_MS);  // Yield to other tasks
+        vTaskDelay(pdMS_TO_TICKS(3000));  // Yield to other tasks
 
         static UBaseType_t uxHighWaterMark = 0;
 #ifdef DEBUG_TASK_STACK
@@ -185,7 +194,12 @@ void clientCheckTask(void* pvParameters) {
     uint8_t            client;  // who sent the data
     static UBaseType_t uxHighWaterMark = 0;
     while (true) {  // run continuously
-        while ((client = getClientChar(&data)) != CLIENT_ALL) {
+        // Bound each pass: a flooded input (or a client streaming without
+        // pause) otherwise starves wifi_config.handle()/web handling and
+        // the delay below indefinitely. Leftover bytes are picked up on
+        // the next pass, ~1 tick later.
+        int budget = 256;
+        while (budget-- > 0 && (client = getClientChar(&data)) != CLIENT_ALL) {
             // Pick off realtime command characters directly from the serial stream. These characters are
             // not passed into the main buffer, but these set system state flag bits for realtime execution.
             if (is_realtime_command(data)) {
@@ -199,9 +213,22 @@ void clientCheckTask(void* pvParameters) {
                     vTaskExitCritical(&myMutex);
 #if defined(ENABLE_SD_CARD)
                 } else {
+                    // One standard error: per line: CRLF used to send two
+                    // "error N" (space, unparseable) plus two MSGs, and a
+                    // half-line buffered before SD went busy stayed to be
+                    // spliced onto the next command after the job.
+                    static bool sd_busy_line_reported[CLIENT_COUNT] = {};
                     if (data == '\r' || data == '\n') {
-                        grbl_sendf(client, "error %d\r\n", Error::AnotherInterfaceBusy);
-                        grbl_msg_sendf(client, MsgLevel::Info, "SD card job running");
+                        if (!sd_busy_line_reported[client]) {
+                            sd_busy_line_reported[client] = true;
+                            grbl_sendf(client, "error:%d\r\n", (int)Error::AnotherInterfaceBusy);
+                        }
+                        if (data == '\n') {
+                            sd_busy_line_reported[client] = false;
+                        }
+                        vTaskEnterCritical(&myMutex);
+                        client_buffer[client].begin();
+                        vTaskExitCritical(&myMutex);
                     }
                 }
 #endif  //ENABLE_SD_CARD
@@ -217,7 +244,7 @@ void clientCheckTask(void* pvParameters) {
 #if defined(ENABLE_WIFI) && defined(ENABLE_HTTP) && defined(ENABLE_SERIAL2SOCKET_IN)
         WebUI::Serial2Socket.handle_flush();
 #endif
-        vTaskDelay(1 / portTICK_RATE_MS);  // Yield to other tasks
+        vTaskDelay(pdMS_TO_TICKS(1));  // Yield to other tasks (1/portTICK_RATE_MS was 0 at <1000Hz tick)
 
         static UBaseType_t uxHighWaterMark = 0;
 #ifdef DEBUG_TASK_STACK
@@ -227,11 +254,13 @@ void clientCheckTask(void* pvParameters) {
 }
 
 void client_reset_read_buffer(uint8_t client) {
+    vTaskEnterCritical(&myMutex);
     for (uint8_t client_num = 0; client_num < CLIENT_COUNT; client_num++) {
         if (client == client_num || client == CLIENT_ALL) {
             client_buffer[client_num].begin();
         }
     }
+    vTaskExitCritical(&myMutex);
 }
 
 // Fetches the first byte in the client read buffer. Called by protocol loop.
@@ -244,23 +273,69 @@ int client_read(uint8_t client) {
 
 // checks to see if a character is a realtime character
 bool is_realtime_command(uint8_t data) {
-    if (data >= 0x80) {
-        return true;
+    // Only known realtime bytes: treating every >=0x80 byte as realtime
+    // silently ate UTF-8 (Chinese comments/filenames/SSIDs) byte by byte.
+    switch (static_cast<Cmd>(data)) {
+        case Cmd::Reset:
+        case Cmd::StatusReport:
+        case Cmd::CycleStart:
+        case Cmd::FeedHold:
+        case Cmd::SafetyDoor:
+        case Cmd::JogCancel:
+        case Cmd::DebugReport:
+        case Cmd::FeedOvrReset:
+        case Cmd::FeedOvrCoarsePlus:
+        case Cmd::FeedOvrCoarseMinus:
+        case Cmd::FeedOvrFinePlus:
+        case Cmd::FeedOvrFineMinus:
+        case Cmd::RapidOvrReset:
+        case Cmd::RapidOvrMedium:
+        case Cmd::RapidOvrLow:
+        case Cmd::RapidOvrExtraLow:
+        case Cmd::SpindleOvrReset:
+        case Cmd::SpindleOvrCoarsePlus:
+        case Cmd::SpindleOvrCoarseMinus:
+        case Cmd::SpindleOvrFinePlus:
+        case Cmd::SpindleOvrFineMinus:
+        case Cmd::SpindleOvrStop:
+        case Cmd::CoolantFloodOvrToggle:
+        case Cmd::CoolantMistOvrToggle:
+            return true;
+        default:
+            return false;
     }
-    auto cmd = static_cast<Cmd>(data);
-    return cmd == Cmd::Reset || cmd == Cmd::StatusReport || cmd == Cmd::CycleStart || cmd == Cmd::FeedHold;
 }
 
 // Act upon a realtime character
 void execute_realtime_command(Cmd command, uint8_t client) {
     switch (command) {
-        case Cmd::Reset:
-            grbl_msg_sendf(CLIENT_ALL, MsgLevel::Debug, "Cmd::Reset");
-            mc_reset();  // Call motion control reset routine.
+        case Cmd::Reset: {
+            // Rate-limit: a flood of 0x18 (noise/binary) reset the machine
+            // and broadcast a debug line per byte.
+            static TickType_t last_reset_tick = 0;
+            static bool       have_reset      = false;
+            TickType_t        now             = xTaskGetTickCount();
+            if (!have_reset || (now - last_reset_tick) >= pdMS_TO_TICKS(100)) {
+                have_reset      = true;
+                last_reset_tick = now;
+                mc_reset();
+            }
             break;
-        case Cmd::StatusReport:
-            report_realtime_status(client);  // direct call instead of setting flag
+        }
+        case Cmd::StatusReport: {
+            // Rate-limit '?': a client flooding status requests forces a
+            // full report build+send per byte on this core. 50ms is far
+            // below any sender's poll interval that matters.
+            static TickType_t last_status_tick = 0;
+            static bool       have_status      = false;
+            TickType_t        now              = xTaskGetTickCount();
+            if (!have_status || (now - last_status_tick) >= pdMS_TO_TICKS(50)) {
+                have_status      = true;
+                last_status_tick = now;
+                report_realtime_status(client);  // direct call instead of setting flag
+            }
             break;
+        }
         case Cmd::CycleStart:
             sys_rt_exec_state.bit.cycleStart = true;
             break;
