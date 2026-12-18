@@ -860,8 +860,12 @@ namespace WebUI {
         if (parameter[0] != '/') {
             path = "/" + path;
         }
-        if (sd_path_bad(path.c_str()) || path == "/fonts" || path == "/gcode" ||
-            path.startsWith("/fonts/") || path.startsWith("/fontdata")) {
+        // FAT 大小写不敏感，保护判断必须先转小写，
+        // 否则 /FONTS/... 能绕过直删字体分片。
+        String lower = path;
+        lower.toLowerCase();
+        if (sd_path_bad(path.c_str()) || lower == "/fonts" || lower == "/gcode" ||
+            lower.startsWith("/fonts/") || lower.startsWith("/fontdata")) {
             sd_release_claim(SDState::BusyParsing);
             webPrintln("Protected path");
             return Error::InvalidValue;

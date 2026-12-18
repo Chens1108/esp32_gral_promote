@@ -36,6 +36,7 @@ typedef struct {
     char buffer[LINE_BUFFER_SIZE];
     int  len;
     int  line_number;
+    bool discarding;  // 超长行已溢出：丢弃到换行符为止
 } client_line_t;
 client_line_t client_lines[CLIENT_COUNT];
 
@@ -43,15 +44,30 @@ static void empty_line(uint8_t client) {
     client_line_t* cl = &client_lines[client];
     cl->len           = 0;
     cl->buffer[0]     = '\0';
+    // discarding 不在这里清：溢出处理会调 empty_line，
+    // 清了的话超长行尾段又会被当新命令执行。
 }
 static void empty_lines() {
     for (uint8_t client = 0; client < CLIENT_COUNT; client++) {
         empty_line(client);
+        client_lines[client].discarding = false;
     }
 }
 
 Error add_char_to_line(char c, uint8_t client) {
     client_line_t* cl = &client_lines[client];
+    if (cl->discarding) {
+        // 超长行尾段整段丢弃，只认换行符结束本行；
+        // 旧写法溢出即清空，后续字符重新累积，尾巴若是
+        // G1/$ 命令会在换行时被当完整命令真执行。
+        if (c == '\r' || c == '\n') {
+            cl->discarding = false;
+            cl->len        = 0;
+            cl->buffer[0]  = '\0';
+            cl->line_number++;
+        }
+        return Error::Ok;
+    }
     // Simple editing for interactive input
     if (c == '\b') {
         // Backspace erases
@@ -61,13 +77,18 @@ Error add_char_to_line(char c, uint8_t client) {
         }
         return Error::Ok;
     }
-    if (cl->len == (LINE_BUFFER_SIZE - 1)) {
-        return Error::Overflow;
-    }
     if (c == '\r' || c == '\n') {
+        // 换行判断必须在溢出判断前：正好 255 字符的行装得下，
+        // 旧顺序把它的换行符也判成 Overflow，整行被丢。
         cl->len = 0;
         cl->line_number++;
         return Error::Eol;
+    }
+    if (cl->len == (LINE_BUFFER_SIZE - 1)) {
+        cl->discarding = true;
+        cl->len        = 0;
+        cl->buffer[0]  = '\0';
+        return Error::Overflow;
     }
     cl->buffer[cl->len++] = c;
     cl->buffer[cl->len]   = '\0';
@@ -105,6 +126,12 @@ bool can_park() {
 void protocol_main_loop() {
     client_reset_read_buffer(CLIENT_ALL);
     empty_lines();
+#ifdef ENABLE_SD_CARD
+    // 本函数只在开机和 abort 复位后重入。急停后、abort 处理前
+    // 若有人新启动了 SD 书写，mc_reset 当时关不到这个新文件，
+    // 不在这里关，复位完成后主循环会接着逐行执行它。
+    closeFile();
+#endif
     //uint8_t client = CLIENT_SERIAL; // default client
     // Perform some machine checks to make sure everything is good to go.
 #ifdef CHECK_LIMITS_AT_INIT
@@ -144,9 +171,19 @@ void protocol_main_loop() {
                 SD_ready_next = false;
                 report_status_message(execute_line(fileLine, SD_client, SD_auth_level), SD_client);
             } else {
+                // readFileLine 返回 false 有三种：真 EOF、读错误/
+                // 超长行/NUL（sd_line_error）、文件已被停止关掉。
+                // 旧写法一律报 successful，写一半读卡失败也报成功。
+                // 两个标志都要在 closeFile 前取，它会清掉。
+                bool failed   = sd_read_failed();
+                bool was_open = sd_file_open();
                 char temp[50];
                 sd_get_current_filename(temp);
-                grbl_notifyf("SD print done", "%s print is successful", temp);
+                if (failed) {
+                    grbl_notifyf("SD print failed", "%s print failed", temp);
+                } else if (was_open) {
+                    grbl_notifyf("SD print done", "%s print is successful", temp);
+                }
                 closeFile();  // close file and clear SD ready/running flags
             }
         }

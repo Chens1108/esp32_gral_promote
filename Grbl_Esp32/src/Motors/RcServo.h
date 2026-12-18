@@ -45,17 +45,20 @@ namespace Motors {
         void set_location();
 
         uint8_t  _pwm_pin;
-        uint8_t  _channel_num;
-        uint32_t _current_pwm_duty;
+        // 类内初始值：init() 里 malloc 失败早退时这些成员
+        // 否则是堆垃圾，set_disable/_write_pwm 的守卫读垃圾
+        // 指针/通道号，可能 ledcWrite 到别人的通道。
+        uint8_t  _channel_num      = 0xFF;
+        uint32_t _current_pwm_duty = 0;
 
-        float _homing_position;
+        float _homing_position = 0;
 
-        float _pwm_pulse_min;
-        float _pwm_pulse_max;
+        float _pwm_pulse_min = 0;
+        float _pwm_pulse_max = 0;
 
-        bool _disabled;
+        bool _disabled = true;
 
-        FloatSetting* rc_servo_cal_min;
-        FloatSetting* rc_servo_cal_max;
+        FloatSetting* rc_servo_cal_min = nullptr;
+        FloatSetting* rc_servo_cal_max = nullptr;
         };
 }

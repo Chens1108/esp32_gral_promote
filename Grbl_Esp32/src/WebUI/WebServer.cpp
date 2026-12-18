@@ -1611,7 +1611,16 @@ namespace WebUI {
             sd_card_id() != b.card) return;
         if (b.sdBound && !b.mounted && b.captured &&
             sd_card_id() != 0) return;
-        snap.json          = json;
+        snap.json = json;
+        // String 赋值分配失败时旧串保留/为空，不复查就更新
+        // 元数据会把旧卡旧目录的 JSON 标成当前新快照，
+        // 且无 TTL 长期服务。长度对不上就不置 valid。
+        if (snap.json.length() != json.length() ||
+            !snap.json.endsWith("}")) {
+            snap.valid = false;
+            snap.json  = "";
+            return;
+        }
         snap.ms            = b.captured ? b.builtMs : millis();
         snap.gen           = b.sdBound
                                  ? (b.captured ? b.gen : sd_card_generation())
@@ -2323,7 +2332,16 @@ namespace WebUI {
             strncpy(line, cmd.c_str(), 255);
             line[255] = '\0';  // strncpy 填满时不补结尾，必须手动封口
             ESPResponseStream* espresponse = silent ? NULL : new (std::nothrow) ESPResponseStream(_webserver);
+            WebServer*         server_before = _webserver;
             Error              err         = system_execute_line(line, espresponse, auth_level);
+            if (_webserver != server_before) {
+                // ESP115 关/开无线会在处理栈内删掉并可能重建
+                // _webserver，espresponse 还指着旧对象；再 send/
+                // flush 就是 UAF。无线已切换，本响应无处可发，
+                // 直接丢弃（完整延迟执行留待后续）。
+                if (espresponse) delete (espresponse);
+                return;
+            }
             String             answer;
             if (err == Error::Ok) {
                 answer = "ok";

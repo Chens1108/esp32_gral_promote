@@ -5922,7 +5922,10 @@
             // 为空不切，保留保存的选择等插卡。
             if (prevInfo && logChanged) {
               fontHotplugChanged = true;
-              if (!info.busy) {
+              // incomplete 是截断的部分名单，不能当全量切选择：
+              // 连续两次 incomplete 时旧名单保留逻辑不生效，
+              // 已选 SD 库不在部分名单里会被误切并持久化。
+              if (!info.busy && !info.incomplete) {
                 const ids = (info.libraries || []).map((l) => l.id);
                 let selChanged = false;
                 if (fontLibPath(fontPrimary)
@@ -7454,11 +7457,15 @@
           } else {
             pts = simplifyPath(pts, spacing * 0.16);
           }
+          let emitted = 0;
           for (let i = 1; i < pts.length; i++) {
             const a = pts[i - 1], b = pts[i];
             if (Math.hypot(b.x - a.x, b.y - a.y) < 0.02) continue;
             const seg = { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
-            if (i > 1) seg.cont = 1;
+            // cont 按本路径已发段数：首段被跳过时按下标标 cont
+            // 会让 G-code 从上一条路径末端直拉一条线过来。
+            if (emitted > 0) seg.cont = 1;
+            emitted++;
             segs.push(seg);
             if (segs.length >= 20000) return segs;
           }
@@ -7534,7 +7541,9 @@
         }
         return img;
       }
-      // 骨架邻居：斜邻居在两直邻居都在时不算，防拐角假分叉
+      // 骨架邻居：任一直邻居在时斜邻居不算，防拐角假分叉
+      // （旧写法要求两直邻居都在，L 形拐角只有一个直邻居，
+      // 斜边不抑制，拐角度数变 3 被切成碎段重复描）
       function skelNeighbors(skel, cols, rows, idx) {
         const c = idx % cols, r = (idx / cols) | 0;
         const out = [];
@@ -7544,8 +7553,8 @@
             const nc = c + dc, nr = r + dr;
             if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
             if (!skel[nr * cols + nc]) continue;
-            if (dc && dr && skel[r * cols + nc]
-                && skel[nr * cols + c]) continue;
+            if (dc && dr && (skel[r * cols + nc]
+                || skel[nr * cols + c])) continue;
             out.push(nr * cols + nc);
           }
         }
@@ -7899,8 +7908,10 @@
         }
         // Binarize uses gray < threshold, so threshold must exceed the
         // dark class value itself (otsu+1), else gray text vanishes.
-        const threshold = Math.round(
-          Math.min(230, Math.max(60, otsu + 1)) / 5) * 5;
+        // Round up to the 5-step (round() could go below otsu+1 and
+        // cut the dark class); cap 250 matches the UI input max.
+        const threshold = Math.ceil(
+          Math.min(250, Math.max(60, otsu + 1)) / 5) * 5;
         return { mode, threshold, spacing };
       }
       function applyAutoImageParams(entry) {
