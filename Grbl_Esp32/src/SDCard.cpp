@@ -30,7 +30,8 @@
 #    include <ff.h>  // f_getfree 算总/已用空间（IDF 3.2 无 statvfs）
 
 File                       myFile;
-bool                       SD_ready_next = false;  // Grbl has processed a line and is waiting for another
+bool                       SD_ready_next = false;
+bool                       sd_show_mode  = false;  // Grbl has processed a line and is waiting for another
 uint8_t                    SD_client     = CLIENT_SERIAL;
 WebUI::AuthenticationLevel SD_auth_level = WebUI::AuthenticationLevel::LEVEL_GUEST;
 uint32_t                   sd_current_line_number;     // stores the most recent line number read from the SD
@@ -50,7 +51,7 @@ extern volatile SDState    sd_state;  // 定义在文件后部，closeFile 需�
 // 路径校验：反斜杠/控制字符/独立的 ".." 或 "." 段一律拒绝。
 // VFS 层是 mountpoint+path 直接拼接（/sd + /../x），FatFs 虽然
 // 把根目录的 .. 当根目录，但不依赖这一层行为做安全边界。
-static bool sd_path_bad(const char* path) {
+bool sd_path_bad(const char* path) {
     if (!path || !path[0]) {
         return true;
     }
@@ -88,12 +89,14 @@ static size_t  sd_line_len   = 0;  // 缓冲内有效字节数
 static size_t  sd_file_size  = 0;  // openFile 时缓存，免每 4KB 查 size()
 static bool    sd_line_eof   = false;
 static bool    sd_line_error = false;
+static size_t  sd_line_file_pos = 0;  // 已预读到的文件偏移，免每 1KB 调 position() 走 VFS
 static void    sd_line_reset() {
     sd_line_pos   = 0;
     sd_line_len   = 0;
     sd_file_size  = 0;
     sd_line_eof   = false;
     sd_line_error = false;
+    sd_line_file_pos = 0;
 }
 
 static void listDirBudget(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client, int& budget) {
@@ -110,13 +113,14 @@ static void listDirBudget(fs::FS& fs, const char* dirname, uint8_t levels, uint8
     File file = root.openNextFile();
     while (file) {
         if (budget-- <= 0) {
-            // 条目总数上限：卡上文件极多时不无限刷屏/占主任务，
-            // 明确报截断而不是看起来像列完了。
             file.close();
-            grbl_sendf(CLIENT_ALL, "[MSG:SD list truncated]\r\n");
+            if (budget == -1) {  // report once, not per ancestor level
+                grbl_sendf(CLIENT_ALL, "[MSG:SD list truncated]\r\n");
+            }
             break;
         }
         if (file.isDirectory()) {
+            grbl_sendf(CLIENT_ALL, "[DIR:%s]\r\n", file.name());
             if (levels) {
                 // 先关掉 entry 再递归：max_files 有限，每层多占一个
                 // 打开句柄，目录深一点就 open 失败。名字先拷出来，
@@ -145,10 +149,11 @@ void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
         report_status_message(Error::FsFailedOpenDir, client);
         return;
     }
-    // 每层递归占 1 个目录句柄，max_files=8；调用方传 10 层时
-    // 深层 open 必然失败，钳到 6 层留余量给其他句柄。
-    if (levels > 6) {
-        levels = 6;
+    // 每层递归占 1 个目录句柄（levels=5 时最深 6 层 root
+    // 同时打开），max_files=8；钳到 5 层留 2 个句柄余量给
+    // 其他打开文件（书写/网页读），旧钳 6 只剩 1 个。
+    if (levels > 5) {
+        levels = 5;
     }
     int budget = 1024;
     listDirBudget(fs, dirname, levels, client, budget);
@@ -201,6 +206,7 @@ boolean closeFile() {
     }
     bool owned             = sd_print_claim_owned;
     sd_print_claim_owned   = false;
+    sd_show_mode           = false;
     SD_ready_next          = false;
     sd_current_line_number = 0;
     sd_line_reset();
@@ -254,7 +260,7 @@ boolean readFileLine(char* line, int maxlen) {
             // 按剩余大小读，区分真 EOF 与读错误：旧逐字节版
             // read() 出错返回 -1 被当成 0xFF 字符塞进 G-code，
             // 直到行长上限才停。现在剩余 >0 却读到 <=0 即报错。
-            size_t pos  = myFile.position();
+            size_t pos  = sd_line_file_pos;
             size_t size = sd_file_size;
             if (pos >= size) {
                 sd_line_eof = true;
@@ -273,6 +279,7 @@ boolean readFileLine(char* line, int maxlen) {
             }
             sd_line_pos = 0;
             sd_line_len = (size_t)v;
+            sd_line_file_pos += (size_t)v;
         }
         char c = (char)sd_line_buf[sd_line_pos++];
         if (c == '\0') {
@@ -298,6 +305,9 @@ boolean readFileLine(char* line, int maxlen) {
         line[len++] = c;
     }
     line[len] = '\0';
+    if (len == 0 && sd_current_line_number > 0) {
+        sd_current_line_number--;  // EOF-empty call is not a new line
+    }
     return len > 0;  // 最后一行无换行符时返回该行，下次返回 false
 }
 
@@ -308,7 +318,7 @@ float sd_report_perc_complete() {
     }
     // position() 是预读到的位置，减去缓冲里还没消费的字节
     size_t buffered = sd_line_len - sd_line_pos;
-    size_t pos      = myFile.position();
+    size_t pos      = sd_line_file_pos;
     pos             = pos > buffered ? pos - buffered : 0;
     float perc      = (float)pos / (float)sd_file_size * 100.0f;
     return perc > 100.0f ? 100.0f : perc;
@@ -394,6 +404,9 @@ static void*        sd_mount_reserve       = NULL;
 static void sd_mount_reserve_hold() {
     if (!sd_mount_reserve) {
         sd_mount_reserve = malloc(SD_MOUNT_RESERVE_BYTES);
+        if (!sd_mount_reserve) {
+            grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Error, "SD mount reserve alloc failed");
+        }
     }
 }
 static void sd_mount_reserve_release() {
@@ -553,7 +566,7 @@ static bool sd_verify_mounted(bool file_required) {
                     hash = hash * 33 + (uint8_t)*p;
                 }
                 if (pass == 0 && !entry.isDirectory() && entry.size() > 0 &&
-                    candCount < 1) {
+                    candCount < 3) {
                     // 只收前 3 个候选：旧写法满了还往 cand[2] 写，
                     // 第 3 个候选被后面每个文件覆盖，实际验的
                     // 是第 1、2 个加最后一个，中间文件从没验过
@@ -577,10 +590,41 @@ static bool sd_verify_mounted(bool file_required) {
             return false;
         }
     }
+    if (candCount == 0 && file_required) {
+        // Card layout is fonts/<lib>/... + gcode/...: root usually has
+        // only directories, so root-only candidates verified nothing but
+        // directory names. Drill one level for a real data file.
+        const char* drill[2] = { "/fonts", "/gcode" };
+        for (int d = 0; d < 2 && candCount < 3; d++) {
+            File dir = SD.open(drill[d]);
+            if (!dir || !dir.isDirectory()) { if (dir) dir.close(); continue; }
+            File e = dir.openNextFile();
+            while (e && candCount < 3) {
+                String p = e.name();
+                if (p.length() && p[0] != '/') p = String(drill[d]) + "/" + p;
+                if (!e.isDirectory() && e.size() > 0) {
+                    cand[candCount] = p; candSize[candCount] = e.size(); candCount++;
+                } else if (e.isDirectory() && d == 0) {
+                    File sub = SD.open(p);
+                    if (sub && sub.isDirectory()) {
+                        File se = sub.openNextFile();
+                        while (se && candCount < 3) {
+                            String sp = se.name();
+                            if (sp.length() && sp[0] != '/') sp = p + "/" + sp;
+                            if (!se.isDirectory() && se.size() > 0) {
+                                cand[candCount] = sp; candSize[candCount] = se.size(); candCount++;
+                            }
+                            se.close(); se = sub.openNextFile();
+                        }
+                    }
+                    if (sub) sub.close();
+                }
+                e.close(); e = dir.openNextFile();
+            }
+            dir.close();
+        }
+    }
     if (candCount == 0 || !file_required) {
-        // 根目录没有文件可读，或已是阶梯最后一档：目录两遍一致
-        // 即通过。最后一档还因首文件读不通整卡报无卡的话，
-        // 单个文件/FAT 局部损坏就会让整张卡永远"断开"。
         return true;
     }
     // 同一文件读两遍比对哈希：单遍读成功不代表数据没错位。
@@ -677,12 +721,11 @@ bool SdMmcFS::begin_at(uint32_t freq_khz, bool last_resort) {
     sd_mount_reserve_release();  // 预留块让给挂载分配，见上
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sd", &host, &slot, &mount_config, &sd_card);
     if (err != ESP_OK) {
-        sd_mount_reserve_hold();  // 失败清理已还内存，占回保底
-        // IDF 3.2 的 mount 失败路径自己已做完整清理（host deinit、
-        // 注销 VFS/diskio、free 并置空内部 s_card，核对过预编译库），
-        // 所以重试不会 INVALID_STATE；这里再调 unmount 只是双保险，
-        // 此时它只会回 INVALID_STATE，无副作用。
+        // Unmount cleanup first, then re-hold the reserve: holding first
+        // can fail while partial mount allocations are still live, and
+        // nothing re-held it after unmount freed them.
         esp_vfs_fat_sdmmc_unmount();
+        sd_mount_reserve_hold();
         sd_card           = NULL;
         sd_card_id_val    = 0;
         sd_last_mount_err = err;
@@ -809,6 +852,9 @@ static bool sd_fatfs_space(uint64_t* total, uint64_t* used) {
         FATFS*   fsinfo  = NULL;
         DWORD    fre_clust;
         if (f_getfree(path, &fre_clust, &fsinfo) == FR_OK && fsinfo != NULL) {
+            if (fsinfo->n_fatent <= 2 || fsinfo->csize == 0) {
+                continue;  // corrupt FAT: n_fatent-2 would underflow
+            }
             uint64_t cluster_bytes = (uint64_t)fsinfo->csize * 512;
             DWORD    total_clust   = fsinfo->n_fatent - 2;
             if (fre_clust > total_clust) {
