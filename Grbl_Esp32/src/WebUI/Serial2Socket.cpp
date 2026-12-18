@@ -93,15 +93,26 @@ namespace WebUI {
             _lastflush = millis();
         }
 
-        //send full line
-        if (_TXbufferSize + size > TXBUFFERSIZE) {
-            flush();
-        }
-
-        //need periodic check to force to flush in case of no end
-        for (int i = 0; i < size; i++) {
-            _TXbuffer[_TXbufferSize] = buffer[i];
-            _TXbufferSize++;
+        // 分片填：单条文本可超过 TXBUFFERSIZE（grbl_sendf
+        // 长 MSG/设置行），旧写法 flush 后整段 memcpy 式
+        // 逐字节写入 1200 字节缓冲，超长部分直接写穿
+        // _TXbufferSize/_RXbuffer，静态区损坏。
+        while (size > 0) {
+            size_t space = TXBUFFERSIZE - _TXbufferSize;
+            size_t chunk = size < space ? size : space;
+            memcpy(_TXbuffer + _TXbufferSize, buffer, chunk);
+            _TXbufferSize += chunk;
+            buffer += chunk;
+            size -= chunk;
+            if (_TXbufferSize >= TXBUFFERSIZE) {
+                flush();
+                if (_TXbufferSize >= TXBUFFERSIZE) {
+                    // socket 已 detach、flush 排不掉：丢弃
+                    // 余下文本，不能原地自旋堵死调用任务。
+                    _TXbufferSize = 0;
+                    break;
+                }
+            }
         }
         log_i("[SOCKET]buffer size %d", _TXbufferSize);
         handle_flush();
@@ -165,7 +176,9 @@ namespace WebUI {
         }
     }
     void Serial_2_Socket::flush(void) {
-        if (_TXbufferSize > 0) {
+        // detachWS 后 handle_flush 仍可能被周期调用，
+        // _web_socket 为空时 broadcastBIN 是空指针解引用。
+        if (_TXbufferSize > 0 && _web_socket) {
             log_i("[SOCKET]flush data, buffer size %d", _TXbufferSize);
             _web_socket->broadcastBIN(_TXbuffer, _TXbufferSize);
 
