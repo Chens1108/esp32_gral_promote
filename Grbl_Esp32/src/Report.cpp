@@ -208,7 +208,8 @@ void report_status_message(Error status_code, uint8_t client) {
     switch (status_code) {
         case Error::Ok:  // Error::Ok
 #ifdef ENABLE_SD_CARD
-            if (get_sd_state(false) == SDState::BusyPrinting &&
+            if (sd_executing_line &&
+                get_sd_state(false) == SDState::BusyPrinting &&
                 sd_file_open() && !sd_show_mode) {
                 SD_ready_next = true;  // flag so system_execute_line() will send the next line
             } else {
@@ -220,8 +221,11 @@ void report_status_message(Error status_code, uint8_t client) {
             break;
         default:
 #ifdef ENABLE_SD_CARD
-            // do we need to stop a running SD job?
-            if (get_sd_state(false) == SDState::BusyPrinting) {
+            // 只处理 SD 文件本行的错误：无关命令的 error 不能
+            // 掐断书写任务，readFileLine 的读错误报告也不能在
+            // 这里关文件（会清掉 sd_line_error，调用方误判成功）
+            if (sd_executing_line &&
+                get_sd_state(false) == SDState::BusyPrinting) {
                 if (status_code == Error::GcodeUnsupportedCommand) {
                     grbl_sendf(client, "error:%d\r\n", (int)status_code);
                     // Detail as MSG, not a second error: line (senders would

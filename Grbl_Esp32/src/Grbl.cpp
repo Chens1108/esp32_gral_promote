@@ -85,6 +85,7 @@ static void reset_variables() {
 
     sys_probe_state                      = Probe::Off;
     sys_rt_exec_state.value              = 0;
+    sys_rt_reset_req                     = false;
     sys_rt_exec_accessory_override.value = 0;
     sys_rt_exec_alarm                    = ExecAlarm::None;
     cycle_stop                           = false;

@@ -267,6 +267,9 @@ namespace WebUI {
         mdns_service_remove("_http", "_tcp");
 #    endif
         if (_socket_server) {
+            // 先 detach 再删：Serial2Socket 还指着它时，关无线后
+            // 的 [MSG]/ok/status write 会对已删对象 broadcast
+            Serial2Socket.detachWS();
             delete _socket_server;
             _socket_server = NULL;
         }
@@ -1849,6 +1852,32 @@ namespace WebUI {
     static void snap_invalidate_spiffs_file(const String&) {}
 #endif
 
+    void Web_Server::snapshot_invalidate_sd() {
+#    ifdef ENABLE_SD_CARD
+        snap_sd_invalidate_all();
+#    endif
+    }
+    void Web_Server::snapshot_invalidate_flash_all() {
+        snap_invalidate_flash();
+#    ifdef ENABLE_SD_CARD
+        // ESP710 格式化连内置字体一起没了：字体名单/发现缓存
+        // 一并失效，下次查名单重新发现，不显示已不存在的 Flash 库。
+        snap_invalidate_fonts();
+        font_libs_cache_valid = false;
+        font_boot_done        = false;
+#    endif
+    }
+    bool Web_Server::spiffs_lock() {
+        scan_locks_init();
+        return spiffs_mux &&
+               xSemaphoreTakeRecursive(spiffs_mux, portMAX_DELAY) == pdTRUE;
+    }
+    void Web_Server::spiffs_unlock() {
+        if (spiffs_mux) {
+            xSemaphoreGiveRecursive(spiffs_mux);
+        }
+    }
+
 
     //Root of Webserver/////////////////////////////////////////////////////
 
@@ -2321,6 +2350,25 @@ namespace WebUI {
         }
         //if it is internal command [ESPXXX]<parameter>
         cmd.trim();
+        if (cmd.startsWith("[ESP700]")) {
+            // ESP700 整文件同步执行：HTTP 直达时跑在 core0 输入
+            // 任务里，跑完前 ! ~ ? 0x18 全堵在缓冲、急停失效，
+            // 文件里有 M0 还会自锁。转 $LocalFS/Run 进串口队列
+            // 交 core1 协议循环执行，与串口命令天然串行；真实
+            // 结果经 WS/串口 ok/error 回，HTTP 只回已排队。
+            if (auth_level == AuthenticationLevel::LEVEL_GUEST) {
+                _webserver->send(401, "text/plain", "Authentication failed!\n");
+                return;
+            }
+            String queued = "$LocalFS/Run=" + cmd.substring(8) + "\n";
+            if (queued.length() >= 256) {
+                _webserver->send(413, "text/plain", "Error: command too large");
+                return;
+            }
+            bool ok = Serial2Socket.push(queued.c_str());
+            _webserver->send(ok ? 200 : 500, "text/plain", ok ? "ok" : "Error");
+            return;
+        }
         if (cmd.startsWith("[ESP")) {  // only line-start: G-code comment containing [ESP is not a command
             if (cmd.length() > 255) {
                 // 超长内部命令以前静默截断后执行（改密码/SSID

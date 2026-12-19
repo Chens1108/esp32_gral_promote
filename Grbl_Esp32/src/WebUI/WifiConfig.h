@@ -104,6 +104,7 @@ namespace WebUI {
         static bool        begin();
         static void        end();
         static void        handle();
+        static void        requestRadioState(bool on);  // ESP115 延迟切换，见 handle()
         static void        reset_settings();
         static bool        Is_WiFi_on();
 

@@ -206,7 +206,10 @@ void clientCheckTask(void* pvParameters) {
                 execute_realtime_command(static_cast<Cmd>(data), client);
             } else {
 #if defined(ENABLE_SD_CARD)
-                if (get_sd_state(false) < SDState::Busy) {
+                // 只在脱机书写中拒收行输入（防插队进任务流）；
+                // 预扫描/抽笔画/上传等忙状态不该丢命令，旧判断
+                // < Busy 把它们全拦了，串口/WS 时灵时不灵
+                if (get_sd_state(false) != SDState::BusyPrinting) {
 #endif  //ENABLE_SD_CARD
                     vTaskEnterCritical(&myMutex);
                     client_buffer[client].write(data);

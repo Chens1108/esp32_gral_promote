@@ -50,6 +50,17 @@ namespace WebUI {
         void handle();
 
         static long     get_client_ID();
+        // WebSettings 的 ESP215/ESP710 改了 SD/SPIFFS 内容后失效
+        // 网页快照，否则文件/字体列表一直显示已删条目（快照
+        // 函数是 WebServer.cpp 内的 static，只能经这里暴露）。
+        static void     snapshot_invalidate_sd();
+        static void     snapshot_invalidate_flash_all();
+        // SPIFFS 递归锁（与预扫描/网页 handler 共用同一把）：
+        // ESP710 格式化、ESP701 查看、LocalFS 列表以前裸碰
+        // SPIFFS，可与 core0 预扫描落缓存/发首页并发。返回
+        // false=锁建不出来（OOM），调用方按旧行为继续。
+        static bool     spiffs_lock();
+        static void     spiffs_unlock();
         static void     ws_pump();  // 长 HTTP 处理中周期性泵 WS，防状态通道被堵断
         static uint16_t port() { return _port; }
 

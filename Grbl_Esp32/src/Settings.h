@@ -108,6 +108,11 @@ public:
     Setting*          next() { return link; }
 
     Error check(char* s);
+    // 设置成功落盘后的事后钩子：checker(NULL) 是既定约定
+    // （postMotorSetting 刷新电机、checkSpindleChange 停主轴
+    // 都靠它），但旧代码从没人调用，$2/$3 改完报 ok 显示
+    // 新值、X/Y 方向却不生效直到重启。
+    void postSet() { if (_checker) _checker(NULL); }
 
     static Error report_nvs_stats(const char* value, WebUI::AuthenticationLevel auth_level, WebUI::ESPResponseStream* out) {
         nvs_stats_t stats;

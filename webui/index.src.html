@@ -1508,7 +1508,18 @@
         // 若固件 /command 不接受控制字符，退而发 M112。
         // 注：M112 是 Marlin 急停、Grbl 原生不识别，仅作兜底尝试，
         // 融合时以固件实际支持为准，必要时改为 WebSocket 直发 0x18。
+        // 任务代次：开始书写捕获当前代次，停止/急停递增；
+        // 准备阶段（预扫描/SD 探测/上传/校验/确认弹窗）每段
+        // 后核对，代次变了就中止，免得用户已按停止、原流程
+        // 随后仍把任务启动起来
+        _jobGen: 0,
+        cancelPendingJob() { this._jobGen++; },
         async emergencyStop() {
+          this.cancelPendingJob();
+          // 弹窗里的急停也走这里：不 abortStream，直连书写
+          // 还挂在等 ok（最长 120 秒）甚至继续下发后续行
+          this.abortStream();
+          this._jobRunning = false;
           const r = await this.sendCommand("\x18",
             { label: "急停（软复位 0x18）", quiet: true });
           if (r.ok) {
@@ -1571,6 +1582,7 @@
         async stopJob() {
           if (this._stopInFlight) return { ok: false, reason: "stopping" };
           this._stopInFlight = true;
+          this.cancelPendingJob();  // 连正在准备开始的任务一起取消
           try {
           this.abortStream();
           this._jobRunning = false;
@@ -1708,7 +1720,9 @@
         // 明确报错并返回 { ok:false, stage }，调用方据此弹窗问
         // 是否改直连（upload/verify 阶段机器未开始）；开始书写
         // 不自动下载到电脑，保存文件只走下载按钮。
-        async sendJob(gcode, filename) {
+        async sendJob(gcode, filename, gen) {
+          const cancelled = () =>
+            gen !== undefined && gen !== this._jobGen;
           filename = /^[\w.-]{1,64}\.(gcode|nc)$/i.test(filename || "")
             ? filename : "writing.gcode";
           // 脱机书写流程：生成 G-code → 上传到 SD 卡 → 校验大小
@@ -1734,6 +1748,7 @@
             log("err", "上传 SD 失败：" + up.reason);
             return { ok: false, stage: "upload", reason: up.reason };
           }
+          if (cancelled()) return { ok: false, stage: "cancelled" };
           log("info", "校验文件大小…");
           // 只读 1 字节拿 X-File-Size 校验：旧法列根目录全部
           // G-code 再找文件，文件多时慢、超 512 个还会被截断误报
@@ -1748,6 +1763,8 @@
             return { ok: false, stage: "verify", reason: "size mismatch" };
           }
           log("ok", "校验通过（" + bytes + " 字节）");
+          // 上传/校验期间按了停止/急停：文件留在 SD，但绝不启动
+          if (cancelled()) return { ok: false, stage: "cancelled" };
           log("info", "启动脱机书写…");
           // $SD/Run 的语义失败（报警/忙/文件打不开）只经 WS
           // 回 error，HTTP 响应看不到：先挂 ack 等待再下发，
@@ -5931,6 +5948,9 @@
                 if (fontLibPath(fontPrimary)
                     && !ids.includes(fontPrimary)) {
                   fontPrimary = "flash"; selChanged = true;
+                  // 英文字宽表同步切回 Flash，否则汉字已切
+                  // Flash、英文仍按已移除 SD 库的比例排版
+                  LATIN_GLYPHS = flashLatinGlyphs;
                 }
                 if (fontLibPath(fontSecondary)
                     && !ids.includes(fontSecondary)) {
@@ -7080,8 +7100,9 @@
         }
         return breaks + 1;
       }
-      // 排版入口（预览/分页/G-code 共用）：整页适配开启且原始
-      // 排版溢出目标页数时，二分找最大缩放比例（下限 70%）使
+      // 排版入口（预览/分页/G-code 共用）：整页适配按
+      // contentPages 判断（文末空白页不生成 G-code，不算溢出），
+      // 原始排版溢出目标页数时，二分找最大缩放比例（下限 70%）使
       // 页数恰好装进目标；缩放只减小不放大，内容本来装得下时
       // 保持 100%。顶到下限仍溢出则按 70% 排并标记 floorHit。
       // 字号不是字体库写死的：笔画中线是矢量坐标，溢出源于
@@ -7091,7 +7112,7 @@
         layoutStale = false;
         const target = fitTargetPages();
         const baseLayout = computeLayoutScaled(1);
-        if (!target || baseLayout.totalPages <= target
+        if (!target || baseLayout.contentPages <= target
           || baseLayout.usableW <= 5 || baseLayout.usableH <= 5) {
           state.fit.scale = 1;
           state.fit.floorHit = false;
@@ -7099,7 +7120,7 @@
           return baseLayout;
         }
         const atFloor = computeLayoutScaled(FIT_MIN_SCALE);
-        if (atFloor.totalPages > target) {
+        if (atFloor.contentPages > target) {
           state.fit.scale = FIT_MIN_SCALE;
           state.fit.floorHit = true;
           syncFitUI(atFloor);
@@ -7109,7 +7130,7 @@
         for (let i = 0; i < 9 && hi - lo > 0.002; i++) {
           const mid = (lo + hi) / 2;
           const lay = computeLayoutScaled(mid);
-          if (lay.totalPages <= target) { lo = mid; best = lay; }
+          if (lay.contentPages <= target) { lo = mid; best = lay; }
           else hi = mid;
         }
         state.fit.scale = lo;
@@ -7135,7 +7156,7 @@
           const pct = Math.round(fit.scale * 100);
           if (fit.floorHit) {
             const target = fitTargetPages();
-            const pages = layout ? layout.totalPages : target + 1;
+            const pages = layout ? layout.contentPages : target + 1;
             html = modeText + " · <span class=\"fit-warn\">下限 "
               + pct + "% 仍超 " + (pages - target)
               + " 页</span>，减小字号/边距";
@@ -7173,10 +7194,10 @@
           ? "适配到一页" : "按原页 " + target + " 页";
         if (fit.floorHit) {
           log("warn", "整页适配到下限 " + pct + "% 仍溢出（"
-            + layout.totalPages + "/" + target + " 页），减小字号或边距");
+            + layout.contentPages + "/" + target + " 页），减小字号或边距");
         } else if (fit.scale < 0.999) {
           log("ok", "整页适配（" + modeText + "）缩放 " + pct
-            + "%，装进 " + layout.totalPages + " 页");
+            + "%，装进 " + layout.contentPages + " 页");
         } else {
           log("ok", "整页适配（" + modeText + "）100% 正好装下");
         }
@@ -9797,14 +9818,19 @@
         // 入口同步占锁：旧写法等 waitPrescan 完才置位，等待
         // 期间二次点击/图片页入口能再进来一份，两个任务抢 SD
         jobStarting = true;
+        const gen = Backend._jobGen;
         try {
           if (!await waitPrescan("开始书写")) return;
-          return await startJobInner(gcode, btn, filename);
+          if (gen !== Backend._jobGen) {
+            log("warn", "已取消，未开始书写"); return;
+          }
+          return await startJobInner(gcode, btn, filename, gen);
         } finally {
           jobStarting = false;
         }
       }
-      async function startJobInner(gcode, btn, filename) {
+      async function startJobInner(gcode, btn, filename, gen) {
+        const cancelled = () => gen !== Backend._jobGen;
         if (typeof fontLibUploading !== "undefined" && fontLibUploading) {
           log("warn", "字体库上传中，等完成再开始书写"); return;
         }
@@ -9819,6 +9845,7 @@
         // 要保存文件由用户自己点「下载 / 保存」。
         const offerDirect = async (message) => {
           const go = await confirmInPage(message, "直连书写");
+          if (cancelled()) { log("warn", "已取消，未开始书写"); return; }
           if (!go) {
             log("warn", "已取消，未开始书写");
             showGcodeViewer(gcode, "未开始书写", filename);
@@ -9847,6 +9874,7 @@
             await new Promise((r) => setTimeout(r, 1000));
             sdState = await probeSdState();
           }
+          if (cancelled()) { log("warn", "已取消，未开始书写"); return; }
           if (sdState !== "ready") {
             const why = sdState === "busy" ? "SD 卡忙"
               : sdState === "unknown" ? "SD 状态未知（固件无响应）"
@@ -9855,7 +9883,7 @@
             return;
           }
           btn.textContent = "上传并启动中…";
-          const result = await Backend.sendJob(gcode, filename);
+          const result = await Backend.sendJob(gcode, filename, gen);
           // writing.gcode 已落 SD 根目录：文件列表缓存作废，
           // 切到机器页能看到新文件，不用手动刷新
           if (typeof clearSdFileCache !== "undefined") {
@@ -11789,6 +11817,7 @@
       let fontPreviewBufSig = "";
       let fontPreviewBufAt = 0;
       let fontPreviewBufPromise = null;
+      let fontPreviewBufPromiseSig = "";  // 在途请求对应的签名
       let fontPreviewBufFailSig = "";
       let fontPreviewBufFailAt = 0;
       let fontPreviewBufFailMs = 30000; // 本次失败的重试间隔
@@ -11817,13 +11846,20 @@
           return fontPreviewBuf;
         }
         if (fontPreviewBufPromise) {
+          // 在途的是别的库的请求（切库太快）：等它完再为当前
+          // 签名重拉。旧写法只比当前签名与自己捕获的签名，
+          // 两者相等就把旧库结果当新库的返回，新库预览
+          // 永远停在「未加载」/旧字形
+          const inFlightSig = fontPreviewBufPromiseSig;
           const old = await fontPreviewBufPromise;
-          return fontPreviewSig() === sig ? old : loadFontPreviewBuf();
+          return inFlightSig === sig && fontPreviewSig() === sig
+            ? old : loadFontPreviewBuf();
         }
         if (sig === fontPreviewBufFailSig
             && Date.now() - fontPreviewBufFailAt < fontPreviewBufFailMs) {
           return fontPreviewBuf || {};
         }
+        fontPreviewBufPromiseSig = sig;
         fontPreviewBufPromise = (async () => {
           try {
             const sel = selectedFontPreviewPaths();

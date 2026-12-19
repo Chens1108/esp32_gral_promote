@@ -32,6 +32,7 @@
 File                       myFile;
 bool                       SD_ready_next = false;
 bool                       sd_show_mode  = false;  // Grbl has processed a line and is waiting for another
+volatile bool              sd_executing_line = false;  // 见 SDCard.h：report 的 SD 副作用只认它
 uint8_t                    SD_client     = CLIENT_SERIAL;
 WebUI::AuthenticationLevel SD_auth_level = WebUI::AuthenticationLevel::LEVEL_GUEST;
 uint32_t                   sd_current_line_number;     // stores the most recent line number read from the SD
@@ -165,6 +166,12 @@ void listDir(fs::FS& fs, const char* dirname, uint8_t levels, uint8_t client) {
 // 条件 set Idle 会把别人的占用踩掉、放第三个任务进来并发碰卡。
 static bool sd_print_claim_owned = false;
 
+// 状态报告在 core0 读、文件在 core1 读/关：报告只许读这两份
+// 静态缓存，不许碰 myFile（name() 是裸指针，关文件即释放，
+// 跨核 strncpy 是 use-after-free；(bool)myFile 同理读共享对象）
+static volatile bool sd_file_is_open = false;
+static char          sd_current_filename[50] = "";
+
 boolean openFile(fs::FS& fs, const char* path) {
     // 先原子占用再开文件：调用方查完 Idle 到这里之间，网页任务
     // 可能已经占用 SD 在读/写，不能两边同时用。
@@ -193,6 +200,9 @@ boolean openFile(fs::FS& fs, const char* path) {
     sd_current_line_number = 0;
     sd_line_reset();
     sd_file_size = myFile.size();
+    strncpy(sd_current_filename, myFile.name() ? myFile.name() : "", 49);
+    sd_current_filename[49] = 0;
+    sd_file_is_open         = true;
     return true;
 }
 
@@ -206,6 +216,8 @@ boolean closeFile() {
     }
     bool owned             = sd_print_claim_owned;
     sd_print_claim_owned   = false;
+    sd_file_is_open        = false;
+    sd_current_filename[0] = 0;
     sd_show_mode           = false;
     SD_ready_next          = false;
     sd_current_line_number = 0;
@@ -313,7 +325,7 @@ boolean readFileLine(char* line, int maxlen) {
 
 // return a percentage complete 50.5 = 50.5%
 float sd_report_perc_complete() {
-    if (!myFile || sd_file_size == 0) {
+    if (!sd_file_is_open || sd_file_size == 0) {
         return 0.0;  // 空文件除零保护
     }
     // position() 是预读到的位置，减去缓冲里还没消费的字节
@@ -1186,7 +1198,7 @@ bool sd_read_failed() {
 }
 
 bool sd_file_open() {
-    return (bool)myFile;
+    return sd_file_is_open;  // 静态标志，不跨核读 myFile 对象
 }
 
 // 开机后台挂载任务：等电源/user_outputs 稳定后挂一次。
@@ -1219,11 +1231,9 @@ void sd_start_boot_mount() {
 void sd_get_current_filename(char* name) {
     // 调用方缓冲均为 char[50]（Protocol.cpp/Report.cpp），签名
     // 无长度参数，只能按 50 上界截断，防长文件名溢出。
-    if (myFile && myFile.name()) {
-        strncpy(name, myFile.name(), 49);
-        name[49] = 0;
-    } else {
-        name[0] = 0;
-    }
+    // 只读 openFile 时拷好的静态缓存：core0 状态报告直接读
+    // myFile.name() 裸指针，与 core1 关文件释放竞态是 UAF
+    strncpy(name, sd_current_filename, 49);
+    name[49] = 0;
 }
 #endif  //ENABLE_SD_CARD

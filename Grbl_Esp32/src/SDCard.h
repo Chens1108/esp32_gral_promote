@@ -72,6 +72,12 @@ enum class SDState : uint8_t {
 
 extern bool                       SD_ready_next;
 extern bool                       sd_show_mode;  // ESP221 viewing: ok must not advance/execute the file  // Grbl has processed a line and is waiting for another
+// 正在执行 SD 文件的一行（Protocol 喂行 / runSDFile 首行）时为真。
+// report_status_message 的 SD 副作用（置 ready_next / 出错关文件）
+// 只认这个标志：不分来源时，无关命令的 error 会掐断书写任务、
+// 查看文件期间的不支持指令会把被查看的行当 G-code 执行，
+// readFileLine 自己的读错误报告还会反手关文件清掉错误标志。
+extern volatile bool              sd_executing_line;
 extern uint8_t                    SD_client;
 extern WebUI::AuthenticationLevel SD_auth_level;
 

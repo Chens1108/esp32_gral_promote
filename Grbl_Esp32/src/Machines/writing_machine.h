@@ -137,6 +137,9 @@ the Free Software Foundation, either version 3 of the License, or
 #define DEFAULT_STATUS_REPORT_MASK 1
 #define DEFAULT_JUNCTION_DEVIATION 0.01
 #define DEFAULT_ARC_TOLERANCE 0.002
+// 舵机 PWM 更新周期（tick≈ms）：默认 75ms 时落笔后 XY 已启动、
+// 笔还没完全落下，每笔开头一段偏淡/缺失；10ms 跟得上落笔段
+#define SERVO_TIMER_INTERVAL 10
 #define DEFAULT_REPORT_INCHES 0
 #define DEFAULT_LASER_MODE 0
 #define DEFAULT_SPINDLE_RPM_MAX 1000.0

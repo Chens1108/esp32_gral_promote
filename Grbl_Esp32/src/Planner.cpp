@@ -381,6 +381,18 @@ uint8_t plan_buffer_line(float* target, plan_line_data_t* pl_data) {
         // changed dynamically during operation nor can the line move geometry. This must be kept in
         // memory in the event of a feedrate override changing the nominal speeds of blocks, which can
         // change the overall maximum entry speed conditions of all blocks.
+        // 写字机抬/落笔是纯 Z 段接 XY 笔画段：正交交界以前
+        // 算出约 248mm/min 交界速度，落笔未到位 XY 就起步、
+        // 笔末 XY 未停稳就抬笔，开头偏淡/末端洇墨。纯 Z 与
+        // 含 XY 的段相接时交界速度归零（电机坐标下 Z 直通，
+        // CoreXY 的 X/Y 分量判断同样成立）。
+        bool prev_pure_z = (n_axis > Z_AXIS) && fabs(pl.previous_unit_vec[Z_AXIS]) > 0.99f;
+        bool cur_pure_z  = (n_axis > Z_AXIS) && fabs(unit_vec[Z_AXIS]) > 0.99f;
+        bool prev_has_xy = fabs(pl.previous_unit_vec[X_AXIS]) > 0.01f || fabs(pl.previous_unit_vec[Y_AXIS]) > 0.01f;
+        bool cur_has_xy  = fabs(unit_vec[X_AXIS]) > 0.01f || fabs(unit_vec[Y_AXIS]) > 0.01f;
+        if ((prev_pure_z && cur_has_xy && !cur_pure_z) || (cur_pure_z && prev_has_xy && !prev_pure_z)) {
+            block->max_junction_speed_sqr = 0.0;
+        } else {
         float junction_unit_vec[MAX_N_AXIS];
         float junction_cos_theta = 0.0;
         for (idx = 0; idx < n_axis; idx++) {
@@ -403,6 +415,7 @@ uint8_t plan_buffer_line(float* target, plan_line_data_t* pl_data) {
                     MAX(MINIMUM_JUNCTION_SPEED * MINIMUM_JUNCTION_SPEED,
                         (junction_acceleration * junction_deviation->get() * sin_theta_d2) / (1.0 - sin_theta_d2));
             }
+        }
         }
     }
     // Block system motion from updating this data to ensure next g-code motion is computed correctly.

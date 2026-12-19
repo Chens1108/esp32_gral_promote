@@ -177,6 +177,7 @@ Error IntSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 
@@ -294,6 +295,7 @@ Error AxisMaskSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 
@@ -411,6 +413,7 @@ Error FloatSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 
@@ -522,6 +525,7 @@ Error StringSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 
@@ -651,6 +655,7 @@ Error EnumSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 
@@ -756,6 +761,7 @@ Error FlagSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 const char* FlagSetting::getDefaultString() {
@@ -849,6 +855,7 @@ Error IPaddrSetting::setStringValue(char* s) {
             return Error::NvsSetFailed;
         }
     }
+    postSet();
     return Error::Ok;
 }
 

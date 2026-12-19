@@ -504,8 +504,10 @@ void mc_override_ctrl_update(uint8_t override_state) {
 void mc_reset() {
     grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Debug, "mc_reset()");
     // Only this function can set the system reset. Helps prevent multiple kill calls.
-    if (!sys_rt_exec_state.bit.reset) {
-        sys_rt_exec_state.bit.reset = true;
+    // 独立单字节标志：以前用位域，core1 清 feedHold 等位时
+    // 的读-改-写可能把 core0 刚置的 reset 位抹掉，急停丢失。
+    if (!sys_rt_reset_req) {
+        sys_rt_reset_req = true;
         // Kill spindle and coolant.
         spindle->stop();
         coolant_stop();

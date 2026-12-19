@@ -744,7 +744,24 @@ namespace WebUI {
     /**
      * Handle not critical actions that must be done in sync environement
      */
+    // ESP115 待执行的无线开关：-1 无，0 关，1 开。命令在
+    // HTTP 处理栈/串口任务里只登记，真正 StopWiFi/begin
+    // （会 delete/重建 _webserver）在 handle() 顶层执行，
+    // 不在任何 handler 栈内，也不与 handleClient 跨核拆台。
+    static volatile int8_t pending_radio = -1;
+    void WiFiConfig::requestRadioState(bool on) { pending_radio = on ? 1 : 0; }
+
     void WiFiConfig::handle() {
+        if (pending_radio >= 0) {
+            bool on       = pending_radio == 1;
+            pending_radio = -1;
+            if (WiFi.getMode() != WIFI_MODE_NULL) {
+                StopWiFi();
+            }
+            if (on) {
+                begin();
+            }
+        }
         //Services
         COMMANDS::wait(0);
         wifi_services.handle();

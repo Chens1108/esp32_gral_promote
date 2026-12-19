@@ -169,7 +169,10 @@ void protocol_main_loop() {
             char fileLine[255];
             if (readFileLine(fileLine, 255)) {
                 SD_ready_next = false;
+                bool prev_exec = sd_executing_line;
+                sd_executing_line = true;
                 report_status_message(execute_line(fileLine, SD_client, SD_auth_level), SD_client);
+                sd_executing_line = prev_exec;
             } else {
                 // readFileLine 返回 false 有三种：真 EOF、读错误/
                 // 超长行/NUL（sd_line_error）、文件已被停止关掉。
@@ -296,22 +299,22 @@ void protocol_exec_rt_system() {
         // Halt everything upon a critical event flag. Currently hard and soft limits flag this.
         if ((alarm == ExecAlarm::HardLimit) || (alarm == ExecAlarm::SoftLimit)) {
             report_feedback_message(Message::CriticalEvent);
-            sys_rt_exec_state.bit.reset = false;  // Disable any existing reset
+            sys_rt_reset_req = false;  // Disable any existing reset
             do {
                 // Block everything, except reset and status reports, until user issues reset or power
                 // cycles. Hard limits typically occur while unattended or not paying attention. Gives
                 // the user and a GUI time to do what is needed before resetting, like killing the
                 // incoming stream. The same could be said about soft limits. While the position is not
                 // lost, continued streaming could cause a serious crash if by chance it gets executed.
-            } while (!sys_rt_exec_state.bit.reset);
+            } while (!sys_rt_reset_req);
         }
         sys_rt_exec_alarm = ExecAlarm::None;
     }
     ExecState rt_exec_state;
     rt_exec_state.value = sys_rt_exec_state.value;  // Copy volatile sys_rt_exec_state.
-    if (rt_exec_state.value != 0 || cycle_stop) {   // Test if any bits are on
+    if (rt_exec_state.value != 0 || cycle_stop || sys_rt_reset_req) {  // Test if any bits are on
         // Execute system abort.
-        if (rt_exec_state.bit.reset) {
+        if (sys_rt_reset_req) {
             sys.abort = true;  // Only place this is set true.
             return;            // Nothing else to do but exit.
         }

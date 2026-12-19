@@ -186,6 +186,31 @@ Error WebCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Web
     if (_cmdChecker && _cmdChecker()) {
         return Error::AnotherInterfaceBusy;
     }
+    // espresponse/params/webColumn 是全局共享：HTTP [ESP] 在
+    // core0 直调、串口/WS $ESP 在 core1 协议循环执行，旧写法
+    // 无互斥，两边同时进 action 会把对方的响应流指针换掉，
+    // 对方返回栈帧销毁后这边还在写即 UAF，params 也会串参
+    // 写错设置。递归锁（runLocalFile 同任务嵌套 action）；
+    // 等锁封顶 2 秒回 Busy：长命令（跑文件/列 SD）占锁时
+    // 另一接口的 ESP 命令明确报错，不堵死协议循环拖住
+    // 实时停止（实时指令不走这里）。
+    static SemaphoreHandle_t action_mux = nullptr;
+    if (!action_mux) {
+        // 双核同时首用不能各建一把：候选锁临界区内发布，
+        // 输家在临界区外删（建/删锁要 malloc，不能在临界区内）
+        SemaphoreHandle_t cand = xSemaphoreCreateRecursiveMutex();
+        static portMUX_TYPE init_mux = portMUX_INITIALIZER_UNLOCKED;
+        portENTER_CRITICAL(&init_mux);
+        bool won = !action_mux;
+        if (won) action_mux = cand;
+        portEXIT_CRITICAL(&init_mux);
+        if (!won && cand) vSemaphoreDelete(cand);
+    }
+    bool locked = action_mux &&
+                  xSemaphoreTakeRecursive(action_mux, pdMS_TO_TICKS(2000)) == pdTRUE;
+    if (action_mux && !locked) {
+        return Error::AnotherInterfaceBusy;
+    }
     char empty = '\0';
     if (!value) {
         value = &empty;
@@ -197,6 +222,7 @@ Error WebCommand::action(char* value, WebUI::AuthenticationLevel auth_level, Web
     WebUI::espresponse      = out;
     Error              err  = _action(value, auth_level);
     WebUI::espresponse      = prevResponse;
+    if (locked) xSemaphoreGiveRecursive(action_mux);
     return err;
 };
 
@@ -299,7 +325,19 @@ namespace WebUI {
         return Error::Ok;
     }
 
+    // SPIFFS 操作守卫：与预扫描/网页 handler 共用 spiffs_mux，
+    // 格式化/查看/列表不再裸碰 SPIFFS 与 core0 并发。
+    struct SpiffsGuard {
+        bool locked = Web_Server::spiffs_lock();
+        ~SpiffsGuard() {
+            if (locked) {
+                Web_Server::spiffs_unlock();
+            }
+        }
+    };
+
     static Error SPIFFSSize(char* parameter, AuthenticationLevel auth_level) {  // ESP720
+        SpiffsGuard spiffsGuard;
         webPrint(parameter);
         webPrint("SPIFFS  Total:", ESPResponseStream::formatBytes(SPIFFS.totalBytes()));
         webPrintln(" Used:", ESPResponseStream::formatBytes(SPIFFS.usedBytes()));
@@ -317,15 +355,33 @@ namespace WebUI {
             return Error::IdleError;
         }
         webPrint("Formatting");
-        if (!SPIFFS.format()) {
+        bool formatted;
+        {
+            // 格式化期间独占 SPIFFS：预扫描落缓存/网页发首页
+            // 正读着文件时格式化会让句柄指向已回收的块。
+            SpiffsGuard spiffsGuard;
+            formatted = SPIFFS.format();
+        }
+        if (!formatted) {
             webPrintln("...Failed");
             return Error::FsFailedMount;
         }
+        // 网页/内置字体/config.yaml 全没了：Flash+字体快照
+        // 失效，否则列表继续显示已不存在的文件和 Flash 字体库。
+        Web_Server::snapshot_invalidate_flash_all();
         webPrintln("...Done");
         return Error::Ok;
     }
 
     static Error runLocalFile(char* parameter, AuthenticationLevel auth_level) {  // ESP700
+#ifdef ENABLE_SD_CARD
+        // SD 脱机书写有 Idle 间隙（非运动行/dwell），只查
+        // sys.state 会让整文件执行插进 SD 任务并发碰 gc 状态。
+        if (get_sd_state(false) == SDState::BusyPrinting) {
+            webPrintln("Busy");
+            return Error::IdleError;
+        }
+#endif
         if (sys.state != State::Idle) {
             webPrintln("Busy");
             return Error::IdleError;
@@ -398,6 +454,7 @@ namespace WebUI {
         if (sys.state != State::Idle && sys.state != State::Alarm) {
             return Error::IdleError;
         }
+        SpiffsGuard spiffsGuard;  // 读期间防 ESP710 格式化抽走文件
         String path = trim(parameter);
         if (path.length() == 0) {
             return Error::InvalidValue;
@@ -827,16 +884,13 @@ namespace WebUI {
         }
         SD_client     = (espresponse) ? espresponse->client() : CLIENT_ALL;
         SD_auth_level = auth_level;
-        char fileLine[255];
-        if (!readFileLine(fileLine, 255)) {
-            bool readFailed = sd_read_failed();
-            closeFile();
-            webPrintln("");
-            return readFailed ? Error::FsFailedRead : Error::Ok;
-        }
-        // execute the first line now; Protocol.cpp handles later ones when SD_ready_next
-        report_status_message(execute_line(fileLine, SD_client, SD_auth_level), SD_client);
-        report_realtime_status(SD_client);
+        // 首行也不在这里同步执行：HTTP [ESP220] 在 core0 的
+        // clientCheckTask 里直调本函数，首行是 M0/长 G4 时
+        // suspend 循环堵死唯一输入任务，~ 和 0x18 全进不来
+        // 只能断电；首行是运动行则与 core1 并发碰 gc/planner。
+        // 统一置 SD_ready_next 交 core1 Protocol 从首行喂起，
+        // 空文件/读错误/首行错误由 Protocol+Report 异步报。
+        SD_ready_next = true;
         webPrintln("");
         return Error::Ok;
     }
@@ -899,6 +953,9 @@ namespace WebUI {
         }
         if (result == Error::Ok) {
             sd_space_invalidate();
+            // 网页 SD 整树快照失效：旧写法只失效容量，文件
+            // 管理列表一直显示已删文件，点运行/查看才报错。
+            Web_Server::snapshot_invalidate_sd();
         }
         sd_release_claim(SDState::BusyParsing);
         return result;
@@ -966,6 +1023,7 @@ namespace WebUI {
     }
 
     static Error listLocalFiles(char* parameter, AuthenticationLevel auth_level) {  // No ESP command
+        SpiffsGuard spiffsGuard;
         webPrintln("");
         listDirLocalFS(SPIFFS, "/", 10, espresponse ? espresponse->client() : CLIENT_ALL);
         size_t totalB = SPIFFS.totalBytes();  // total/used 各扫一遍 SPIFFS，只各查一次
@@ -1010,6 +1068,7 @@ namespace WebUI {
     }
 
     static Error listLocalFilesJSON(char* parameter, AuthenticationLevel auth_level) {  // No ESP command
+        SpiffsGuard spiffsGuard;
         JSONencoder j(!espresponse || espresponse->client() != CLIENT_WEBUI);
         j.begin();
         j.begin_array("files");
@@ -1076,6 +1135,20 @@ namespace WebUI {
             return Error::InvalidValue;
         }
 
+#if defined(ENABLE_WIFI)
+        // 无线开关延迟到网页任务循环执行（WiFiConfig::handle）：
+        // StopWiFi/begin 会 delete 并可能重建 _webserver，在
+        // HTTP 处理栈内执行，handler 返回后 WebServer 库继续
+        // 用已删对象即 UAF；串口发 ESP115 时则与 core0 正在
+        // handleClient 的任务跨核拆台。延迟后本响应能正常
+        // 发出，下一轮循环才真切换。BT 模式不走这里。
+        if (!on || wifi_radio_mode->get() == ESP_WIFI_AP ||
+            wifi_radio_mode->get() == ESP_WIFI_STA) {
+            wifi_config.requestRadioState(on == 1);
+            webPrintln(on ? "[MSG: Radio restarting]" : "[MSG: Radio is Off]");
+            return Error::Ok;
+        }
+#endif
         //Stop everything
 #if defined(ENABLE_WIFI)
         if (WiFi.getMode() != WIFI_MODE_NULL) {

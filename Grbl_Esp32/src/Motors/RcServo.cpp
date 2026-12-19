@@ -112,6 +112,12 @@ namespace Motors {
 
     // sets the PWM to zero. This allows most servos to be manually moved
     void RcServo::set_disable(bool disable) {
+        // motors_set_disable 传来的是已按 $4 取反的禁用脚电平，
+        // 舵机要的是逻辑值：$4=1 时不还原，书写全程 PWM 被关、
+        // 抬落笔失效，idle 时反而上电跳位
+        if (step_enable_invert && step_enable_invert->get()) {
+            disable = !disable;
+        }
         if (!rc_servo_cal_min || !rc_servo_cal_max) {
             _disabled = true;  // init OOM: never revive into read_settings() null deref
             return;

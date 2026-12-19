@@ -188,6 +188,11 @@ Error gc_execute_line(char* line, uint8_t client) {
         if (!read_float(line, &char_counter, &value)) {
             FAIL(Error::BadNumberFormat);  // [Expected word value]
         }
+        // read_float 无溢出检查：39 位以上数字串直接变 Inf，
+        // 进 G92/G10 会污染偏移/坐标系（G10 还落 NVS）。
+        if (!std::isfinite(value)) {
+            FAIL(Error::BadNumberFormat);
+        }
         // Convert values to smaller uint8 significand and mantissa values for parsing this word.
         // NOTE: Mantissa is multiplied by 100 to catch non-integer command values. This is more
         // accurate than the NIST gcode requirement of x10 when used for commands, but not quite
@@ -195,8 +200,15 @@ Error gc_execute_line(char* line, uint8_t client) {
         // a good enough compromise and catch most all non-integer errors. To make it compliant,
         // we would simply need to change the mantissa to int16, but this add compiled flash space.
         // Maybe update this later.
-        int_value = trunc(value);
-        mantissa  = round(100 * (value - int_value));  // Compute mantissa for Gxx.x commands.
+        // 只对小值算 int_value/mantissa：X300/F1000 这类正常值
+        // 以前也做 float->uint8/uint16 越界转换（未定义行为）。
+        if (value >= 0.0f && value < 256.0f) {
+            int_value = trunc(value);
+            mantissa  = round(100 * (value - int_value));  // Compute mantissa for Gxx.x commands.
+        } else {
+            int_value = 255;  // G/M 大值/负值落到不支持分支
+            mantissa  = 0;
+        }
         // NOTE: Rounding must be used to catch small floating point errors.
         // Check if the g-code word is supported or errors due to modal group violations or has
         // been repeated in the g-code block. If ok, update the command or record its value.
@@ -1042,6 +1054,32 @@ Error gc_execute_line(char* line, uint8_t client) {
                 default:
                     break;
             }
+    }
+    // 目标幅值拒绝：软限位默认关，超大坐标以前无拦截直达
+    // planner，lround 步数溢出 int32 后失控运动且位置基准
+    // 全错。10000mm 是行程 33 倍、远低于溢出点，正常书写
+    // 不受影响；拒绝报错而非钳制，机器原地不动可定位坏行。
+    for (idx = 0; idx < n_axis; idx++) {
+        if (!std::isfinite(gc_block.values.xyz[idx]) || fabs(gc_block.values.xyz[idx]) > 10000.0f) {
+            FAIL(Error::TravelExceeded);
+        }
+    }
+    // 圆弧 I/J/K/R 同样限幅：超大值在 mc_arc 分段数转
+    // uint16 时先溢出，守卫还没轮到。
+    for (idx = 0; idx < 3; idx++) {
+        if (!std::isfinite(gc_block.values.ijk[idx]) || fabs(gc_block.values.ijk[idx]) > 10000.0f) {
+            FAIL(Error::TravelExceeded);
+        }
+    }
+    if (!std::isfinite(gc_block.values.r) || fabs(gc_block.values.r) > 10000.0f) {
+        FAIL(Error::TravelExceeded);
+    }
+    if (gc_block.non_modal_command == NonModal::GoHome0 || gc_block.non_modal_command == NonModal::GoHome1) {
+        for (idx = 0; idx < n_axis; idx++) {
+            if (!std::isfinite(coord_data[idx]) || fabs(coord_data[idx]) > 10000.0f) {
+                FAIL(Error::TravelExceeded);
+            }
+        }
     }
     // [20. Motion modes ]:
     if (gc_block.modal.motion == Motion::None) {

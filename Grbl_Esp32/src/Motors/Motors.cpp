@@ -414,16 +414,22 @@ void           init_motors() {
 void motors_set_disable(bool disable, uint8_t mask) {
     static bool    prev_disable = true;
     static uint8_t prev_mask    = 0;
+    static bool    prev_invert  = false;
 
-    if ((disable == prev_disable) && (mask == prev_mask)) {
+    // 缓存键带上 $4：使能状态下改 $4 后下一次调用若命中旧
+    // 缓存直接返回，禁用脚保持旧极性（实际禁用却以为使能）
+    bool invert = step_enable_invert && step_enable_invert->get();
+    if ((disable == prev_disable) && (mask == prev_mask)
+        && (invert == prev_invert)) {
         return;
     }
 
     prev_disable = disable;
     prev_mask    = mask;
+    prev_invert  = invert;
 
-    if (step_enable_invert->get()) {
-        disable = !disable;  // Apply pin invert.
+    if (invert) {
+        disable = !disable;  // 禁用脚电平（舵机在 set_disable 内还原逻辑值）
     }
 
     // now loop through all the motors to see if they can individually disable
@@ -451,14 +457,20 @@ void motors_set_disable(bool disable, uint8_t mask) {
     }
 }
 
+// 方向脚缓存：$3 改完刷新后，掩码未变时 motors_direction
+// 会跳过重写方向脚，首段同向运动仍用旧电平。刷新时失效。
+static uint8_t previous_dir = 255;  // should never be this value
+
 void motors_read_settings() {
-    //grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "Read Settings");
     auto n_axis = number_axis->get();
     for (uint8_t gang_index = 0; gang_index < 2; gang_index++) {
         for (uint8_t axis = X_AXIS; axis < n_axis; axis++) {
-            myMotor[axis][gang_index]->read_settings();
+            if (myMotor[axis][gang_index]) {  // 开机早期设置先于电机创建时防空指针
+                myMotor[axis][gang_index]->read_settings();
+            }
         }
     }
+    previous_dir = 255;
 }
 
 // use this to tell all the motors what the current homing mode is
@@ -483,7 +495,6 @@ bool motors_direction(uint8_t dir_mask) {
 
     // Set the direction pins, but optimize for the common
     // situation where the direction bits haven't changed.
-    static uint8_t previous_dir = 255;  // should never be this value
     if (dir_mask != previous_dir) {
         previous_dir = dir_mask;
 
